@@ -159,6 +159,39 @@ export function SearchComposer({
             <span>Match case</span>
           </label>
         </div>
+        <div
+          className="composer-helper"
+          id="composer-helper"
+          title={
+            mode === "exact"
+              ? "Exact phrase: whole words, in order. Ignores letter case and whitespace differences, but not plurals, word endings, or hyphens."
+              : "Word family matches words starting with your prefix — for example invite, invited, inviting, invitation. Prefix matching, not AI or semantic search."
+          }
+        >
+          {mode === "exact" ? (
+            <p>
+              <strong>Whole words, in order.</strong> Ignores letter case and whitespace
+              differences, but not plurals, word endings, or hyphens.
+            </p>
+          ) : (
+            <p>
+              <strong>
+                Matches words starting with <code>{prefixExample}</code>
+              </strong>{" "}
+              — for example{" "}
+              {["invite", "invited", "inviting", "invitation"].map((example, index) => (
+                <span key={example}>
+                  {index > 0 && ", "}
+                  <code>{example}</code>
+                </span>
+              ))}
+              . This is prefix matching, not AI or semantic search.
+            </p>
+          )}
+          {disabled && disabledMessage && (
+            <p className="composer-disabled-message">{disabledMessage}</p>
+          )}
+        </div>
         {!editing && onGlobalSubmit && (
           <button
             type="button"
@@ -180,31 +213,6 @@ export function SearchComposer({
           </button>
         )}
       </div>
-
-      <div className="composer-helper" id="composer-helper">
-        {mode === "exact" ? (
-          <p>
-            <strong>Whole words, in order.</strong> Ignores letter case and whitespace
-            differences, but not plurals, word endings, or hyphens.
-          </p>
-        ) : (
-          <p>
-            <strong>
-              Matches words starting with <code>{prefixExample}</code>
-            </strong>{" "}
-            — for example{" "}
-            {["invite", "invited", "inviting", "invitation"].map((example, index) => (
-              <span key={example}>
-                {index > 0 && ", "}
-                <code>{example}</code>
-              </span>
-            ))}
-            . This is prefix matching, not AI or semantic search.
-          </p>
-        )}
-        {disabled && disabledMessage && <p className="composer-disabled-message">{disabledMessage}</p>}
-      </div>
-
     </form>
   );
 }

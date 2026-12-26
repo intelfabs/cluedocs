@@ -4,6 +4,7 @@ import {
   ChevronDown,
   ChevronRight,
   FileSearch,
+  Filter,
   LoaderCircle,
   Pencil,
   SearchX,
@@ -34,6 +35,8 @@ interface ResultsListProps {
   onSearchEntireLibrary: () => void;
   globalSearchBusy: boolean;
   controlsDisabled: boolean;
+  documentFilter?: DocumentHitGroup | null;
+  onClearDocumentFilter?: () => void;
 }
 
 type ResultRow =
@@ -55,28 +58,39 @@ export function ResultsList({
   onSearchEntireLibrary,
   globalSearchBusy,
   controlsDisabled,
+  documentFilter = null,
+  onClearDocumentFilter,
 }: ResultsListProps) {
   const stageIndex = stages.findIndex((stage) => stage.id === result.stageId);
   const stage = stageIndex >= 0 ? stages[stageIndex] : null;
+  const filteredGroup = documentFilter
+    ? (result.groups.find((group) => group.document.id === documentFilter.document.id) ?? null)
+    : null;
+  const visibleGroups = useMemo(
+    () => (filteredGroup ? [filteredGroup] : result.groups),
+    [filteredGroup, result.groups],
+  );
+  const isFiltered = Boolean(filteredGroup);
+
   const [expanded, setExpanded] = useState<Set<number>>(new Set());
   const scrollRef = useRef<HTMLDivElement>(null);
-  const resetKey = `${result.stageId}:${result.matchedDocumentCount}:${result.totalOccurrences}:${result.groups
+  const resetKey = `${result.stageId}:${result.matchedDocumentCount}:${result.totalOccurrences}:${visibleGroups
     .map((group) => group.document.id)
     .join(",")}`;
 
   useEffect(() => {
     const initial = new Set<number>();
-    const count = Math.min(result.groups.length, result.groups.length <= 6 ? 6 : 4);
+    const count = Math.min(visibleGroups.length, visibleGroups.length <= 6 ? 6 : 4);
     for (let index = 0; index < count; index += 1) initial.add(index);
     setExpanded(initial);
-    scrollRef.current?.scrollTo({ top: 0 });
-    // resetKey is the identity of this result set.
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+    // resetKey is the identity of this visible result set (stage + tree filter).
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [resetKey]);
 
   const rows = useMemo(() => {
     const built: ResultRow[] = [];
-    result.groups.forEach((group, groupIndex) => {
+    visibleGroups.forEach((group, groupIndex) => {
       built.push({ type: "group", groupIndex, group });
       if (expanded.has(groupIndex)) {
         group.locations.forEach((location, locationIndex) => {
@@ -91,7 +105,7 @@ export function ResultsList({
       }
     });
     return built;
-  }, [result.groups, expanded]);
+  }, [visibleGroups, expanded]);
 
   const virtualizer = useVirtualizer({
     count: rows.length,
@@ -145,10 +159,8 @@ export function ResultsList({
       <div className="stage-summary">
         <div className="stage-summary-main">
           <div className="stage-kicker">
-            <span>
-              Step {stagePosition} <span className="dot-separator">·</span>{" "}
-              {modeLabel(result.mode, result.matchCase)}
-            </span>
+            Step {stagePosition} <span className="dot-separator">·</span>{" "}
+            {modeLabel(result.mode, result.matchCase)}
           </div>
           <h2 className="result-headline">{resultHeadline(result)}</h2>
           <p className="result-subline">
@@ -167,12 +179,14 @@ export function ResultsList({
             <strong>{result.removedDocumentCount} removed</strong>
             {scopeCount > 0 && ` (${reductionPercent}% narrower)`}
           </p>
-          <div className="narrow-meter" aria-hidden="true">
-            <div className="narrow-meter-fill" style={{ width: `${remainingPercent}%` }} />
-          </div>
-          <div className="narrow-meter-labels">
-            <span>{scopeCount} candidates before this step</span>
-            <span>{result.matchedDocumentCount} remain</span>
+          <div className="stage-meter-row">
+            <div className="narrow-meter" aria-hidden="true">
+              <div className="narrow-meter-fill" style={{ width: `${remainingPercent}%` }} />
+            </div>
+            <div className="narrow-meter-labels">
+              <span>{scopeCount} candidates before this step</span>
+              <span>{result.matchedDocumentCount} remain</span>
+            </div>
           </div>
           {result.formatBreakdown.length > 0 && (
             <div className="format-breakdown" aria-label="Format breakdown">
@@ -181,7 +195,8 @@ export function ResultsList({
                   <span className={`format-badge format-${item.format}`}>
                     {FORMAT_LABEL[item.format]}
                   </span>
-                  {plural(item.documents, "document")} · {plural(item.occurrences, "match", "matches")} on{" "}
+                  {plural(item.documents, "document")} ·{" "}
+                  {plural(item.occurrences, "match", "matches")} on{" "}
                   {plural(item.locations, "location")}
                 </span>
               ))}
@@ -190,6 +205,7 @@ export function ResultsList({
         </div>
         <div className="stage-summary-actions">
           <button
+            type="button"
             className="button button-secondary button-small"
             onClick={onEditStep}
             disabled={controlsDisabled}
@@ -198,6 +214,32 @@ export function ResultsList({
           </button>
         </div>
       </div>
+
+      {filteredGroup && (
+        <div className="document-filter-bar" role="status">
+          <span className="document-filter-copy">
+            <Filter size={14} aria-hidden="true" />
+            <span>
+              Viewing matches in{" "}
+              <strong title={filteredGroup.document.relativePath}>
+                {filteredGroup.document.displayName}
+              </strong>
+            </span>
+            <span className="document-filter-facts">
+              {plural(filteredGroup.occurrenceCount, "match", "matches")} ·{" "}
+              {plural(filteredGroup.locationCount, "location")} · Copy and export still cover the
+              whole step
+            </span>
+          </span>
+          <button
+            type="button"
+            className="button button-secondary button-small"
+            onClick={() => onClearDocumentFilter?.()}
+          >
+            Show all results for this step
+          </button>
+        </div>
+      )}
 
       {result.groups.length === 0 ? (
         <div className="no-results" role="status">
@@ -229,6 +271,7 @@ export function ResultsList({
           <div className="no-results-actions">
             {!scopeIsLibrary ? (
               <button
+                type="button"
                 className="button button-primary"
                 onClick={onSearchEntireLibrary}
                 disabled={globalSearchBusy}
@@ -238,6 +281,7 @@ export function ResultsList({
               </button>
             ) : null}
             <button
+              type="button"
               className={`button ${scopeIsLibrary ? "button-primary" : "button-secondary"}`}
               onClick={onEditStep}
               disabled={controlsDisabled}
@@ -257,20 +301,21 @@ export function ResultsList({
           <div className="results-toolbar">
             <span className="results-toolbar-label">
               <FileSearch size={15} aria-hidden="true" />
-              Matches by document
+              {isFiltered ? "Matches in this document" : "Matches by document"}
             </span>
-            <span className="results-toolbar-hint">Select any passage to preview it in context</span>
+            <span className="results-toolbar-hint">Select a passage to preview evidence</span>
             <div className="results-toolbar-actions">
               <button
+                type="button"
                 className="text-button"
                 onClick={() =>
-                  setExpanded(new Set(result.groups.map((_, index) => index)))
+                  setExpanded(new Set(visibleGroups.map((_, index) => index)))
                 }
               >
                 Expand all
               </button>
               <span aria-hidden="true">·</span>
-              <button className="text-button" onClick={() => setExpanded(new Set())}>
+              <button type="button" className="text-button" onClick={() => setExpanded(new Set())}>
                 Collapse all
               </button>
             </div>
@@ -293,6 +338,7 @@ export function ResultsList({
                     >
                       <div className={`doc-group ${isExpanded ? "is-expanded" : ""}`}>
                         <button
+                          type="button"
                           className="doc-group-header"
                           aria-expanded={isExpanded}
                           onClick={() => toggleGroup(row.groupIndex)}
@@ -350,13 +396,18 @@ export function ResultsList({
                     style={{ transform: `translateY(${virtualRow.start}px)` }}
                   >
                     <div
-                      className={`location-card ${locationSelected ? "is-selected" : ""} ${isLastInGroup ? "is-last" : ""}`}
+                      className={`location-card ${locationSelected ? "is-selected" : ""} ${
+                        isLastInGroup ? "is-last" : ""
+                      }`}
                       data-testid="result-location"
                       data-locator-label={location.locatorLabel}
                     >
                       <button
+                        type="button"
                         className="location-header"
-                        onClick={() => selectOccurrence(group, location, location.occurrences[0])}
+                        onClick={() =>
+                          selectOccurrence(group, location, location.occurrences[0])
+                        }
                         aria-label={`${location.locatorLabel}, ${plural(
                           location.occurrenceCount,
                           "match",
@@ -382,9 +433,12 @@ export function ResultsList({
                             selectedHit?.focusEnd === occurrence.rawEnd;
                           return (
                             <button
+                              type="button"
                               key={`${location.blockId}-${occurrence.indexAtLocation}`}
                               className={`snippet-line ${focused ? "is-focused" : ""}`}
-                              onClick={() => selectOccurrence(group, location, occurrence)}
+                              onClick={() =>
+                                selectOccurrence(group, location, occurrence)
+                              }
                             >
                               <span className="snippet-number" aria-hidden="true">
                                 {occurrence.indexAtLocation}

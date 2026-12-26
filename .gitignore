@@ -77,6 +77,7 @@ __pycache__/
 *.local.txt
 *.local.md
 /docs/private/
+/docs/plans/
 
 # Local machine state and environment
 .env

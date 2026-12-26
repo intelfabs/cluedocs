@@ -10,6 +10,7 @@ import {
   FileSpreadsheet,
   FileText,
   Info,
+  ListTree,
   LoaderCircle,
   Pencil,
   RotateCcw,
@@ -36,14 +37,15 @@ import { LibraryHome } from "./components/LibraryHome";
 import { RenameDialog } from "./components/RenameDialog";
 import { ResultsList } from "./components/ResultsList";
 import { SearchComposer } from "./components/SearchComposer";
+import { SearchTree } from "./components/SearchTree";
 import { Sidebar } from "./components/Sidebar";
 import { ToastStack, type ToastMessage } from "./components/Toast";
-import { Trail } from "./components/Trail";
 import { WorkspaceHeader } from "./components/WorkspaceHeader";
 import type {
   AddSourcesResponse,
   BlockPreview,
   Bootstrap,
+  DocumentHitGroup,
   DocumentSummary,
   ExportKind,
   IndexProgress,
@@ -107,10 +109,35 @@ function narrowButtonLabel(count: number): string {
   return `Find within these ${count} documents`;
 }
 
+function useMediaQuery(query: string): boolean {
+  const read = () =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia(query).matches
+      : false;
+  const [matches, setMatches] = useState(read);
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const media = window.matchMedia(query);
+    const onChange = () => setMatches(media.matches);
+    onChange();
+    media.addEventListener("change", onChange);
+    return () => media.removeEventListener("change", onChange);
+  }, [query]);
+  return matches;
+}
+
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches
+  );
+}
+
 export default function App() {
   const [booting, setBooting] = useState(true);
   const [bootError, setBootError] = useState<string | null>(null);
-  const [appVersion, setAppVersion] = useState("0.1.0");
+  const [appVersion, setAppVersion] = useState("0.1.1");
   const [pdfiumAvailable, setPdfiumAvailable] = useState(true);
   const [pdfiumMessage, setPdfiumMessage] = useState("");
   const [libraries, setLibraries] = useState<LibrarySummary[]>([]);
@@ -145,6 +172,12 @@ export default function App() {
   const [renameTarget, setRenameTarget] = useState<RenameTarget>(null);
 
   const [selectedHit, setSelectedHit] = useState<SelectedHit | null>(null);
+  const [evidenceClosing, setEvidenceClosing] = useState(false);
+  const [selectedTreeDocumentId, setSelectedTreeDocumentId] = useState<string | null>(null);
+  const [newStepArrival, setNewStepArrival] = useState<{ stageId: string; nonce: number } | null>(
+    null,
+  );
+  const [treeDrawerOpen, setTreeDrawerOpen] = useState(false);
   const [preview, setPreview] = useState<BlockPreview | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
@@ -154,9 +187,59 @@ export default function App() {
   const [citationsBusy, setCitationsBusy] = useState(false);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const treeTriggerRef = useRef<HTMLButtonElement>(null);
   const previewRequestRef = useRef(0);
+  const evidenceCloseTimerRef = useRef<number | null>(null);
+  const evidenceOpenerRef = useRef<HTMLElement | null>(null);
+  const newStepNonceRef = useRef(0);
   const toastIdRef = useRef(0);
   const lastFinishRef = useRef<{ libraryId: string; at: number }>({ libraryId: "", at: 0 });
+  const isNarrow = useMediaQuery("(max-width: 980px)");
+
+  const clearEvidence = useCallback(() => {
+    previewRequestRef.current += 1;
+    if (evidenceCloseTimerRef.current !== null) {
+      window.clearTimeout(evidenceCloseTimerRef.current);
+      evidenceCloseTimerRef.current = null;
+    }
+    setEvidenceClosing(false);
+    evidenceOpenerRef.current = null;
+    setSelectedHit(null);
+    setPreview(null);
+    setPreviewLoading(false);
+    setPreviewError(null);
+  }, []);
+
+  const closeTreeDrawer = useCallback((restoreFocus = true) => {
+    setTreeDrawerOpen(false);
+    if (restoreFocus) {
+      window.requestAnimationFrame(() => treeTriggerRef.current?.focus({ preventScroll: true }));
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isNarrow) setTreeDrawerOpen(false);
+  }, [isNarrow]);
+
+  useEffect(
+    () => () => {
+      if (evidenceCloseTimerRef.current !== null) {
+        window.clearTimeout(evidenceCloseTimerRef.current);
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!newStepArrival) return;
+    const arrival = newStepArrival;
+    const handle = window.setTimeout(() => {
+      setNewStepArrival((current) =>
+        current && current.nonce === arrival.nonce ? null : current,
+      );
+    }, 420);
+    return () => window.clearTimeout(handle);
+  }, [newStepArrival]);
 
   const addToast = useCallback(
     (message: string, tone: ToastMessage["tone"] = "info") => {
@@ -186,11 +269,13 @@ export default function App() {
       const lastStage = inv.stages[inv.stages.length - 1];
       setActiveInv(inv);
       setViewIndex(inv.stages.length - 1);
+      setSelectedTreeDocumentId(null);
+      setNewStepArrival(null);
       if (!preserveDraft) {
         setEditing(false);
         setQuery("");
       }
-      setSelectedHit(null);
+      clearEvidence();
       setExportOpen(false);
       setLoadingStage(true);
       try {
@@ -208,13 +293,15 @@ export default function App() {
       setActiveInv(null);
       setStageResult(null);
       setViewIndex(-1);
-      setSelectedHit(null);
+      setSelectedTreeDocumentId(null);
+      setNewStepArrival(null);
+      clearEvidence();
       if (!preserveDraft) {
         setEditing(false);
         setQuery("");
       }
     }
-  }, []);
+  }, [clearEvidence]);
 
   const syncSidebar = useCallback(async () => {
     try {
@@ -404,7 +491,9 @@ export default function App() {
       setActiveInv(null);
       setStageResult(null);
       setViewIndex(-1);
-      setSelectedHit(null);
+      setSelectedTreeDocumentId(null);
+      setNewStepArrival(null);
+      clearEvidence();
       setEditing(false);
       setQuery("");
       setBanner(null);
@@ -415,7 +504,7 @@ export default function App() {
         addToast(errorMessage(error), "error");
       }
     },
-    [activeLibrary, refreshAll, addToast],
+    [activeLibrary, refreshAll, addToast, clearEvidence],
   );
 
   const handleSelectInvestigation = useCallback(
@@ -425,13 +514,15 @@ export default function App() {
         setEditing(false);
         setQuery("");
         setBanner(null);
-        setSelectedHit(null);
+        setSelectedTreeDocumentId(null);
+        setNewStepArrival(null);
+        clearEvidence();
         await refreshAll(true);
       } catch (error) {
         addToast(errorMessage(error), "error");
       }
     },
-    [refreshAll, addToast],
+    [refreshAll, addToast, clearEvidence],
   );
 
   const handleNewInvestigation = useCallback(async () => {
@@ -440,7 +531,9 @@ export default function App() {
       setActiveInv(null);
       setStageResult(null);
       setViewIndex(-1);
-      setSelectedHit(null);
+      setSelectedTreeDocumentId(null);
+      setNewStepArrival(null);
+      clearEvidence();
       setEditing(false);
       setQuery("");
       setBanner(null);
@@ -449,12 +542,14 @@ export default function App() {
     } catch (error) {
       addToast(errorMessage(error), "error");
     }
-  }, [addToast]);
+  }, [addToast, clearEvidence]);
 
   const loadStage = useCallback(
     async (stageId: string) => {
       setLoadingStage(true);
-      setSelectedHit(null);
+      setSelectedTreeDocumentId(null);
+      setNewStepArrival(null);
+      clearEvidence();
       setExportOpen(false);
       try {
         const view = await api.getStageView(stageId);
@@ -470,7 +565,7 @@ export default function App() {
         setLoadingStage(false);
       }
     },
-    [addToast],
+    [addToast, clearEvidence],
   );
 
   const handleSelectCrumb = useCallback(
@@ -479,10 +574,12 @@ export default function App() {
       setEditing(false);
       setQuery("");
       setExportOpen(false);
+      setNewStepArrival(null);
+      clearEvidence();
+      setSelectedTreeDocumentId(null);
       if (index === -1) {
         setViewIndex(-1);
         setStageResult(null);
-        setSelectedHit(null);
         return;
       }
       const stage = activeInv.stages[index];
@@ -490,7 +587,35 @@ export default function App() {
       setViewIndex(index);
       void loadStage(stage.id);
     },
-    [activeInv, loadStage, loadingStage],
+    [activeInv, clearEvidence, loadStage, loadingStage],
+  );
+
+  const handleSelectTreeStage = useCallback(
+    (index: number) => {
+      if (loadingStage || !activeInv) return;
+      const stage = activeInv.stages[index];
+      if (!stage) return;
+      handleSelectCrumb(index);
+      if (isNarrow) closeTreeDrawer(true);
+    },
+    [activeInv, closeTreeDrawer, handleSelectCrumb, isNarrow, loadingStage],
+  );
+
+  const handleSelectTreeRoot = useCallback(() => {
+    if (loadingStage) return;
+    handleSelectCrumb(-1);
+    if (isNarrow) closeTreeDrawer(true);
+  }, [closeTreeDrawer, handleSelectCrumb, isNarrow, loadingStage]);
+
+  // Selecting a document is a local view filter only: no search, stage,
+  // extraction, reconciliation, or saved-investigation mutation happens here.
+  const handleSelectTreeDocument = useCallback(
+    (group: DocumentHitGroup) => {
+      clearEvidence();
+      setSelectedTreeDocumentId(group.document.id);
+      if (isNarrow) closeTreeDrawer(true);
+    },
+    [clearEvidence, closeTreeDrawer, isNarrow],
   );
 
   const handleEditStep = useCallback(() => {
@@ -501,13 +626,14 @@ export default function App() {
     setMode(stage.mode);
     setMatchCase(stage.matchCase);
     setEditing(true);
-    setSelectedHit(null);
+    clearEvidence();
+    setNewStepArrival(null);
     setExportOpen(false);
     window.setTimeout(() => {
       searchInputRef.current?.focus();
       searchInputRef.current?.select();
     }, 40);
-  }, [activeInv, viewIndex]);
+  }, [activeInv, clearEvidence, viewIndex]);
 
   const runSearch = useCallback(
     async (
@@ -524,6 +650,7 @@ export default function App() {
         return;
       }
       setSearchBusy(true);
+      setNewStepArrival(null);
       if (fromNoResults) setGlobalBusy(true);
       const request: SearchRequest = {
         investigationId: activeInv?.id ?? null,
@@ -543,8 +670,10 @@ export default function App() {
         setViewIndex(index >= 0 ? index : response.investigation.stages.length - 1);
         setEditing(false);
         setQuery("");
-        setSelectedHit(null);
+        setSelectedTreeDocumentId(null);
+        clearEvidence();
         setExportOpen(false);
+        setNewStepArrival({ stageId: response.activeStageId, nonce: ++newStepNonceRef.current });
         setBanner(
           response.notice ? { text: response.notice, tone: "notice" } : null,
         );
@@ -556,7 +685,17 @@ export default function App() {
         setGlobalBusy(false);
       }
     },
-    [activeLibrary, activeInv?.id, addToast, matchCase, mode, query, searchBusy, syncSidebar],
+    [
+      activeLibrary,
+      activeInv?.id,
+      addToast,
+      clearEvidence,
+      matchCase,
+      mode,
+      query,
+      searchBusy,
+      syncSidebar,
+    ],
   );
 
   const handleUndo = useCallback(async () => {
@@ -573,7 +712,9 @@ export default function App() {
       setViewIndex(index >= 0 ? index : response.investigation.stages.length - 1);
       setEditing(false);
       setQuery("");
-      setSelectedHit(null);
+      setSelectedTreeDocumentId(null);
+      setNewStepArrival(null);
+      clearEvidence();
       setBanner(response.notice ? { text: response.notice, tone: "notice" } : null);
       await syncSidebar();
     } catch (error) {
@@ -581,7 +722,7 @@ export default function App() {
     } finally {
       setSearchBusy(false);
     }
-  }, [activeInv, addToast, searchBusy, syncSidebar]);
+  }, [activeInv, addToast, clearEvidence, searchBusy, syncSidebar]);
 
   // Keyboard shortcuts: Ctrl+K / Ctrl+F focus search, Ctrl+Z undoes narrowing
   // when focus is not in an editable control, Esc closes the export menu.
@@ -599,6 +740,11 @@ export default function App() {
         return;
       }
       if (event.key === "Escape") {
+        if (treeDrawerOpen) {
+          event.preventDefault();
+          closeTreeDrawer(true);
+          return;
+        }
         if (exportOpen) {
           event.preventDefault();
           setExportOpen(false);
@@ -625,12 +771,24 @@ export default function App() {
     activeInv?.undoAvailable,
     addingOpen,
     confirm,
+    closeTreeDrawer,
     detailsOpen,
     exportOpen,
     handleUndo,
     renameTarget,
     searchBusy,
+    treeDrawerOpen,
   ]);
+
+  useEffect(() => {
+    if (!treeDrawerOpen) return;
+    const frame = window.requestAnimationFrame(() => {
+      const drawer = document.getElementById("search-tree-pane");
+      const target = drawer?.querySelector<HTMLElement>(".tree-drawer-close, .tree-button");
+      target?.focus({ preventScroll: true });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [treeDrawerOpen]);
 
   const handleToggleIndexPause = useCallback(
     async (paused: boolean) => {
@@ -670,6 +828,14 @@ export default function App() {
 
   const handleSelectHit = useCallback(
     async (hit: SelectedHit) => {
+      if (evidenceCloseTimerRef.current !== null) {
+        window.clearTimeout(evidenceCloseTimerRef.current);
+        evidenceCloseTimerRef.current = null;
+      }
+      const opener = document.activeElement;
+      evidenceOpenerRef.current =
+        opener instanceof HTMLElement && opener !== document.body ? opener : null;
+      setEvidenceClosing(false);
       setSelectedHit(hit);
       setPreview(null);
       setPreviewError(null);
@@ -692,12 +858,39 @@ export default function App() {
   );
 
   const handleClosePreview = useCallback(() => {
+    if (!selectedHit) return;
     previewRequestRef.current += 1;
-    setSelectedHit(null);
-    setPreview(null);
+    if (evidenceCloseTimerRef.current !== null) {
+      window.clearTimeout(evidenceCloseTimerRef.current);
+      evidenceCloseTimerRef.current = null;
+    }
     setPreviewLoading(false);
     setPreviewError(null);
-  }, []);
+    const restoreOpenerFocus = () => {
+      const opener = evidenceOpenerRef.current;
+      evidenceOpenerRef.current = null;
+      if (opener && opener.isConnected) {
+        window.requestAnimationFrame(() => opener.focus({ preventScroll: true }));
+      }
+    };
+    if (prefersReducedMotion()) {
+      setEvidenceClosing(false);
+      setSelectedHit(null);
+      setPreview(null);
+      restoreOpenerFocus();
+      return;
+    }
+    setEvidenceClosing(true);
+    evidenceCloseTimerRef.current = window.setTimeout(() => {
+      evidenceCloseTimerRef.current = null;
+      setEvidenceClosing(false);
+      setSelectedHit(null);
+      setPreview(null);
+      setPreviewLoading(false);
+      setPreviewError(null);
+      restoreOpenerFocus();
+    }, 170);
+  }, [selectedHit]);
 
   const handleOpenOriginal = useCallback(
     async (documentId: string) => {
@@ -879,7 +1072,7 @@ export default function App() {
         await api.deleteLibrary(activeLibrary.library.id);
         setConfirm(null);
         setDetailsOpen(false);
-        setSelectedHit(null);
+        clearEvidence();
         setBanner(null);
         await refreshAll(false);
         addToast(`Deleted library “${name}”. Original files were not touched.`, "success");
@@ -887,7 +1080,7 @@ export default function App() {
         const name = activeInv.name;
         await api.deleteInvestigation(activeInv.id);
         setConfirm(null);
-        setSelectedHit(null);
+        clearEvidence();
         setBanner(null);
         await refreshAll(false);
         addToast(`Deleted investigation “${name}”. Indexed documents are still searchable.`, "success");
@@ -905,7 +1098,7 @@ export default function App() {
     } finally {
       setConfirmBusy(false);
     }
-  }, [activeInv, activeLibrary, addToast, confirm, confirmBusy, refreshAll]);
+  }, [activeInv, activeLibrary, addToast, clearEvidence, confirm, confirmBusy, refreshAll]);
 
   const handleRenameSave = useCallback(
     async (name: string) => {
@@ -936,8 +1129,25 @@ export default function App() {
     activeInv && viewIndex >= 0 && viewIndex < stages.length ? stages[viewIndex] : null;
   const editingStage = editing && selectedStage ? selectedStage : null;
   const activeStage = activeInv && viewIndex >= 0 ? selectedStage : null;
+  const activeResult =
+    activeStage && stageResult && stageResult.stageId === activeStage.id ? stageResult : null;
   const rootSelected = Boolean(activeInv) && viewIndex === -1;
   const composerVisible = Boolean(activeLibrary);
+
+  const selectedTreeDocumentGroup = useMemo(() => {
+    if (!selectedTreeDocumentId || !stageResult) return null;
+    return stageResult.groups.find((group) => group.document.id === selectedTreeDocumentId) ?? null;
+  }, [selectedTreeDocumentId, stageResult]);
+  const revealNewStage = Boolean(
+    newStepArrival &&
+      stageResult &&
+      newStepArrival.stageId === stageResult.stageId &&
+      !selectedHit,
+  );
+
+  useEffect(() => {
+    setSelectedTreeDocumentId(null);
+  }, [stageResult?.stageId]);
 
   const scope = useMemo(() => {
     if (!activeLibrary) {
@@ -1084,7 +1294,7 @@ export default function App() {
         onSelectInvestigation={(id) => void handleSelectInvestigation(id)}
       />
 
-      <div className={`content-shell ${selectedHit ? "has-preview" : ""}`}>
+      <div className="content-shell">
         <div className="center-column">
           {!activeLibrary ? (
             <div className="empty-scroll">
@@ -1143,7 +1353,6 @@ export default function App() {
                 <div className="investigation-view">
                   <div className="investigation-title-row">
                     <div className="investigation-title">
-                      <span className="eyebrow">Investigation</span>
                       <div className="investigation-name-wrap">
                         <h1 title={activeInv.name}>{activeInv.name}</h1>
                         <button
@@ -1166,6 +1375,17 @@ export default function App() {
                       </div>
                     </div>
                     <div className="investigation-actions">
+                      <button
+                        ref={treeTriggerRef}
+                        type="button"
+                        className="tree-trigger button button-secondary button-small"
+                        aria-expanded={treeDrawerOpen}
+                        aria-controls="search-tree-pane"
+                        title="Open the search tree"
+                        onClick={() => setTreeDrawerOpen(true)}
+                      >
+                        <ListTree size={15} aria-hidden="true" /> Search tree
+                      </button>
                       <button
                         className="button button-secondary button-small"
                         onClick={() => void handleCopyDocuments()}
@@ -1260,34 +1480,6 @@ export default function App() {
                     </div>
                   </div>
 
-                  <div className="trail-bar">
-                    <Trail
-                      stages={stages}
-                      allCount={activeLibrary.coverage.searchable}
-                      activeIndex={viewIndex}
-                      onSelect={handleSelectCrumb}
-                      onSelectRoot={() => handleSelectCrumb(-1)}
-                      disabled={loadingStage || searchBusy}
-                    />
-                    <div className="trail-controls">
-                      <button
-                        className="button button-quiet button-small"
-                        onClick={() => void handleUndo()}
-                        disabled={!activeInv.undoAvailable || searchBusy}
-                        title="Undo the last search change, including replaced steps"
-                      >
-                        <Undo2 size={14} /> Undo narrowing
-                      </button>
-                      <button
-                        className="button button-quiet button-small"
-                        onClick={() => void handleNewInvestigation()}
-                        title="Start a fresh investigation. This saved trail stays in Recent."
-                      >
-                        <RotateCcw size={14} /> Start over
-                      </button>
-                    </div>
-                  </div>
-
                   {banner && (
                     <div className={`action-banner banner-${banner.tone}`} role="status">
                       <Info size={16} aria-hidden="true" />
@@ -1341,37 +1533,145 @@ export default function App() {
                     />
                   </div>
 
-                  {activeStage && stageResult && viewIndex >= 0 ? (
-                    <ResultsList
-                      result={stageResult}
-                      stages={stages}
-                      selectedHit={selectedHit}
-                      onSelectHit={(hit) => void handleSelectHit(hit)}
-                      onEditStep={handleEditStep}
-                      onSearchEntireLibrary={handleNoResultsGlobal}
-                      globalSearchBusy={globalBusy}
-                      controlsDisabled={searchBusy || indexingThisLibrary}
-                    />
-                  ) : (
-                    <div className="root-view">
-                      <span className="root-view-icon" aria-hidden="true">
-                        <FileText size={22} />
-                      </span>
-                      <h2>Starting set: all {plural(activeLibrary.coverage.searchable, "searchable document")}</h2>
-                      <p>
-                        You’re viewing the whole library. Enter a search above to start a new trail
-                        from here. Your existing trail will be replaced, and Undo can bring it back.
-                      </p>
-                      {activeInv.undoAvailable && (
+                  <div className="workspace-columns">
+                    <aside
+                      id="search-tree-pane"
+                      className="tree-pane"
+                      aria-label="Search tree"
+                      data-drawer-open={treeDrawerOpen ? "true" : "false"}
+                      aria-hidden={isNarrow && !treeDrawerOpen ? true : undefined}
+                    >
+                      <div className="tree-pane-head">
+                        <span className="tree-pane-title">Search tree</span>
                         <button
-                          className="button button-secondary button-small"
-                          onClick={() => void handleUndo()}
+                          type="button"
+                          className="icon-button subtle tree-drawer-close"
+                          aria-label="Close search tree"
+                          onClick={() => closeTreeDrawer(true)}
                         >
-                          <Undo2 size={14} /> Undo last change
+                          <X size={16} />
                         </button>
+                      </div>
+                      <SearchTree
+                        stages={stages}
+                        allCount={activeLibrary.coverage.searchable}
+                        activeIndex={viewIndex}
+                        activeResult={activeResult}
+                        loading={loadingStage}
+                        selectedDocumentId={selectedTreeDocumentGroup?.document.id ?? null}
+                        newStepId={newStepArrival?.stageId ?? null}
+                        newStepNonce={newStepArrival?.nonce ?? 0}
+                        disabled={loadingStage || searchBusy}
+                        onSelectRoot={handleSelectTreeRoot}
+                        onSelectStage={handleSelectTreeStage}
+                        onSelectDocument={handleSelectTreeDocument}
+                      />
+                      <div className="tree-controls">
+                        <button
+                          type="button"
+                          className="button button-quiet button-small"
+                          onClick={() => void handleUndo()}
+                          disabled={!activeInv.undoAvailable || searchBusy}
+                          title="Undo the last search change, including replaced steps"
+                        >
+                          <Undo2 size={14} /> Undo narrowing
+                        </button>
+                        <button
+                          type="button"
+                          className="button button-quiet button-small"
+                          onClick={() => void handleNewInvestigation()}
+                          title="Start a fresh investigation. This saved trail stays in Recent."
+                        >
+                          <RotateCcw size={14} /> Start over
+                        </button>
+                      </div>
+                    </aside>
+
+                    {isNarrow && treeDrawerOpen && (
+                      <div
+                        className="tree-drawer-scrim"
+                        aria-hidden="true"
+                        onClick={() => closeTreeDrawer(true)}
+                      />
+                    )}
+
+                    <div className="result-pane">
+                      <div
+                        className={`result-layer results-layer ${
+                          selectedHit ? "is-covered" : ""
+                        } ${revealNewStage ? "is-revealing" : ""}`}
+                        aria-hidden={selectedHit ? true : undefined}
+                      >
+                        {loadingStage ? (
+                          <div className="result-loading" role="status">
+                            <LoaderCircle size={18} className="spin" aria-hidden="true" />
+                            Loading step…
+                          </div>
+                        ) : activeStage && activeResult ? (
+                          <ResultsList
+                            result={activeResult}
+                            stages={stages}
+                            selectedHit={selectedHit}
+                            onSelectHit={(hit) => void handleSelectHit(hit)}
+                            onEditStep={handleEditStep}
+                            onSearchEntireLibrary={handleNoResultsGlobal}
+                            globalSearchBusy={globalBusy}
+                            controlsDisabled={searchBusy || indexingThisLibrary}
+                            documentFilter={selectedTreeDocumentGroup}
+                            onClearDocumentFilter={() => setSelectedTreeDocumentId(null)}
+                          />
+                        ) : activeStage ? (
+                          <div className="result-loading" role="status">
+                            This step could not be loaded. Select it again to retry.
+                          </div>
+                        ) : (
+                          <div className="root-view">
+                            <span className="root-view-icon" aria-hidden="true">
+                              <FileText size={22} />
+                            </span>
+                            <h2>
+                              Starting set: all{" "}
+                              {plural(activeLibrary.coverage.searchable, "searchable document")}
+                            </h2>
+                            <p>
+                              You’re viewing the whole library. Enter a search above to start a new
+                              trail from here. Your existing trail will be replaced, and Undo can
+                              bring it back.
+                            </p>
+                            {activeInv.undoAvailable && (
+                              <button
+                                type="button"
+                                className="button button-secondary button-small"
+                                onClick={() => void handleUndo()}
+                              >
+                                <Undo2 size={14} /> Undo last change
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+
+                      {selectedHit && (
+                        <div
+                          className={`result-layer evidence-layer ${
+                            evidenceClosing ? "is-closing" : ""
+                          }`}
+                        >
+                          <EvidencePane
+                            hit={selectedHit}
+                            preview={preview}
+                            loading={previewLoading}
+                            error={previewError}
+                            onClose={handleClosePreview}
+                            onRetry={() => void handleSelectHit(selectedHit)}
+                            onOpenOriginal={(id) => void handleOpenOriginal(id)}
+                            onOpenPdfPage={(id, page) => void handleOpenPdfPage(id, page)}
+                            onCopyCitation={() => void handleCopyCitation()}
+                          />
+                        </div>
                       )}
                     </div>
-                  )}
+                  </div>
                 </div>
               ) : (
                 <div className="page-scroll">
@@ -1408,20 +1708,6 @@ export default function App() {
             </>
           )}
         </div>
-
-        {selectedHit && (
-          <EvidencePane
-            hit={selectedHit}
-            preview={preview}
-            loading={previewLoading}
-            error={previewError}
-            onClose={handleClosePreview}
-            onRetry={() => void handleSelectHit(selectedHit)}
-            onOpenOriginal={(id) => void handleOpenOriginal(id)}
-            onOpenPdfPage={(id, page) => void handleOpenPdfPage(id, page)}
-            onCopyCitation={() => void handleCopyCitation()}
-          />
-        )}
       </div>
 
       {addingOpen && activeLibrary && (

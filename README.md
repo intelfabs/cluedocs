@@ -15,7 +15,7 @@ all indexed documents
 
 Every later search reads the **full extracted content** of the documents kept by the previous step, not just the snippets or pages that matched before. Every step stays in a visible trail and can be reopened, edited, undone, or restored.
 
-> **Status: v0.1.0, early open-source preview.** There are no prebuilt binaries or GitHub releases yet — build from source while the product is under active development.
+> **Status: v0.1.1, open-source preview.** Prebuilt Windows x64 downloads are available from [GitHub Releases](https://github.com/intelfabs/cluedocs/releases): an unsigned installer `.exe` and a portable `.zip`.
 
 ![ClueDocs after three successive narrowing steps, using synthetic documents](docs/screenshots/04-narrowed-trail.png)
 
@@ -45,10 +45,23 @@ npm run tauri build           # release exe + Windows installer
 Local build outputs:
 
 - `target/release/cluedocs.exe`
-- `target/release/bundle/nsis/ClueDocs_0.1.0_x64-setup.exe`
+- `target/release/bundle/nsis/ClueDocs_0.1.1_x64-setup.exe`
 - `target/release/cluedocs-cli.exe`
 
 The installer is not code-signed yet. Windows SmartScreen may warn when running a locally built installer. Publishing under a trusted certificate is a future distribution task.
+
+### Release packages
+
+GitHub Releases for v0.1.1 provide two Windows x64 downloads:
+
+- `ClueDocs_0.1.1_x64-setup.exe` — unsigned NSIS installer.
+- `ClueDocs_0.1.1_x64-portable.zip` — extract anywhere and run `ClueDocs.exe`; portable data is kept in `ClueDocsData` beside the executable, with PDFium and licence notices included.
+
+Both require Windows 10/11 x64 and the Microsoft Edge WebView2 Runtime. To reproduce the release assets after `npm run tauri build`:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-release.ps1 -Version 0.1.1
+```
 
 For an isolated development run:
 
@@ -200,24 +213,24 @@ Stored metadata includes canonical path, format, extension, byte size, modified 
 ## Privacy
 
 - Runtime is fully local and offline: no accounts, telemetry, analytics, crash uploads, ads, remote scripts, update checks, LLMs, embeddings, or semantic ranking.
-- App data lives under `%LOCALAPPDATA%\ClueDocs\`:
+- Installed app data lives under `%LOCALAPPDATA%\ClueDocs\`; the portable build uses `ClueDocsData\` beside `ClueDocs.exe` (detected by the bundled `ClueDocs.portable` marker):
   - `cluedocs.sqlite3` — libraries, sources, metadata, raw/normalized block text, investigations, undo stack, settings;
   - `webview\` — WebView2 profile for the interface;
   - `logs\cluedocs.log` — bounded local operational log, rotated at 512 KiB. Logs contain timestamps, phases, and counts only: no document text, filenames, queries, or paths.
 - Development overrides: `CLUEDOCS_DATA_DIR` redirects app data; `CLUEDOCS_PDFIUM_PATH` chooses a PDFium DLL; `CLUEDOCS_INDEX_THREADS` bounds the non-PDF worker pool (1–8).
 - Selected source files are strictly read-only. App writes go only to the app data directory, exports/copies the user explicitly requests, and nothing under the selected sources.
-- Deleting `%LOCALAPPDATA%\ClueDocs` with the app closed, or using a fresh data directory, returns ClueDocs to its empty state.
+- Deleting `%LOCALAPPDATA%\ClueDocs` (or `ClueDocsData` for the portable build) with the app closed, or using a fresh data directory, returns ClueDocs to its empty state.
 - `.gitignore` excludes build output, SQLite/WAL files, logs, local app/benchmark data, private corpus folders, and document extensions. Synthetic fixtures under `fixtures/synthetic-library/` are explicitly re-included.
 
 ## Keyboard and accessibility
 
 - **Ctrl+K** or **Ctrl+F** focuses and selects search; **Enter** runs the primary search.
 - **Ctrl+Z** undoes the last narrowing when focus is not in an editable control.
-- **Esc** closes an open dialog or the export menu.
+- **Esc** closes an open dialog, the export menu, or the narrow-layout search-tree drawer.
 - Dialogs use `role="dialog"`, `aria-modal`, labelled titles, focus entry, Tab trapping, and focus restoration.
-- Mode controls are a labelled radio group; checkboxes are real labels; icon buttons have accessible names; trail crumbs and sidebar selections use `aria-current`; expandable groups use `aria-expanded`.
+- Mode controls are a labelled radio group; checkboxes are real labels; icon buttons have accessible names; search-tree steps, filtered document leaves, and sidebar selections use `aria-current`; expandable branches use `aria-expanded`.
 - Format and status meanings never rely on colour alone; focus rings are visible.
-- `prefers-reduced-motion: reduce` collapses decorative transitions/animations and turns the indeterminate progress bar static without hiding content.
+- `prefers-reduced-motion: reduce` collapses decorative transitions/animations and turns the indeterminate progress ring and activity bar static without hiding content or textual progress feedback.
 
 ## Screenshots
 
@@ -226,10 +239,12 @@ All captures use synthetic fixtures only.
 | | |
 |---|---|
 | ![Empty state](docs/screenshots/01-empty-state.png) Fresh install — welcoming empty state | ![Library ready](docs/screenshots/02-library-ready.png) Library after first index |
-| ![First search](docs/screenshots/03-first-search.png) First exact-phrase search | ![Narrowed trail](docs/screenshots/04-narrowed-trail.png) Three narrowing steps |
-| ![Evidence preview](docs/screenshots/05-evidence-preview.png) Evidence preview at 1280×800 | ![Wide evidence pane](docs/screenshots/06-wide-evidence-pane.png) Evidence pane beside results on a wide window |
+| ![First search](docs/screenshots/03-first-search.png) First exact-phrase search | ![Narrowed trail](docs/screenshots/04-narrowed-trail.png) Three narrowing steps in the search tree |
+| ![Evidence preview](docs/screenshots/05-evidence-preview.png) Evidence embedded in the right pane at 1280×800 | ![Wide evidence pane](docs/screenshots/06-wide-evidence-pane.png) Evidence stays in the right pane on a wide window |
 | ![Coverage dialog](docs/screenshots/07-sources-and-coverage.png) Sources & coverage | ![Export menu](docs/screenshots/08-export-menu.png) Export options |
-| ![Laptop width](docs/screenshots/09-laptop-width.png) 1024×700 layout | |
+| ![Laptop width](docs/screenshots/09-laptop-width.png) 1024×700 three-pane layout | ![Document view filter](docs/screenshots/10-tree-document-filter.png) Selecting a tree document filters only the result pane |
+| ![Search tree drawer](docs/screenshots/11-search-tree-drawer.png) Slide-over search tree below 980px | ![Large stage](docs/screenshots/12-search-tree-large-stage.png) Bounded disclosure for a 3,001-document stage |
+| ![Index progress](docs/screenshots/13-index-progress.png) Index progress ring, real counts, current file, and honest ETA | ![Long non-Latin label](docs/screenshots/14-long-nonlatin-label.png) Long non-Latin document label with full-value title |
 
 ## Architecture
 
@@ -271,10 +286,10 @@ docs/                   Screenshots + dependency inventory
 |---|---|---|
 | Rust unit tests (18) | `cargo test -p cluedocs-core --lib` | normalization/raw offsets, exact/prefix matching and boundaries, invalid input, encodings, Markdown headings, copy hash/collision behavior, path validation |
 | Rust integration tests (7) | `cargo test -p cluedocs-core --test integration -- --test-threads=1` | fresh empty data, synthetic mixed-format indexing, special PDF/DOCX cases, successive narrowing, exact/prefix variants, path scope, incremental refresh/reconciliation, undo, copy, CSV/HTML exports, cancellation |
-| Frontend unit/component tests (6) | `npm test` | result terminology, highlight range handling, helper copy, scope actions, disabled states |
-| Desktop E2E | `node tests/e2e/run-e2e.mjs target/release/cluedocs.exe` | launches the real app with isolated data/WebView2 profile; empty state, typed path add, indexing, narrowing, trail, evidence preview, undo, rename, no-results fallback, runtime copy/export commands, restart/resume, Ctrl+K, Ctrl+Z, fresh-data reset |
+| Frontend unit/component tests (30) | `npm test` | result terminology, highlight range handling, helper copy, scope actions, disabled states; honest ETA estimator; index ring/count/pause/cancel/error states; search-tree selection, large-stage disclosure and scope isolation |
+| Desktop E2E | `node tests/e2e/run-e2e.mjs target/release/cluedocs.exe` | launches the real app with isolated data/WebView2 profile; empty state, typed path add, indexing, search tree navigation, document view filter and scope isolation, embedded evidence and scroll return, 1024/1280/1440 layouts, slide-over drawer, keyboard, reduced motion, long/non-Latin labels, large-stage bounded disclosure, undo/start over, rename, no-results fallback, runtime copy/export commands, restart/resume, Ctrl+K, Ctrl+Z, fresh-data reset |
 
-The release executable passed the 48-assertion desktop E2E suite on Windows 11 x64. The E2E harness uses an isolated `CLUEDOCS_DATA_DIR` and communicates with WebView2 via CDP.
+The release executable passed the desktop E2E suite on Windows 11 x64. The E2E harness uses an isolated `CLUEDOCS_DATA_DIR` and communicates with WebView2 via CDP.
 
 ### Synthetic benchmark
 
@@ -291,7 +306,7 @@ Timings are single-run measurements on synthetic data and include scope resoluti
 
 ## Known limitations
 
-- **Early preview:** v0.1.0 has no prebuilt releases yet; the installer is unsigned and SmartScreen may warn.
+- **Early preview:** v0.1.1 releases are unsigned; Windows SmartScreen may warn on first launch.
 - **No OCR:** scanned PDFs and images inside DOCX are never searched. PDFs with partial text layers show only pages containing extractable text.
 - **DOCX:** paragraph/table positions only; no fixed page mapping. Headers, footers, comments, footnotes, tracked deletions, drawing/text-box content, and field instructions are excluded. Nested tables are flattened into the enclosing cell. Password-protected and legacy `.doc` files are not decrypted.
 - **Other formats:** unsupported files are listed, never searched.

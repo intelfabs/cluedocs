@@ -1,5 +1,6 @@
-import { useEffect, useMemo } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import {
+  ArrowLeft,
   ArrowUpRight,
   BookOpenText,
   Copy,
@@ -7,7 +8,6 @@ import {
   FileSearch,
   LoaderCircle,
   MapPin,
-  X,
 } from "lucide-react";
 import type { BlockPreview, DocumentSummary, Locator, Occurrence } from "../types";
 import { FORMAT_LABEL, formatBytes, formatDate } from "../utils";
@@ -82,6 +82,8 @@ export function EvidencePane({
   onOpenPdfPage,
   onCopyCitation,
 }: EvidencePaneProps) {
+  const backRef = useRef<HTMLButtonElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
   const parts = useMemo(() => {
     if (!preview) return [];
     return markedParts(
@@ -94,11 +96,15 @@ export function EvidencePane({
     );
   }, [preview, hit.occurrences, hit.focusStart, hit.focusEnd]);
 
+  useEffect(() => {
+    backRef.current?.focus({ preventScroll: true });
+  }, [hit.blockId]);
+
   // Bring the selected occurrence into view inside the reading pane.
   useEffect(() => {
     if (!preview) return;
     const frame = window.requestAnimationFrame(() => {
-      const target = document.querySelector<HTMLElement>(".evidence-text .focus-mark");
+      const target = scrollRef.current?.querySelector<HTMLElement>(".evidence-text .focus-mark");
       target?.scrollIntoView({ block: "center", behavior: "auto" });
     });
     return () => window.cancelAnimationFrame(frame);
@@ -122,13 +128,17 @@ export function EvidencePane({
   return (
     <aside className="evidence-pane" aria-label="Evidence preview">
       <header className="evidence-header">
-        <div>
-          <span className="eyebrow">Evidence preview</span>
+        <button
+          ref={backRef}
+          type="button"
+          className="button button-secondary button-small evidence-back"
+          onClick={onClose}
+        >
+          <ArrowLeft size={15} aria-hidden="true" /> Back to results
+        </button>
+        <div className="evidence-heading">
           <h2>Read in context</h2>
         </div>
-        <button className="icon-button" aria-label="Close evidence preview" onClick={onClose}>
-          <X size={18} />
-        </button>
       </header>
 
       <div className="evidence-meta">
@@ -163,7 +173,7 @@ export function EvidencePane({
         </span>
       </div>
 
-      <div className="evidence-scroll">
+      <div className="evidence-scroll" ref={scrollRef}>
         {loading && (
           <div className="evidence-loading" role="status">
             <LoaderCircle size={20} className="spin" /> Loading passage…

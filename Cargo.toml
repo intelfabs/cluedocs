@@ -3,7 +3,7 @@ members = ["crates/cluedocs-core", "crates/cluedocs-cli", "src-tauri"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 
@@ -13,4 +13,3 @@ lto = true
 opt-level = "s"
 panic = "abort"
 strip = true
-

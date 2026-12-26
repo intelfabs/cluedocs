@@ -1,7 +1,7 @@
 {
   "name": "cluedocs",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "ClueDocs — Search. Narrow. Find the evidence.",
   "license": "MIT",
   "type": "module",
@@ -38,4 +38,3 @@
     "vitest": "^2.1.8"
   }
 }
-

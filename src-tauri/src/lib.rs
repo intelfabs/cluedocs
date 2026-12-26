@@ -114,6 +114,15 @@ fn data_directory(app: &AppHandle) -> PathBuf {
             return PathBuf::from(trimmed);
         }
     }
+    // Portable builds ship a marker file beside the executable and keep their
+    // SQLite data, logs, and WebView2 profile in a sibling folder.
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            if dir.join("ClueDocs.portable").is_file() {
+                return dir.join("ClueDocsData");
+            }
+        }
+    }
     if let Ok(local) = app.path().local_data_dir() {
         return local.join("ClueDocs");
     }
