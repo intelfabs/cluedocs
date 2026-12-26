@@ -7,6 +7,21 @@ __pycache__/
 *.pyc
 *.tsbuildinfo
 
+# Packaged releases, installers, and portable builds (attach these to GitHub Releases; never commit them)
+*.exe
+*.msi
+*.msix
+*.appx
+*.pdb
+*.zip
+*.7z
+*.tar.gz
+/portable/
+/release/
+/artifacts/
+/bundle/
+/installer/
+
 # ClueDocs local application data: SQLite indexes, extracted text, settings, logs
 /.dev-data/
 /.e2e-data/
