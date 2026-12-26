@@ -1,0 +1,411 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
+import {
+  ChevronDown,
+  ChevronRight,
+  FileSearch,
+  LoaderCircle,
+  Pencil,
+  SearchX,
+} from "lucide-react";
+import type {
+  DocumentHitGroup,
+  LocationHitGroup,
+  Occurrence,
+  StageRecord,
+  StageResult,
+} from "../types";
+import {
+  FORMAT_LABEL,
+  formatBytes,
+  formatDate,
+  modeLabel,
+  plural,
+  resultHeadline,
+} from "../utils";
+import type { SelectedHit } from "./EvidencePane";
+
+interface ResultsListProps {
+  result: StageResult;
+  stages: StageRecord[];
+  selectedHit: SelectedHit | null;
+  onSelectHit: (hit: SelectedHit) => void;
+  onEditStep: () => void;
+  onSearchEntireLibrary: () => void;
+  globalSearchBusy: boolean;
+  controlsDisabled: boolean;
+}
+
+type ResultRow =
+  | { type: "group"; groupIndex: number; group: DocumentHitGroup }
+  | {
+      type: "location";
+      groupIndex: number;
+      group: DocumentHitGroup;
+      locationIndex: number;
+      location: LocationHitGroup;
+    };
+
+export function ResultsList({
+  result,
+  stages,
+  selectedHit,
+  onSelectHit,
+  onEditStep,
+  onSearchEntireLibrary,
+  globalSearchBusy,
+  controlsDisabled,
+}: ResultsListProps) {
+  const stageIndex = stages.findIndex((stage) => stage.id === result.stageId);
+  const stage = stageIndex >= 0 ? stages[stageIndex] : null;
+  const [expanded, setExpanded] = useState<Set<number>>(new Set());
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const resetKey = `${result.stageId}:${result.matchedDocumentCount}:${result.totalOccurrences}:${result.groups
+    .map((group) => group.document.id)
+    .join(",")}`;
+
+  useEffect(() => {
+    const initial = new Set<number>();
+    const count = Math.min(result.groups.length, result.groups.length <= 6 ? 6 : 4);
+    for (let index = 0; index < count; index += 1) initial.add(index);
+    setExpanded(initial);
+    scrollRef.current?.scrollTo({ top: 0 });
+    // resetKey is the identity of this result set.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [resetKey]);
+
+  const rows = useMemo(() => {
+    const built: ResultRow[] = [];
+    result.groups.forEach((group, groupIndex) => {
+      built.push({ type: "group", groupIndex, group });
+      if (expanded.has(groupIndex)) {
+        group.locations.forEach((location, locationIndex) => {
+          built.push({
+            type: "location",
+            groupIndex,
+            group,
+            locationIndex,
+            location,
+          });
+        });
+      }
+    });
+    return built;
+  }, [result.groups, expanded]);
+
+  const virtualizer = useVirtualizer({
+    count: rows.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: (index) => (rows[index]?.type === "group" ? 82 : 150),
+    overscan: 6,
+  });
+
+  const toggleGroup = (index: number) => {
+    setExpanded((previous) => {
+      const next = new Set(previous);
+      if (next.has(index)) next.delete(index);
+      else next.add(index);
+      return next;
+    });
+  };
+
+  const selectOccurrence = (
+    group: DocumentHitGroup,
+    location: LocationHitGroup,
+    occurrence: Occurrence,
+  ) => {
+    onSelectHit({
+      blockId: location.blockId,
+      document: group.document,
+      locator: location.locator,
+      locatorLabel: location.locatorLabel,
+      heading: location.heading,
+      occurrences: location.occurrences,
+      focusStart: occurrence.rawStart,
+      focusEnd: occurrence.rawEnd,
+      stageId: result.stageId,
+      query: result.query,
+      mode: result.mode,
+      matchCase: result.matchCase,
+    });
+  };
+
+  const scopeIsLibrary = result.scopeKind === "library";
+  const scopeCount = result.scopeDocumentCount;
+  const reductionPercent =
+    scopeCount > 0 ? Math.round((result.removedDocumentCount / scopeCount) * 100) : 0;
+  const remainingPercent = scopeCount > 0 ? (result.matchedDocumentCount / scopeCount) * 100 : 0;
+  const stagePosition = stage?.position ?? stageIndex + 1;
+
+  return (
+    <section
+      className={`results-shell ${result.groups.length > 0 ? "has-results" : "no-results-shell"}`}
+      aria-label="Search results"
+    >
+      <div className="stage-summary">
+        <div className="stage-summary-main">
+          <div className="stage-kicker">
+            <span>
+              Step {stagePosition} <span className="dot-separator">·</span>{" "}
+              {modeLabel(result.mode, result.matchCase)}
+            </span>
+          </div>
+          <h2 className="result-headline">{resultHeadline(result)}</h2>
+          <p className="result-subline">
+            {scopeIsLibrary ? (
+              <>
+                Searched all <strong>{plural(scopeCount, "searchable document")}</strong> in this
+                library
+              </>
+            ) : (
+              <>
+                Searched every indexed location in the{" "}
+                <strong>{plural(scopeCount, "document")}</strong> kept from the previous step
+              </>
+            )}
+            <span className="dot-separator"> · </span>
+            <strong>{result.removedDocumentCount} removed</strong>
+            {scopeCount > 0 && ` (${reductionPercent}% narrower)`}
+          </p>
+          <div className="narrow-meter" aria-hidden="true">
+            <div className="narrow-meter-fill" style={{ width: `${remainingPercent}%` }} />
+          </div>
+          <div className="narrow-meter-labels">
+            <span>{scopeCount} candidates before this step</span>
+            <span>{result.matchedDocumentCount} remain</span>
+          </div>
+          {result.formatBreakdown.length > 0 && (
+            <div className="format-breakdown" aria-label="Format breakdown">
+              {result.formatBreakdown.map((item) => (
+                <span key={item.format} className={`format-chip format-chip-${item.format}`}>
+                  <span className={`format-badge format-${item.format}`}>
+                    {FORMAT_LABEL[item.format]}
+                  </span>
+                  {plural(item.documents, "document")} · {plural(item.occurrences, "match", "matches")} on{" "}
+                  {plural(item.locations, "location")}
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+        <div className="stage-summary-actions">
+          <button
+            className="button button-secondary button-small"
+            onClick={onEditStep}
+            disabled={controlsDisabled}
+          >
+            <Pencil size={14} /> Edit this step
+          </button>
+        </div>
+      </div>
+
+      {result.groups.length === 0 ? (
+        <div className="no-results" role="status">
+          <span className="no-results-icon" aria-hidden="true">
+            <SearchX size={26} />
+          </span>
+          <h2>
+            {scopeIsLibrary
+              ? "No matches in the entire library"
+              : `No matches in these ${plural(scopeCount, "document")}`}
+          </h2>
+          <p>
+            <strong>“{result.query}”</strong> was searched as{" "}
+            {result.mode === "exact" ? "an exact, whole-word phrase" : "a word-family prefix"}
+            {result.matchCase ? " with Match case on" : ""} across the full extracted text of{" "}
+            {plural(scopeCount, "document")}. No document matched.
+          </p>
+          <ul className="no-results-tips">
+            <li>Check the spelling, or turn off Match case.</li>
+            <li>
+              {result.mode === "exact"
+                ? "For word endings, try Word family with a prefix."
+                : "Word family matches the start of a word only."}
+            </li>
+            {!scopeIsLibrary && (
+              <li>The wording may exist elsewhere in the library, outside this narrowed set.</li>
+            )}
+          </ul>
+          <div className="no-results-actions">
+            {!scopeIsLibrary ? (
+              <button
+                className="button button-primary"
+                onClick={onSearchEntireLibrary}
+                disabled={globalSearchBusy}
+              >
+                {globalSearchBusy ? <LoaderCircle size={16} className="spin" /> : null}
+                Search entire library
+              </button>
+            ) : null}
+            <button
+              className={`button ${scopeIsLibrary ? "button-primary" : "button-secondary"}`}
+              onClick={onEditStep}
+              disabled={controlsDisabled}
+            >
+              <Pencil size={15} /> Edit this search
+            </button>
+          </div>
+          {!scopeIsLibrary && (
+            <p className="no-results-footnote">
+              Searching the entire library starts a fresh trail from all documents. Undo can bring
+              this narrowed trail back.
+            </p>
+          )}
+        </div>
+      ) : (
+        <>
+          <div className="results-toolbar">
+            <span className="results-toolbar-label">
+              <FileSearch size={15} aria-hidden="true" />
+              Matches by document
+            </span>
+            <span className="results-toolbar-hint">Select any passage to preview it in context</span>
+            <div className="results-toolbar-actions">
+              <button
+                className="text-button"
+                onClick={() =>
+                  setExpanded(new Set(result.groups.map((_, index) => index)))
+                }
+              >
+                Expand all
+              </button>
+              <span aria-hidden="true">·</span>
+              <button className="text-button" onClick={() => setExpanded(new Set())}>
+                Collapse all
+              </button>
+            </div>
+          </div>
+          <div className="results-scroll" ref={scrollRef}>
+            <div className="results-virtual" style={{ height: `${virtualizer.getTotalSize()}px` }}>
+              {virtualizer.getVirtualItems().map((virtualRow) => {
+                const row = rows[virtualRow.index];
+                if (!row) return null;
+                if (row.type === "group") {
+                  const isExpanded = expanded.has(row.groupIndex);
+                  const doc = row.group.document;
+                  return (
+                    <div
+                      key={`group-${doc.id}`}
+                      data-index={virtualRow.index}
+                      ref={virtualizer.measureElement}
+                      className="result-virtual-row"
+                      style={{ transform: `translateY(${virtualRow.start}px)` }}
+                    >
+                      <div className={`doc-group ${isExpanded ? "is-expanded" : ""}`}>
+                        <button
+                          className="doc-group-header"
+                          aria-expanded={isExpanded}
+                          onClick={() => toggleGroup(row.groupIndex)}
+                          data-testid="result-document"
+                          data-document-name={doc.displayName}
+                        >
+                          <span className="doc-expand-icon" aria-hidden="true">
+                            {isExpanded ? <ChevronDown size={18} /> : <ChevronRight size={18} />}
+                          </span>
+                          <span className={`format-badge format-${doc.format ?? "unknown"}`}>
+                            {doc.format ? FORMAT_LABEL[doc.format] : "FILE"}
+                          </span>
+                          <span className="doc-group-text">
+                            <span className="doc-group-name" title={doc.displayName}>
+                              {doc.displayName}
+                            </span>
+                            <span className="doc-group-path" title={doc.relativePath}>
+                              {doc.relativePath}
+                            </span>
+                          </span>
+                          <span className="doc-group-meta">
+                            <span className="doc-group-facts">
+                              {formatBytes(doc.sizeBytes)} · Modified {formatDate(doc.modifiedIso)}
+                            </span>
+                            <span className="doc-group-status">Searchable</span>
+                          </span>
+                          <span className="doc-group-counts">
+                            <strong>{plural(row.group.occurrenceCount, "match", "matches")}</strong>
+                            <span>{plural(row.group.locationCount, "location")}</span>
+                          </span>
+                        </button>
+                        {!isExpanded && (
+                          <div className="doc-group-peek" aria-hidden="true">
+                            {row.group.locations[0]?.locatorLabel}
+                            {row.group.locationCount > 1 &&
+                              ` + ${row.group.locationCount - 1} more`}{" "}
+                            · {row.group.locations[0]?.occurrences[0]?.matchedText}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                }
+                const { location, group } = row;
+                const locationSelected = selectedHit?.blockId === location.blockId;
+                const nextRow = rows[virtualRow.index + 1];
+                const isLastInGroup =
+                  !nextRow || nextRow.type !== "location" || nextRow.groupIndex !== row.groupIndex;
+                return (
+                  <div
+                    key={`location-${location.blockId}`}
+                    data-index={virtualRow.index}
+                    ref={virtualizer.measureElement}
+                    className="result-virtual-row"
+                    style={{ transform: `translateY(${virtualRow.start}px)` }}
+                  >
+                    <div
+                      className={`location-card ${locationSelected ? "is-selected" : ""} ${isLastInGroup ? "is-last" : ""}`}
+                      data-testid="result-location"
+                      data-locator-label={location.locatorLabel}
+                    >
+                      <button
+                        className="location-header"
+                        onClick={() => selectOccurrence(group, location, location.occurrences[0])}
+                        aria-label={`${location.locatorLabel}, ${plural(
+                          location.occurrenceCount,
+                          "match",
+                          "matches",
+                        )}. Preview evidence.`}
+                      >
+                        <span className="location-spine" aria-hidden="true" />
+                        <span className="location-title">
+                          <strong>{location.locatorLabel}</strong>
+                          {location.heading && (
+                            <span className="location-section">Section: {location.heading}</span>
+                          )}
+                        </span>
+                        <span className="location-count">
+                          {plural(location.occurrenceCount, "match", "matches")} here
+                        </span>
+                      </button>
+                      <div className="snippet-list">
+                        {location.occurrences.map((occurrence) => {
+                          const focused =
+                            locationSelected &&
+                            selectedHit?.focusStart === occurrence.rawStart &&
+                            selectedHit?.focusEnd === occurrence.rawEnd;
+                          return (
+                            <button
+                              key={`${location.blockId}-${occurrence.indexAtLocation}`}
+                              className={`snippet-line ${focused ? "is-focused" : ""}`}
+                              onClick={() => selectOccurrence(group, location, occurrence)}
+                            >
+                              <span className="snippet-number" aria-hidden="true">
+                                {occurrence.indexAtLocation}
+                              </span>
+                              <span className="snippet-text">
+                                {occurrence.contextBefore}
+                                <mark>{occurrence.matchedText}</mark>
+                                {occurrence.contextAfter}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </>
+      )}
+    </section>
+  );
+}

@@ -1,0 +1,72 @@
+# Build output and tool caches
+/target/
+/node_modules/
+/dist/
+/src-tauri/gen/
+__pycache__/
+*.pyc
+*.tsbuildinfo
+
+# ClueDocs local application data: SQLite indexes, extracted text, settings, logs
+/.dev-data/
+/.e2e-data/
+/.local-data/
+/local-data/
+/app-data/
+/bench-data/
+/exports/
+/private/
+/private-docs/
+/corpus/
+/fixtures/private/
+**/__private__/
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.log.old
+
+# Private/local documents are never committed. Only generated synthetic fixtures
+# under fixtures/synthetic-library are explicitly re-included below.
+*.pdf
+*.docx
+*.doc
+*.xlsx
+*.pptx
+*.rtf
+*.odt
+*.ods
+*.odp
+!fixtures/synthetic-library/**/*.pdf
+!fixtures/synthetic-library/**/*.docx
+!fixtures/synthetic-library/**/*.xlsx
+!fixtures/synthetic-library/**/*.pptx
+
+# Private plain-text and Markdown corpora (project docs and synthetic fixtures stay allowed)
+/private/**/*.txt
+/private/**/*.md
+/private/**/*.markdown
+/private-docs/**/*.txt
+/private-docs/**/*.md
+/corpus/**/*.txt
+/corpus/**/*.md
+/fixtures/private/**/*.txt
+/fixtures/private/**/*.md
+/fixtures/private/**/*.markdown
+*.private.txt
+*.private.md
+*.local.txt
+*.local.md
+/docs/private/
+
+# Local machine state and environment
+.env
+.env.*
+*.local
+*.tmp
+Thumbs.db
+Desktop.ini

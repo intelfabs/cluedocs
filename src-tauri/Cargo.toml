@@ -1,0 +1,30 @@
+[package]
+name = "cluedocs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ClueDocs — a private local text-document investigation workspace"
+authors = ["ClueDocs contributors"]
+
+[lib]
+name = "cluedocs_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "cluedocs"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+cluedocs-core = { path = "../crates/cluedocs-core" }
+open = "5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+tauri-plugin-clipboard-manager = "2"
+tauri-plugin-dialog = "2"
+url = "2"
+

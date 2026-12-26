@@ -1,0 +1,255 @@
+import { useEffect, useMemo } from "react";
+import {
+  ArrowUpRight,
+  BookOpenText,
+  Copy,
+  ExternalLink,
+  FileSearch,
+  LoaderCircle,
+  MapPin,
+  X,
+} from "lucide-react";
+import type { BlockPreview, DocumentSummary, Locator, Occurrence } from "../types";
+import { FORMAT_LABEL, formatBytes, formatDate } from "../utils";
+
+export interface SelectedHit {
+  blockId: number;
+  document: DocumentSummary;
+  locator: Locator;
+  locatorLabel: string;
+  heading: string | null;
+  occurrences: Occurrence[];
+  focusStart: number;
+  focusEnd: number;
+  stageId: string;
+  query: string;
+  mode: "exact" | "prefix";
+  matchCase: boolean;
+}
+
+interface EvidencePaneProps {
+  hit: SelectedHit;
+  preview: BlockPreview | null;
+  loading: boolean;
+  error: string | null;
+  onClose: () => void;
+  onRetry: () => void;
+  onOpenOriginal: (documentId: string) => void;
+  onOpenPdfPage: (documentId: string, page: number) => void;
+  onCopyCitation: () => void;
+}
+
+interface MarkedRange {
+  start: number;
+  end: number;
+  focused: boolean;
+}
+
+function markedParts(raw: string, ranges: MarkedRange[]) {
+  const valid = ranges
+    .filter((range) => range.start < range.end && range.end <= raw.length)
+    .map((range) => ({ ...range }))
+    .sort((left, right) => left.start - right.start || Number(right.focused) - Number(left.focused));
+  const boundaries = new Set<number>([0, raw.length]);
+  for (const range of valid) {
+    boundaries.add(range.start);
+    boundaries.add(range.end);
+  }
+  const points = Array.from(boundaries).sort((left, right) => left - right);
+  const parts: { text: string; marked: boolean; focused: boolean }[] = [];
+  for (let index = 0; index < points.length - 1; index += 1) {
+    const start = points[index];
+    const end = points[index + 1];
+    if (start === end) continue;
+    const covering = valid.filter((range) => range.start <= start && range.end >= end);
+    parts.push({
+      text: raw.slice(start, end),
+      marked: covering.length > 0,
+      focused: covering.some((range) => range.focused),
+    });
+  }
+  return parts;
+}
+
+export function EvidencePane({
+  hit,
+  preview,
+  loading,
+  error,
+  onClose,
+  onRetry,
+  onOpenOriginal,
+  onOpenPdfPage,
+  onCopyCitation,
+}: EvidencePaneProps) {
+  const parts = useMemo(() => {
+    if (!preview) return [];
+    return markedParts(
+      preview.rawText,
+      hit.occurrences.map((occurrence) => ({
+        start: occurrence.rawStart,
+        end: occurrence.rawEnd,
+        focused: occurrence.rawStart === hit.focusStart && occurrence.rawEnd === hit.focusEnd,
+      })),
+    );
+  }, [preview, hit.occurrences, hit.focusStart, hit.focusEnd]);
+
+  // Bring the selected occurrence into view inside the reading pane.
+  useEffect(() => {
+    if (!preview) return;
+    const frame = window.requestAnimationFrame(() => {
+      const target = document.querySelector<HTMLElement>(".evidence-text .focus-mark");
+      target?.scrollIntoView({ block: "center", behavior: "auto" });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [preview, hit.focusStart, hit.focusEnd, hit.blockId]);
+
+  const format = preview?.document.format ?? hit.document.format;
+  const page =
+    preview?.locator.kind === "pdf_page"
+      ? preview.locator.page
+      : hit.locator.kind === "pdf_page"
+        ? hit.locator.page
+        : null;
+  const modeLabel =
+    hit.mode === "exact"
+      ? `Exact phrase${hit.matchCase ? " · Match case" : " · Ignore case"}`
+      : `Words starting with “${hit.query.replace(/\*+$/, "")}”${hit.matchCase ? " · Match case" : ""}`;
+  const focusedIndex = hit.occurrences.findIndex(
+    (occurrence) => occurrence.rawStart === hit.focusStart && occurrence.rawEnd === hit.focusEnd,
+  );
+
+  return (
+    <aside className="evidence-pane" aria-label="Evidence preview">
+      <header className="evidence-header">
+        <div>
+          <span className="eyebrow">Evidence preview</span>
+          <h2>Read in context</h2>
+        </div>
+        <button className="icon-button" aria-label="Close evidence preview" onClick={onClose}>
+          <X size={18} />
+        </button>
+      </header>
+
+      <div className="evidence-meta">
+        <div className="evidence-doc-line">
+          <span className={`format-badge format-${format ?? "unknown"}`}>
+            {format ? FORMAT_LABEL[format] : "FILE"}
+          </span>
+          <span className="evidence-filename" title={hit.document.displayName}>
+            {hit.document.displayName}
+          </span>
+        </div>
+        <div className="evidence-relpath" title={hit.document.relativePath}>
+          {hit.document.relativePath}
+        </div>
+        <div className="evidence-facts">
+          <span>{formatBytes(hit.document.sizeBytes)}</span>
+          <span>Modified {formatDate(hit.document.modifiedIso)}</span>
+          <span>{hit.document.pageCount && format === "pdf" ? `${hit.document.pageCount} physical pages` : `${hit.document.blockCount} locations`}</span>
+        </div>
+      </div>
+
+      <div className="evidence-locator-bar">
+        <div className="evidence-locator">
+          <MapPin size={16} aria-hidden="true" />
+          <div>
+            <strong>{preview?.locatorLabel ?? hit.locatorLabel}</strong>
+            {hit.heading && <span>Section: {hit.heading}</span>}
+          </div>
+        </div>
+        <span className="evidence-occurrence">
+          {focusedIndex >= 0 ? `Match ${focusedIndex + 1} of ${hit.occurrences.length} here` : `${hit.occurrences.length} here`}
+        </span>
+      </div>
+
+      <div className="evidence-scroll">
+        {loading && (
+          <div className="evidence-loading" role="status">
+            <LoaderCircle size={20} className="spin" /> Loading passage…
+          </div>
+        )}
+        {!loading && error && (
+          <div className="evidence-error" role="alert">
+            <FileSearch size={24} />
+            <strong>This passage can’t be shown</strong>
+            <p>{error}</p>
+            <button className="button button-secondary button-small" onClick={onRetry}>
+              Try again
+            </button>
+          </div>
+        )}
+        {!loading && !error && preview && (
+          <>
+            <div className="evidence-text-wrap">
+              <div className="evidence-text" lang="en">
+                {parts.map((part, index) =>
+                  part.marked ? (
+                    <mark
+                      key={index}
+                      className={part.focused ? "focus-mark" : undefined}
+                    >
+                      {part.text}
+                    </mark>
+                  ) : (
+                    <span key={index}>{part.text}</span>
+                  ),
+                )}
+              </div>
+            </div>
+            <div className="evidence-why">
+              <BookOpenText size={15} aria-hidden="true" />
+              <div>
+                <strong>Why this matched</strong>
+                <span>{modeLabel}</span>
+              </div>
+            </div>
+            {format === "docx" && (
+              <p className="evidence-note">
+                DOCX locations are paragraph or table-cell positions in the document. They are not
+                fixed page numbers. Opening the original lands at the top of the file.
+              </p>
+            )}
+            {(format === "txt" || format === "md") && (
+              <p className="evidence-note">
+                This location is an extracted line range. The full surrounding paragraph is shown
+                above.
+              </p>
+            )}
+            {format === "pdf" && (
+              <p className="evidence-note">
+                Page numbers are physical pages counted from the start of the PDF, not the labels
+                printed on a page.
+              </p>
+            )}
+          </>
+        )}
+      </div>
+
+      <footer className="evidence-actions">
+        {page !== null && format === "pdf" && (
+          <button
+            className="button button-primary"
+            onClick={() => onOpenPdfPage(hit.document.id, page)}
+          >
+            <ExternalLink size={16} /> Open PDF p.{page}
+          </button>
+        )}
+        <button
+          className={`button ${page !== null && format === "pdf" ? "button-secondary" : "button-primary"}`}
+          onClick={() => onOpenOriginal(hit.document.id)}
+        >
+          <ArrowUpRight size={16} /> Open original
+        </button>
+        <button
+          className="icon-button bordered"
+          aria-label="Copy this citation"
+          title="Copy citation"
+          onClick={onCopyCitation}
+        >
+          <Copy size={16} />
+        </button>
+      </footer>
+    </aside>
+  );
+}
