@@ -341,7 +341,9 @@ try {
   await waitForHeadline(page, "3 documents");
   assert(await treeStep(page, "letter to the editor").getAttribute("aria-current") === "true", "returning to the latest step restores it as current");
 
-  await page.getByRole("radio", { name: "Word family" }).click();
+  await page.locator(".composer-mode-trigger").click();
+  const modeMenu = page.getByRole("dialog", { name: "Search mode and options" });
+  await modeMenu.getByRole("radio", { name: "Word family" }).click();
   assert(
     (await page.locator("#query-input").getAttribute("placeholder")) === "Type a word or word start",
     "word-family placeholder uses plain language with no example phrase",
@@ -350,8 +352,9 @@ try {
     !/e\.g\.|invit|social media post/i.test(await page.locator("#query-input").getAttribute("placeholder")),
     "word-family placeholder contains no example or sample search",
   );
-  const helper = await page.locator("#composer-helper").innerText();
+  const helper = normalize(await modeMenu.innerText());
   assert(helper.includes("Matches words starting with invit"), "word family helper names the prefix plainly");
+  assert(helper.includes("This is prefix matching, not AI or semantic search"), "word family helper states prefix matching is not semantic search");
   await page.locator("#query-input").fill("invit*");
   await page.getByRole("button", { name: /Find within these 3 documents/i }).click();
   headline = await waitForHeadline(page, "2 documents");
@@ -661,7 +664,9 @@ try {
   const renamedSidebar = normalize(await page.locator(".sidebar").innerText());
   assert(renamedSidebar.includes("Campaign wording tree") && !/investigation/i.test(renamedSidebar), "renamed search appears in Saved searches with plain language");
 
-  await page.getByRole("radio", { name: "Exact phrase" }).click();
+  await page.locator(".composer-mode-trigger").click();
+  const exactModeMenu = page.getByRole("dialog", { name: "Search mode and options" });
+  await exactModeMenu.getByRole("radio", { name: "Exact phrase" }).click();
   assert(
     (await page.locator("#query-input").getAttribute("placeholder")) === "Type a word or phrase",
     "returning to Exact phrase restores the plain placeholder",
@@ -669,7 +674,11 @@ try {
   // Search entire library from a deep node adds a new root branch; nothing in
   // the old branch is replaced or truncated.
   await page.locator("#query-input").fill("social media post");
-  await page.getByRole("button", { name: "Search entire library", exact: true }).click();
+  await page.locator(".composer-scope-trigger").click();
+  await page
+    .getByRole("dialog", { name: "Search scope" })
+    .getByRole("button", { name: /Search entire library/ })
+    .click();
   await waitForTreeStepCount(page, 5);
   headline = await waitForHeadline(page, "5 documents");
   assert(headline === "5 documents · 7 matches on 7 locations", "library-wide search from a deep node shows its full results");

@@ -1,0 +1,97 @@
+name: Release Windows
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build and publish Windows x64
+    runs-on: windows-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Check out the tagged commit
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Verify tag matches project version
+        run: node scripts/verify-release-version.mjs "$env:GITHUB_REF_NAME"
+
+      - name: Run frontend tests
+        run: npm test
+
+      - name: Run Rust core tests
+        run: cargo test -p cluedocs-core -- --test-threads=1
+
+      - name: Build Tauri app and NSIS installer
+        run: npm run desktop:build
+
+      - name: Package installer and portable ZIP
+        run: |
+          $version = "$env:GITHUB_REF_NAME" -replace '^v', ''
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-release.ps1 -Version $version
+          Get-Content release\SHA256SUMS.txt
+
+      - name: Upload packaged release files as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cluedocs-${{ github.ref_name }}-windows-x64
+          path: release/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          $version = $env:TAG -replace '^v', ''
+          $notes = "docs/releases/$($env:TAG).md"
+          if (-not (Test-Path $notes)) { throw "Release notes not found: $notes" }
+          $assets = @(
+            "release/ClueDocs_${version}_x64-setup.exe",
+            "release/ClueDocs_${version}_x64-portable.zip",
+            "release/SHA256SUMS.txt"
+          )
+          foreach ($asset in $assets) {
+            if (-not (Test-Path $asset)) { throw "Release asset not found: $asset" }
+          }
+          $existing = gh release view $env:TAG --repo $env:GH_REPO --json tagName 2>$null
+          if ($LASTEXITCODE -eq 0 -and $existing) {
+            gh release upload $env:TAG $assets --repo $env:GH_REPO --clobber
+            if ($LASTEXITCODE -ne 0) { throw "Failed to upload release assets" }
+            gh release edit $env:TAG --repo $env:GH_REPO --title "ClueDocs $env:TAG" --notes-file $notes
+            if ($LASTEXITCODE -ne 0) { throw "Failed to update release notes" }
+          } else {
+            gh release create $env:TAG $assets --repo $env:GH_REPO --title "ClueDocs $env:TAG" --notes-file $notes --verify-tag
+            if ($LASTEXITCODE -ne 0) { throw "Failed to create GitHub Release" }
+          }
+          gh release view $env:TAG --repo $env:GH_REPO --json url,assets --jq '{url: .url, assets: [.assets[].name]}'

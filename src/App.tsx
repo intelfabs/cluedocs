@@ -36,7 +36,7 @@ import { IndexProgressCard } from "./components/IndexProgressCard";
 import { LibraryHome } from "./components/LibraryHome";
 import { RenameDialog } from "./components/RenameDialog";
 import { ResultsList } from "./components/ResultsList";
-import { SearchComposer } from "./components/SearchComposer";
+import { SearchComposer, type SearchComposerScope } from "./components/SearchComposer";
 import { SearchTree } from "./components/SearchTree";
 import { Sidebar } from "./components/Sidebar";
 import { ToastStack, type ToastMessage } from "./components/Toast";
@@ -65,7 +65,6 @@ import {
   formatBytes,
   formatDate,
   modeLabel,
-  parentStageIdOf,
   plural,
   slugify,
 } from "./utils";
@@ -138,7 +137,7 @@ function prefersReducedMotion(): boolean {
 export default function App() {
   const [booting, setBooting] = useState(true);
   const [bootError, setBootError] = useState<string | null>(null);
-  const [appVersion, setAppVersion] = useState("0.1.2");
+  const [appVersion, setAppVersion] = useState("0.2.0");
   const [pdfiumAvailable, setPdfiumAvailable] = useState(true);
   const [pdfiumMessage, setPdfiumMessage] = useState("");
   const [libraries, setLibraries] = useState<LibrarySummary[]>([]);
@@ -1141,7 +1140,6 @@ export default function App() {
   const activeStage = activeInv ? selectedStage : null;
   const activeResult =
     activeStage && stageResult && stageResult.stageId === activeStage.id ? stageResult : null;
-  const rootSelected = Boolean(activeInv) && !selectedStage;
   const composerVisible = Boolean(activeLibrary);
 
   const selectedTreeDocumentGroup = useMemo(() => {
@@ -1159,61 +1157,34 @@ export default function App() {
     setSelectedTreeDocumentId(null);
   }, [stageResult?.stageId]);
 
-  const scope = useMemo(() => {
+  const scope = useMemo<SearchComposerScope>(() => {
     if (!activeLibrary) {
-      return {
-        primaryLabel: "Find in all indexed documents",
-        scopeEyebrow: "First search",
-        scopeTitle: "",
-        scopeDetail: undefined as string | undefined,
-      };
+      return { kind: "global", searchable: 0 };
     }
     const searchable = activeLibrary.coverage.searchable;
     if (editingStage) {
-      const editingParentId = parentStageIdOf(editingStage);
-      const parentStage =
-        editingParentId != null
-          ? stages.find((stage) => stage.id === editingParentId)
-          : null;
-      return {
-        primaryLabel: "Update this search",
-        scopeEyebrow: "Editing search",
-        scopeTitle:
-          editingStage.scopeKind === "library"
-            ? `Same scope: all ${plural(editingStage.scopeDocumentCount, "searchable document")}`
-            : `Same scope: the ${plural(editingStage.scopeDocumentCount, "document")} matched by ${
-                parentStage ? `“${parentStage.query}”` : "its parent search"
-              }`,
-        scopeDetail:
-          "Recomputes this search and its descendants. Other branches stay untouched, and Undo restores the previous results.",
-      };
+      return { kind: "editing", count: editingStage.scopeDocumentCount };
     }
     if (activeInv && selectedStage) {
       const count = selectedStage.matchedDocumentCount;
       return {
-        primaryLabel:
-          count > 0 ? narrowButtonLabel(count) : "No documents to narrow inside",
-        scopeEyebrow: "Inside this search",
-        scopeTitle:
-          count > 0
-            ? `Inside ${plural(count, "document")} matched by “${selectedStage.query}”`
-            : `“${selectedStage.query}” matched no documents`,
-        scopeDetail:
-          count > 0
-            ? "Searches the full extracted content of these documents, not only the passages that matched before."
-            : "Edit this search, return to All documents, or search the entire library.",
+        kind: "documents",
+        count,
+        query: selectedStage.query,
+        searchable,
       };
     }
-    return {
-      primaryLabel: "Find in all indexed documents",
-      scopeEyebrow: activeInv ? "All documents" : "First search",
-      scopeTitle: `All ${plural(searchable, "searchable document")} in ${activeLibrary.library.name}`,
-      scopeDetail:
-        rootSelected && stages.length > 0
-          ? "Adds a new branch from All documents. Existing branches stay in the tree."
-          : "Searches the full extracted text of every indexed PDF, DOCX, TXT, and Markdown document.",
-    };
-  }, [activeInv, activeLibrary, editingStage, rootSelected, selectedStage, stages]);
+    return { kind: "global", searchable };
+  }, [activeInv, activeLibrary, editingStage, selectedStage]);
+
+  const primaryLabel =
+    scope.kind === "editing"
+      ? "Update this search"
+      : scope.kind === "documents"
+        ? scope.count > 0
+          ? narrowButtonLabel(scope.count)
+          : "No documents to narrow inside"
+        : "Find in all indexed documents";
 
   const submitPrimary = useCallback(() => {
     if (!activeLibrary) return;
@@ -1532,13 +1503,10 @@ export default function App() {
                       onMatchCaseChange={setMatchCase}
                       onSubmit={submitPrimary}
                       onGlobalSubmit={
-                        !editingStage && activeInv && selectedStage ? submitGlobal : undefined
+                        scope.kind === "documents" ? submitGlobal : undefined
                       }
-                      primaryLabel={scope.primaryLabel}
-                      scopeEyebrow={scope.scopeEyebrow}
-                      scopeTitle={scope.scopeTitle}
-                      scopeDetail={scope.scopeDetail}
-                      editing={Boolean(editingStage)}
+                      primaryLabel={primaryLabel}
+                      scope={scope}
                       onCancelEdit={
                         editingStage
                           ? () => {
@@ -1712,10 +1680,8 @@ export default function App() {
                         matchCase={matchCase}
                         onMatchCaseChange={setMatchCase}
                         onSubmit={submitPrimary}
-                        primaryLabel={scope.primaryLabel}
-                        scopeEyebrow={scope.scopeEyebrow}
-                        scopeTitle={scope.scopeTitle}
-                        scopeDetail={scope.scopeDetail}
+                        primaryLabel={primaryLabel}
+                        scope={scope}
                         disabled={composerDisabled}
                         disabledMessage={disabledMessage}
                         busy={searchBusy}

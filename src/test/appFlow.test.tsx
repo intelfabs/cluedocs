@@ -289,4 +289,139 @@ describe("App flows", () => {
     ).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /speech/ })).toBeNull();
   });
+
+  it("wires the compact composer to the selected stage and runs Search entire library globally", async () => {
+    const inv = treeInvestigation();
+    const bootstrap: Bootstrap = {
+      ...emptyBootstrap(),
+      libraries: [{ ...library, coverage }],
+      investigations: [
+        {
+          id: inv.id,
+          libraryId: inv.libraryId,
+          libraryName: inv.libraryName,
+          name: inv.name,
+          searchCount: inv.stages.length,
+          createdAt: inv.createdAt,
+          updatedAt: inv.updatedAt,
+        },
+      ],
+      activeLibrary: { ...libraryDetail, coverage },
+      activeInvestigation: inv,
+    };
+    const globalStage = stageRecord("stage-global", 3, "letter", 1, null);
+    const invAfterGlobal: InvestigationDetail = {
+      ...inv,
+      stages: [...inv.stages, globalStage],
+      activeStageId: globalStage.id,
+      undoAvailable: true,
+    };
+    mocks.bootstrap.mockResolvedValue(bootstrap);
+    mocks.getStageView.mockResolvedValue({
+      investigation: inv,
+      stageResult: stageResult("stage-post", "post"),
+      notice: null,
+    });
+    mocks.runSearch.mockResolvedValue({
+      investigation: invAfterGlobal,
+      stageResult: {
+        ...stageResult("stage-global", "letter"),
+        scopeKind: "library",
+        scopeDocumentCount: 9,
+      },
+      activeStageId: globalStage.id,
+      undoAvailable: true,
+      notice: null,
+    });
+
+    render(<App />);
+    const scopeTrigger = await screen.findByRole("button", {
+      name: "Inside 1 document",
+    });
+    expect(scopeTrigger).toHaveAttribute("aria-expanded", "false");
+    expect(
+      screen.getByRole("button", { name: "Find within this 1 document" }),
+    ).toBeDisabled();
+
+    fireEvent.click(scopeTrigger);
+    const scopeMenu = await screen.findByRole("dialog", {
+      name: "Search scope",
+    });
+    expect(
+      within(scopeMenu).getByText("Matched by “post”"),
+    ).toBeInTheDocument();
+    expect(
+      within(scopeMenu).getByText("All 9 searchable documents"),
+    ).toBeInTheDocument();
+    const globalButton = within(scopeMenu).getByRole("button", {
+      name: /Search entire library/,
+    });
+    expect(globalButton).toBeDisabled();
+
+    const input = screen.getByLabelText("Search query");
+    fireEvent.change(input, { target: { value: "letter" } });
+    expect(globalButton).toBeEnabled();
+    expect(
+      screen.getByRole("button", { name: "Find within this 1 document" }),
+    ).toBeEnabled();
+    fireEvent.click(globalButton);
+
+    await waitFor(() => expect(mocks.runSearch).toHaveBeenCalledTimes(1));
+    expect(mocks.runSearch).toHaveBeenCalledWith({
+      investigationId: "inv-1",
+      libraryId: "lib-1",
+      query: "letter",
+      mode: "exact",
+      matchCase: false,
+      target: { type: "global" },
+    });
+    expect(
+      await screen.findByRole("button", { name: "Inside 1 document" }),
+    ).toBeInTheDocument();
+    expect(input).toHaveValue("");
+  });
+
+  it("keeps the library-home composer in global scope and submits through its existing path", async () => {
+    const bootstrap: Bootstrap = {
+      ...emptyBootstrap(),
+      libraries: [{ ...library, coverage }],
+      activeLibrary: { ...libraryDetail, coverage },
+      activeInvestigation: null,
+    };
+    mocks.bootstrap.mockResolvedValue(bootstrap);
+    mocks.runSearch.mockResolvedValue({
+      investigation: treeInvestigation(),
+      stageResult: stageResult("stage-speech", "speech"),
+      activeStageId: "stage-speech",
+      undoAvailable: false,
+      notice: null,
+    });
+
+    render(<App />);
+    expect(await screen.findByText("All 9 documents")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /All 9 documents/ }),
+    ).not.toBeInTheDocument();
+    const input = screen.getByLabelText("Search query");
+    const submit = screen.getByRole("button", {
+      name: "Find in all indexed documents",
+    });
+    expect(submit).toBeDisabled();
+    fireEvent.change(input, { target: { value: "speech" } });
+    expect(submit).toBeEnabled();
+    fireEvent.keyDown(input, { key: "Enter", code: "Enter" });
+
+    await waitFor(() => expect(mocks.runSearch).toHaveBeenCalledTimes(1));
+    expect(mocks.runSearch).toHaveBeenCalledWith({
+      investigationId: null,
+      libraryId: "lib-1",
+      query: "speech",
+      mode: "exact",
+      matchCase: false,
+      target: { type: "global" },
+    });
+    expect(
+      await screen.findByRole("button", { name: "Inside 2 documents" }),
+    ).toBeInTheDocument();
+  });
 });

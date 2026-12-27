@@ -15,7 +15,7 @@ all indexed documents
 
 Every search inside a result set reads the **full extracted content** of the documents matched by its parent search, not just the snippets or pages that matched before. A saved search is one persistent tree: searching from **All documents** adds a new root-level branch, searching inside a selected node adds a child, and existing branches are never replaced. Every search node can be reopened, edited, recomputed with its descendants, or undone.
 
-> **Status: v0.1.2, local update (not yet released).** Prebuilt Windows x64 downloads for v0.1.1 remain available from [GitHub Releases](https://github.com/intelfabs/cluedocs/releases): an unsigned installer `.exe` and a portable `.zip`.
+> **Status: v0.2.0 released.** Prebuilt Windows x64 downloads are available from [GitHub Releases](https://github.com/intelfabs/cluedocs/releases/tag/v0.2.0): an unsigned installer `.exe` and a portable `.zip`. Release builds are produced on GitHub Actions from the tagged commit.
 
 ![ClueDocs after three successive narrowing searches, using synthetic documents](docs/screenshots/04-narrowed-trail.png)
 
@@ -45,22 +45,26 @@ npm run tauri build           # release exe + Windows installer
 Local build outputs:
 
 - `target/release/cluedocs.exe`
-- `target/release/bundle/nsis/ClueDocs_0.1.2_x64-setup.exe`
+- `target/release/bundle/nsis/ClueDocs_0.2.0_x64-setup.exe`
 - `target/release/cluedocs-cli.exe`
 
 The installer is not code-signed yet. Windows SmartScreen may warn when running a locally built installer. Publishing under a trusted certificate is a future distribution task.
 
 ### Release packages
 
-GitHub Releases for v0.1.1 provide two Windows x64 downloads:
+GitHub Releases for v0.2.0 provide two Windows x64 downloads:
 
-- `ClueDocs_0.1.1_x64-setup.exe` — unsigned NSIS installer.
-- `ClueDocs_0.1.1_x64-portable.zip` — extract anywhere and run `ClueDocs.exe`; portable data is kept in `ClueDocsData` beside the executable, with PDFium and licence notices included.
+- `ClueDocs_0.2.0_x64-setup.exe` — unsigned NSIS installer.
+- `ClueDocs_0.2.0_x64-portable.zip` — extract anywhere and run `ClueDocs.exe`; portable data is kept in `ClueDocsData` beside the executable, with PDFium and licence notices included.
 
-Both require Windows 10/11 x64 and the Microsoft Edge WebView2 Runtime. To reproduce the release assets after `npm run tauri build`:
+Both require Windows 10/11 x64 and the Microsoft Edge WebView2 Runtime. Release notes are kept in [`docs/releases/v0.2.0.md`](docs/releases/v0.2.0.md).
+
+Release builds are automated by the **Release Windows** GitHub Actions workflow ([`.github/workflows/release-windows.yml`](.github/workflows/release-windows.yml)). Pushing a `v*` tag runs the frontend and Rust core tests on a clean `windows-latest` runner, builds the Tauri app and NSIS installer, packages the portable ZIP and `SHA256SUMS.txt`, and publishes all three files to the GitHub Release for that tag.
+
+To reproduce the release assets locally after `npm run tauri build`:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-release.ps1 -Version 0.1.1
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-release.ps1 -Version 0.2.0
 ```
 
 For an isolated development run:
@@ -169,6 +173,14 @@ Anything else is listed as unsupported and never described as searched. RTF, ODT
 - **New Search** opens a fresh saved-search workspace while the previous tree stays available under **Saved searches**. **Start over** in the tree controls opens the same fresh workspace.
 - Counts are deterministic: matched documents, matched locations (blocks), and literal occurrences. Repeated hits in one page/paragraph/line count separately.
 - Mixed-format results say “documents” and “locations”. PDF-only results also say “pages”.
+
+### Compact search composer
+
+- The composer is one 48px toolbar: scope chip, borderless query field, mode trigger, and a single icon submit button. Enter runs the same submit path as the button.
+- The scope chip shows the selected stage’s matched-document count and opens a menu with **Search entire library**; that action still runs the existing global submit with the current query text. Global and editing states show a static chip because their scope is fixed.
+- The mode trigger opens **Exact phrase**, **Word family**, and **Match case** options with their plain-language explanations. A visible `Aa` mark reminds you when Match case is active.
+- Scope and mode popovers close on outside click or Escape (returning focus to the trigger), stay inside the viewport, and use native radios/checkbox semantics.
+- While editing, a rose outline and quiet note explain that the search and its descendants are recomputed and that Undo restores previous results; **Cancel edit** stays available. Disabled and busy feedback remains visible beneath the toolbar.
 
 ## Results, evidence, and saved searches
 
@@ -287,10 +299,11 @@ docs/                   Screenshots + dependency inventory
 |---|---|---|
 | Rust unit tests (18) | `cargo test -p cluedocs-core --lib` | normalization/raw offsets, exact/prefix matching and boundaries, invalid input, encodings, Markdown headings, copy hash/collision behavior, path validation |
 | Rust integration tests (8) | `cargo test -p cluedocs-core --test integration -- --test-threads=1` | fresh empty data, synthetic mixed-format indexing, special PDF/DOCX cases, successive narrowing, persistent branching tree (multiple roots/children, deep-node global search, restart, reconciliation, edit-recompute-undo, New Search separation), exact/prefix variants, path scope, incremental refresh, copy, CSV/HTML branch exports, cancellation |
-| Frontend unit/component tests (43) | `npm test` | result terminology, highlight range handling, helper copy, plain placeholders, scope actions, disabled states; honest ETA estimator; index ring/count/pause/cancel/error states; recursive search-tree rendering/collapse/auto-expand/large-stage disclosure; folder-picker auto-add with guarded submission, cancellation, errors, and first-library flow; Sidebar actions and saved-search metadata |
+| Frontend unit/component tests (51) | `npm test` | compact composer scope and mode popovers, global action, Match case indicator, Enter/clear, editing and cancel, busy and disabled feedback, scope accuracy, plain placeholders and helper copy; honest ETA estimator; index ring/count/pause/cancel/error states; recursive search-tree rendering/collapse/auto-expand/large-stage disclosure; folder-picker auto-add with guarded submission, cancellation, errors, and first-library flow; Sidebar actions and saved-search metadata |
 | Desktop E2E | `node tests/e2e/run-e2e.mjs target/release/cluedocs.exe` | launches the real app with isolated data/WebView2 profile; empty state, sidebar actions, typed path add, indexing, nested search tree navigation, root-level branching from deep nodes and All documents, document view filter and scope isolation, embedded evidence and scroll return, 1024/1280/1440 layouts, slide-over drawer, keyboard, reduced motion, long/non-Latin labels, large-stage bounded disclosure, edit/undo, Start over, rename, no-results branch recovery, runtime copy/export commands, restart/resume, Ctrl+K, Ctrl+Z, fresh-data reset |
+| Release CI | GitHub Actions **Release Windows** workflow on `v*` tags | runs frontend and Rust core tests, builds the unsigned Windows x64 installer and portable ZIP on a clean runner, writes `SHA256SUMS.txt`, and publishes the assets to GitHub Releases |
 
-The release executable passed the desktop E2E suite on Windows 11 x64. The E2E harness uses an isolated `CLUEDOCS_DATA_DIR` and communicates with WebView2 via CDP.
+The v0.1.1 release executable passed the desktop E2E suite on Windows 11 x64. The E2E harness uses an isolated `CLUEDOCS_DATA_DIR` and communicates with WebView2 via CDP; its composer steps were updated for the v0.2.0 popover interactions. The v0.2.0 GitHub Actions release run covers the frontend tests, Rust core tests, production build, and release packaging.
 
 ### Synthetic benchmark
 
