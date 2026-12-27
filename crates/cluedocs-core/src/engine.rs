@@ -13,7 +13,7 @@ use crate::error::{ClueDocsError, Result};
 use crate::export::{export_stage, ExportInput};
 use crate::extract::ExtractorRegistry;
 use crate::model::*;
-use crate::normalize::normalize_for_search;
+use crate::normalize::{canonical_excerpt, normalize_for_search, CanonicalExcerpt};
 use crate::pathing::{
     path_key, resolve_existing, scan_file, scan_folder, source_looks_available,
     validate_destination_directory, validate_export_path, ScannedFile,
@@ -1793,6 +1793,7 @@ impl Engine {
         }
 
         let mut docs: HashMap<String, DocAccumulator> = HashMap::new();
+        let mut excerpt_keys: HashMap<CanonicalExcerpt, u32> = HashMap::new();
         let mut total_occurrences = 0u32;
         let mut matched_location_count = 0u32;
         {
@@ -1836,6 +1837,14 @@ impl Engine {
                 let base_index = accumulator.occurrence_count;
                 let mut occurrences = Vec::with_capacity(matches.len());
                 for (offset, matched) in matches.iter().enumerate() {
+                    let canonical = canonical_excerpt(
+                        &matched.context_before,
+                        &matched.matched_text,
+                        &matched.context_after,
+                    );
+                    let next_key = u32::try_from(excerpt_keys.len())
+                        .map_err(|_| ClueDocsError::message("Too many distinct excerpts to display."))?;
+                    let excerpt_key = *excerpt_keys.entry(canonical).or_insert(next_key);
                     occurrences.push(Occurrence {
                         index_at_location: (offset + 1) as u32,
                         index_in_document: base_index + (offset + 1) as u32,
@@ -1846,6 +1855,7 @@ impl Engine {
                         matched_text: matched.matched_text.clone(),
                         context_before: matched.context_before.clone(),
                         context_after: matched.context_after.clone(),
+                        excerpt_key,
                     });
                 }
                 let count = occurrences.len() as u32;

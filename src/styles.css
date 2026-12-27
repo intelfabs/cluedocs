@@ -3554,8 +3554,9 @@ button.composer-scope-chip:disabled {
   color: #654e29;
 }
 
-/* Inside the result sheet, format labels are quiet unboxed text. The shared
-   .format-badge pills above stay untouched for Evidence and Coverage. */
+/* Inside the result sheet, document-header format labels are quiet unboxed
+   text. The shared .format-badge pills above stay untouched for Evidence and
+   Coverage; grouped source rows reuse the compact colored tree format labels. */
 .results-shell .format-badge {
   display: inline-flex;
   align-items: center;
@@ -3721,6 +3722,20 @@ button.composer-scope-chip:disabled {
   color: var(--ink);
   text-decoration: underline;
   text-underline-offset: 2px;
+}
+
+.results-toolbar .results-view-toggle {
+  padding: 2px 6px;
+  border-radius: 3px;
+  transition:
+    color var(--motion-select) ease,
+    background-color var(--motion-select) ease;
+}
+
+.results-toolbar .results-view-toggle[aria-pressed="true"] {
+  background: var(--paper-deep);
+  color: var(--ink);
+  font-weight: 650;
 }
 
 .results-scroll {
@@ -4081,6 +4096,122 @@ button.composer-scope-chip:disabled {
   font-weight: 610;
   -webkit-box-decoration-break: clone;
   box-decoration-break: clone;
+}
+
+.excerpt-card {
+  padding: 7px 6px 8px;
+  border-bottom: 1px solid #e1d8ca;
+  background: transparent;
+  transition: background var(--motion-select) ease;
+}
+
+.excerpt-card.is-selected {
+  background: #fbf4ea;
+}
+
+.excerpt-passage {
+  display: block;
+  width: 100%;
+  margin: 0;
+  padding: 4px 6px 7px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: #27322c;
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--motion-select) ease;
+}
+
+.excerpt-passage:hover {
+  background: #f4eee4;
+}
+
+.excerpt-passage.is-focused {
+  background: #f8ecdd;
+}
+
+.excerpt-text {
+  display: block;
+}
+
+.excerpt-support {
+  padding: 0 6px;
+}
+
+.excerpt-meta {
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 400;
+  line-height: 1.45;
+}
+
+.excerpt-sources {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  margin-top: 4px;
+}
+
+.excerpt-source {
+  display: flex;
+  align-items: baseline;
+  justify-content: flex-start;
+  width: 100%;
+  min-width: 0;
+  margin: 0;
+  padding: 2px 6px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 400;
+  line-height: 1.5;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background var(--motion-select) ease,
+    color var(--motion-select) ease;
+}
+
+.excerpt-source:hover {
+  background: #f4eee4;
+}
+
+.excerpt-source.is-selected {
+  background: #f8ecdd;
+  color: var(--ink-soft);
+}
+
+.excerpt-source-name {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--ink-soft);
+  font-weight: 560;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.excerpt-source-format {
+  align-self: center;
+  margin-right: 6px;
+}
+
+.excerpt-source.is-selected .excerpt-source-name {
+  color: var(--ink);
+}
+
+.excerpt-source-separator {
+  flex-shrink: 0;
+  color: var(--muted);
+  white-space: pre;
+}
+
+.excerpt-source-locator {
+  flex-shrink: 0;
+  color: var(--muted);
+  white-space: nowrap;
 }
 
 .no-results {

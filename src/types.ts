@@ -150,6 +150,8 @@ export interface Occurrence {
   matchedText: string;
   contextBefore: string;
   contextAfter: string;
+  /** Stage-local identity of the normalized visible excerpt and its highlight. */
+  excerptKey: number;
 }
 
 export interface LocationHitGroup {

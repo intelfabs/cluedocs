@@ -410,6 +410,9 @@ pub struct Occurrence {
     pub matched_text: String,
     pub context_before: String,
     pub context_after: String,
+    /// Stage-local identity of this rendered excerpt. Equal keys mean the
+    /// normalized visible text and highlighted range are identical.
+    pub excerpt_key: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

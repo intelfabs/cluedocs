@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -855,6 +855,239 @@ fn exact_whole_words_case_and_prefix_are_deterministic() {
         target: SearchTarget::Global,
     });
     assert!(invalid.is_err());
+}
+
+#[test]
+fn excerpt_keys_group_exact_visible_excerpts_without_collapsing_occurrences() {
+    let _guard = PDFIUM_TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    let data = TempDir::new().unwrap();
+    let corpus = TempDir::new().unwrap();
+    let folder = corpus.path().join("Excerpt Lab");
+    write_file(&folder.join("a.txt"), "Alpha beta gamma.\n");
+    write_file(&folder.join("b.txt"), "ALPHA   beta\ngamma.\n");
+    write_file(
+        &folder.join("dup.txt"),
+        "Alpha beta gamma.\n\nAlpha beta gamma.\n",
+    );
+    write_file(&folder.join("c.txt"), "Alpha-beta gamma.\n");
+    write_file(&folder.join("f.txt"), "Alpha beta, gamma.\n");
+    write_file(&folder.join("g.txt"), "Alpha beta gamma…\n");
+    write_file(&folder.join("h.txt"), "alpha alpha\n");
+    write_file(&folder.join("e.txt"), "alpha beta gamma.\n");
+
+    let engine = open_engine(data.path());
+    let added = engine
+        .add_sources(None, None, &[folder.to_string_lossy().to_string()], true)
+        .unwrap();
+    let library_id = added.library.id.clone();
+    let indexed = refresh(&engine, &library_id);
+    assert_eq!(indexed.indexed, 8);
+
+    let run = search(
+        &engine,
+        None,
+        &library_id,
+        "alpha",
+        SearchMode::Exact,
+        false,
+        SearchTarget::Global,
+    );
+    let result = &run.stage_result;
+    // Grouping is a derived view: every document, location, and occurrence
+    // total is still the raw engine count.
+    assert_eq!(result.matched_document_count, 8);
+    assert_eq!(result.matched_location_count, 9);
+    assert_eq!(result.total_occurrences, 10);
+
+    let document = |name: &str| {
+        result
+            .groups
+            .iter()
+            .find(|group| group.document.display_name == name)
+            .unwrap_or_else(|| panic!("missing document {name}"))
+    };
+    let only_key = |name: &str| document(name).locations[0].occurrences[0].excerpt_key;
+
+    let base = only_key("a.txt");
+    assert_eq!(
+        document("a.txt").locations[0].occurrences[0].matched_text,
+        "Alpha"
+    );
+    assert_eq!(only_key("b.txt"), base, "case and whitespace variants share a key");
+    assert_eq!(only_key("e.txt"), base);
+
+    // One document can hold the same excerpt at two different locations.
+    let repeated = document("dup.txt");
+    assert_eq!(repeated.locations.len(), 2);
+    assert_eq!(repeated.location_count, 2);
+    assert_eq!(repeated.occurrence_count, 2);
+    for location in &repeated.locations {
+        assert_eq!(location.occurrences.len(), 1);
+        assert_eq!(location.occurrences[0].excerpt_key, base);
+    }
+
+    let hyphen = only_key("c.txt");
+    let comma = only_key("f.txt");
+    let ellipsis = only_key("g.txt");
+    for (label, key) in [("hyphen", hyphen), ("comma", comma), ("ellipsis", ellipsis)] {
+        assert_ne!(key, base, "{label} variant must not group with the base excerpt");
+    }
+    assert_ne!(hyphen, comma);
+    assert_ne!(hyphen, ellipsis);
+    assert_ne!(comma, ellipsis);
+
+    // Repeated hits in one block remain separate occurrences. Their full
+    // visible text matches, but the highlighted span is in a different place.
+    let repeated_block = document("h.txt");
+    assert_eq!(repeated_block.locations.len(), 1);
+    let repeated_hits = &repeated_block.locations[0].occurrences;
+    assert_eq!(repeated_hits.len(), 2);
+    let repeated_first = repeated_hits[0].excerpt_key;
+    let repeated_second = repeated_hits[1].excerpt_key;
+    assert_ne!(repeated_first, repeated_second);
+    for key in [repeated_first, repeated_second] {
+        assert_ne!(key, base);
+        assert_ne!(key, hyphen);
+        assert_ne!(key, comma);
+        assert_ne!(key, ellipsis);
+    }
+
+    let all_keys: BTreeSet<u32> = result
+        .groups
+        .iter()
+        .flat_map(|group| group.locations.iter())
+        .flat_map(|location| location.occurrences.iter())
+        .map(|occurrence| occurrence.excerpt_key)
+        .collect();
+    assert_eq!(all_keys.len(), 6, "one shared base key, three punctuation variants, two positions");
+
+    // The IPC shape uses the new camel-case field, while recomputing the view
+    // returns stage-local keys with the same exact-equality relationships.
+    let serialized = serde_json::to_value(result).unwrap();
+    assert_eq!(
+        serialized["groups"][0]["locations"][0]["occurrences"][0]["excerptKey"]
+            .as_u64()
+            .unwrap() as u32,
+        base
+    );
+    let flatten_keys = |stage: &cluedocs_core::StageResult| -> Vec<u32> {
+        stage
+            .groups
+            .iter()
+            .flat_map(|group| group.locations.iter())
+            .flat_map(|location| location.occurrences.iter())
+            .map(|occurrence| occurrence.excerpt_key)
+            .collect()
+    };
+    let original_keys = flatten_keys(result);
+    let first_view = engine.get_stage_view(&run.active_stage_id).unwrap();
+    let second_view = engine.get_stage_view(&run.active_stage_id).unwrap();
+    assert_eq!(flatten_keys(&first_view.stage_result), original_keys);
+    assert_eq!(flatten_keys(&second_view.stage_result), original_keys);
+
+    // The same identity rule applies to word-family and Match case searches.
+    let family = search(
+        &engine,
+        None,
+        &library_id,
+        "alpha*",
+        SearchMode::Prefix,
+        false,
+        SearchTarget::Global,
+    );
+    assert_eq!(family.stage_result.total_occurrences, 10);
+    let family_keys: BTreeSet<u32> = family
+        .stage_result
+        .groups
+        .iter()
+        .flat_map(|group| group.locations.iter())
+        .flat_map(|location| location.occurrences.iter())
+        .map(|occurrence| occurrence.excerpt_key)
+        .collect();
+    assert_eq!(family_keys.len(), 6);
+
+    let cased = search(
+        &engine,
+        None,
+        &library_id,
+        "Alpha",
+        SearchMode::Exact,
+        true,
+        SearchTarget::Global,
+    );
+    assert_eq!(cased.stage_result.total_occurrences, 6);
+    let cased_keys: BTreeSet<u32> = cased
+        .stage_result
+        .groups
+        .iter()
+        .flat_map(|group| group.locations.iter())
+        .flat_map(|location| location.occurrences.iter())
+        .map(|occurrence| occurrence.excerpt_key)
+        .collect();
+    assert_eq!(cased_keys.len(), 4);
+}
+
+#[test]
+fn repeated_occurrences_can_share_an_excerpt_key_without_being_merged() {
+    let _guard = PDFIUM_TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    let data = TempDir::new().unwrap();
+    let corpus = TempDir::new().unwrap();
+    let folder = corpus.path().join("Periodic Lab");
+    // A periodic single block: interior occurrences have identical truncated
+    // context before (last 72 chars) and after (first 96 chars), so their
+    // bounded excerpts are canonically equal even though every occurrence has
+    // its own raw and normalized offsets.
+    write_file(&folder.join("periodic.txt"), &"alpha beta gamma delta ".repeat(20));
+
+    let engine = open_engine(data.path());
+    let added = engine
+        .add_sources(None, None, &[folder.to_string_lossy().to_string()], true)
+        .unwrap();
+    let library_id = added.library.id.clone();
+    assert_eq!(refresh(&engine, &library_id).indexed, 1);
+    let run = search(
+        &engine,
+        None,
+        &library_id,
+        "alpha",
+        SearchMode::Exact,
+        false,
+        SearchTarget::Global,
+    );
+    let result = &run.stage_result;
+    assert_eq!(result.matched_document_count, 1);
+    assert_eq!(result.matched_location_count, 1);
+    assert_eq!(result.total_occurrences, 20);
+
+    let location = &result.groups[0].locations[0];
+    assert_eq!(location.occurrence_count, 20);
+    assert_eq!(location.occurrences.len(), 20);
+    let mut counts: HashMap<u32, usize> = HashMap::new();
+    for occurrence in &location.occurrences {
+        *counts.entry(occurrence.excerpt_key).or_insert(0) += 1;
+        assert_eq!(occurrence.matched_text, "alpha");
+    }
+    assert_eq!(counts.len(), 9, "beside the 12 identical interiors, each boundary occurrence differs");
+    assert_eq!(counts.values().filter(|count| **count == 12).count(), 1);
+    assert_eq!(counts.values().sum::<usize>(), 20);
+    let interior: Vec<_> = location
+        .occurrences
+        .iter()
+        .filter(|occurrence| counts[&occurrence.excerpt_key] == 12)
+        .collect();
+    assert_eq!(interior.len(), 12);
+    assert_eq!(interior[0].context_before, interior[11].context_before);
+    assert_eq!(interior[0].context_after, interior[11].context_after);
+    assert!(interior[0].context_before.starts_with('…'));
+    assert!(interior[0].context_after.ends_with('…'));
+    assert!(interior.windows(2).all(|pair| pair[0].raw_start < pair[1].raw_start));
+    // Equal canonical keys never collapse the raw occurrence entries.
+    let distinct_offsets: BTreeSet<(usize, usize)> = location
+        .occurrences
+        .iter()
+        .map(|occurrence| (occurrence.raw_start, occurrence.raw_end))
+        .collect();
+    assert_eq!(distinct_offsets.len(), 20);
 }
 
 #[test]

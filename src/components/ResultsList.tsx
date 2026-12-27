@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { useVirtualizer } from "@tanstack/react-virtual";
+import { useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import { useVirtualizer, type ReactVirtualizer } from "@tanstack/react-virtual";
 import {
   ChevronDown,
   ChevronRight,
@@ -11,15 +11,28 @@ import {
 } from "lucide-react";
 import type {
   DocumentHitGroup,
+  DocumentSummary,
   LocationHitGroup,
   Occurrence,
   StageRecord,
   StageResult,
 } from "../types";
 import {
+  estimateExcerptRowHeight,
+  projectExcerptGroups,
+  type ExcerptGroup,
+  type ExcerptSource,
+} from "../excerptGroups";
+import {
+  readResultsViewPreference,
+  writeResultsViewPreference,
+  type ResultsView,
+} from "../resultsView";
+import {
   FORMAT_LABEL,
   formatBytes,
   formatDate,
+  fileStem,
   modeLabel,
   parentStageIdOf,
   plural,
@@ -40,7 +53,7 @@ interface ResultsListProps {
   onClearDocumentFilter?: () => void;
 }
 
-type ResultRow =
+export type ResultRow =
   | { type: "group"; groupIndex: number; group: DocumentHitGroup }
   | {
       type: "location";
@@ -48,7 +61,100 @@ type ResultRow =
       group: DocumentHitGroup;
       locationIndex: number;
       location: LocationHitGroup;
-    };
+    }
+  | { type: "excerpt"; excerpt: ExcerptGroup };
+
+/** Builds the flat virtual rows for exactly one result-view mode. */
+export function buildResultRows(
+  view: ResultsView,
+  visibleGroups: readonly DocumentHitGroup[],
+  excerptGroups: readonly ExcerptGroup[],
+  expanded: ReadonlySet<number>,
+): ResultRow[] {
+  if (view === "grouped") {
+    return excerptGroups.map((excerpt) => ({ type: "excerpt", excerpt }));
+  }
+  const built: ResultRow[] = [];
+  visibleGroups.forEach((group, groupIndex) => {
+    built.push({ type: "group", groupIndex, group });
+    if (expanded.has(groupIndex)) {
+      group.locations.forEach((location, locationIndex) => {
+        built.push({
+          type: "location",
+          groupIndex,
+          group,
+          locationIndex,
+          location,
+        });
+      });
+    }
+  });
+  return built;
+}
+
+/**
+ * Stable virtualizer/React key for a row. Document-view keys are unchanged;
+ * excerpt keys are prefixed so the two row models can never collide.
+ */
+export function resultRowKey(row: ResultRow): string {
+  if (row.type === "group") return `group-${row.group.document.id}`;
+  if (row.type === "location") return `location-${row.location.blockId}`;
+  return `excerpt-${row.excerpt.key}`;
+}
+
+const excerptModelIds = new WeakMap<readonly ExcerptGroup[], number>();
+let nextExcerptModelId = 1;
+
+function excerptModelId(excerptGroups: readonly ExcerptGroup[]): number {
+  const existing = excerptModelIds.get(excerptGroups);
+  if (existing !== undefined) return existing;
+  const id = nextExcerptModelId;
+  nextExcerptModelId += 1;
+  excerptModelIds.set(excerptGroups, id);
+  return id;
+}
+
+interface VirtualResultsProps {
+  rows: ResultRow[];
+  scrollRef: RefObject<HTMLDivElement>;
+  children: (virtualizer: ReactVirtualizer<HTMLDivElement, HTMLDivElement>) => ReactNode;
+}
+
+/**
+ * Owns one virtualizer instance for one row model. ResultsList keys this
+ * component by view + projected excerpt set, so a view switch or a changed
+ * result/filter mounts fresh rows with a fresh measurement cache instead of
+ * reusing heights from the previous model.
+ */
+function VirtualResults({ rows, scrollRef, children }: VirtualResultsProps) {
+  const virtualizer = useVirtualizer<HTMLDivElement, HTMLDivElement>({
+    count: rows.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: (index) => {
+      const row = rows[index];
+      if (!row) return 88;
+      if (row.type === "group") return 48;
+      if (row.type === "location") return 88;
+      return estimateExcerptRowHeight(row.excerpt);
+    },
+    // Rows shift index whenever a document expands or collapses. Key the
+    // measurement cache by the row's stable identity (matching its React key)
+    // so cached heights move with their rows instead of overlapping them.
+    getItemKey: (index) => {
+      const row = rows[index];
+      return row ? resultRowKey(row) : index;
+    },
+    overscan: 6,
+  });
+
+  return (
+    <div className="results-scroll" ref={scrollRef}>
+      <div className="results-virtual" style={{ height: `${virtualizer.getTotalSize()}px` }}>
+        {children(virtualizer)}
+      </div>
+    </div>
+  );
+}
 
 export function ResultsList({
   result,
@@ -77,8 +183,10 @@ export function ResultsList({
   );
   const isFiltered = Boolean(filteredGroup);
 
+  const [view, setView] = useState<ResultsView>(readResultsViewPreference);
   const [expanded, setExpanded] = useState<Set<number>>(new Set());
   const scrollRef = useRef<HTMLDivElement>(null);
+  const excerptGroups = useMemo(() => projectExcerptGroups(visibleGroups), [visibleGroups]);
   const resetKey = `${result.stageId}:${result.matchedDocumentCount}:${result.totalOccurrences}:${visibleGroups
     .map((group) => group.document.id)
     .join(",")}`;
@@ -94,40 +202,15 @@ export function ResultsList({
   }, [resetKey]);
 
   const rows = useMemo(() => {
-    const built: ResultRow[] = [];
-    visibleGroups.forEach((group, groupIndex) => {
-      built.push({ type: "group", groupIndex, group });
-      if (expanded.has(groupIndex)) {
-        group.locations.forEach((location, locationIndex) => {
-          built.push({
-            type: "location",
-            groupIndex,
-            group,
-            locationIndex,
-            location,
-          });
-        });
-      }
-    });
-    return built;
-  }, [visibleGroups, expanded]);
+    return buildResultRows(view, visibleGroups, excerptGroups, expanded);
+  }, [view, excerptGroups, visibleGroups, expanded]);
 
-  const virtualizer = useVirtualizer({
-    count: rows.length,
-    getScrollElement: () => scrollRef.current,
-    estimateSize: (index) => (rows[index]?.type === "group" ? 48 : 88),
-    // Rows shift index whenever a document expands or collapses. Key the
-    // measurement cache by the row's stable identity (matching its React key)
-    // so cached heights move with their rows instead of overlapping them.
-    getItemKey: (index) => {
-      const row = rows[index];
-      if (!row) return index;
-      return row.type === "group"
-        ? `group-${row.group.document.id}`
-        : `location-${row.location.blockId}`;
-    },
-    overscan: 6,
-  });
+  const toggleView = () => {
+    const next: ResultsView = view === "grouped" ? "by-document" : "grouped";
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+    setView(next);
+    writeResultsViewPreference(next);
+  };
 
   const toggleGroup = (index: number) => {
     setExpanded((previous) => {
@@ -138,14 +221,19 @@ export function ResultsList({
     });
   };
 
+  const isSelectedOccurrence = (blockId: number, occurrence: Occurrence) =>
+    selectedHit?.blockId === blockId &&
+    selectedHit.focusStart === occurrence.rawStart &&
+    selectedHit.focusEnd === occurrence.rawEnd;
+
   const selectOccurrence = (
-    group: DocumentHitGroup,
+    document: DocumentSummary,
     location: LocationHitGroup,
     occurrence: Occurrence,
   ) => {
     onSelectHit({
       blockId: location.blockId,
-      document: group.document,
+      document,
       locator: location.locator,
       locatorLabel: location.locatorLabel,
       heading: location.heading,
@@ -330,28 +418,53 @@ export function ResultsList({
           <div className="results-toolbar">
             <span className="results-toolbar-label">
               <FileSearch size={15} aria-hidden="true" />
-              {isFiltered ? "Matches in this document" : "Matches by document"}
+              {view === "grouped"
+                ? "Grouped excerpts"
+                : isFiltered
+                  ? "Matches in this document"
+                  : "Matches by document"}
             </span>
             <span className="results-toolbar-hint">Select a passage to preview evidence</span>
             <div className="results-toolbar-actions">
+              {view === "by-document" && (
+                <>
+                  <button
+                    type="button"
+                    className="text-button"
+                    onClick={() =>
+                      setExpanded(new Set(visibleGroups.map((_, index) => index)))
+                    }
+                  >
+                    Expand all
+                  </button>
+                  <span aria-hidden="true">·</span>
+                  <button
+                    type="button"
+                    className="text-button"
+                    onClick={() => setExpanded(new Set())}
+                  >
+                    Collapse all
+                  </button>
+                  <span aria-hidden="true">·</span>
+                </>
+              )}
               <button
                 type="button"
-                className="text-button"
-                onClick={() =>
-                  setExpanded(new Set(visibleGroups.map((_, index) => index)))
-                }
+                className="text-button results-view-toggle"
+                aria-pressed={view === "by-document"}
+                onClick={toggleView}
               >
-                Expand all
-              </button>
-              <span aria-hidden="true">·</span>
-              <button type="button" className="text-button" onClick={() => setExpanded(new Set())}>
-                Collapse all
+                By document
               </button>
             </div>
           </div>
-          <div className="results-scroll" ref={scrollRef}>
-            <div className="results-virtual" style={{ height: `${virtualizer.getTotalSize()}px` }}>
-              {virtualizer.getVirtualItems().map((virtualRow) => {
+          <VirtualResults
+            key={`${view}:${excerptModelId(excerptGroups)}`}
+            rows={rows}
+            scrollRef={scrollRef}
+          >
+            {(virtualizer) =>
+              virtualizer.getVirtualItems().map((virtualRow) => {
                 const row = rows[virtualRow.index];
                 if (!row) return null;
                 if (row.type === "group") {
@@ -411,6 +524,108 @@ export function ResultsList({
                     </div>
                   );
                 }
+                if (row.type === "excerpt") {
+                  const excerpt = row.excerpt;
+                  const representativeSelected = isSelectedOccurrence(
+                    excerpt.location.blockId,
+                    excerpt.occurrence,
+                  );
+                  const excerptSelected = excerpt.sources.some((source) =>
+                    isSelectedOccurrence(source.location.blockId, source.occurrence),
+                  );
+                  const sourceIsSelected = (source: ExcerptSource) =>
+                    isSelectedOccurrence(source.location.blockId, source.occurrence);
+                  return (
+                    <div
+                      key={`excerpt-${excerpt.key}`}
+                      data-index={virtualRow.index}
+                      ref={virtualizer.measureElement}
+                      className="result-virtual-row"
+                      style={{ transform: `translateY(${virtualRow.start}px)` }}
+                    >
+                      <div
+                        className={`excerpt-card ${excerptSelected ? "is-selected" : ""}`}
+                        data-testid="result-excerpt"
+                        data-excerpt-key={excerpt.key}
+                      >
+                        <button
+                          type="button"
+                          className={`excerpt-passage ${
+                            representativeSelected ? "is-focused" : ""
+                          }`}
+                          onClick={() =>
+                            selectOccurrence(
+                              excerpt.document,
+                              excerpt.location,
+                              excerpt.occurrence,
+                            )
+                          }
+                        >
+                          <span className="snippet-text excerpt-text">
+                            {excerpt.occurrence.contextBefore}
+                            <mark>{excerpt.occurrence.matchedText}</mark>
+                            {excerpt.occurrence.contextAfter}
+                          </span>
+                        </button>
+                        <div className="excerpt-support">
+                          <div className="excerpt-meta">
+                            Found in {plural(excerpt.documentCount, "document")}
+                          </div>
+                          <div className="excerpt-meta">
+                            Sources ({excerpt.sources.length})
+                          </div>
+                          <div className="excerpt-sources">
+                            {excerpt.sources.map((source) => {
+                              const sourceSelected = sourceIsSelected(source);
+                              return (
+                                <button
+                                  type="button"
+                                  key={`${source.document.id}-${source.location.blockId}`}
+                                  className={`excerpt-source ${
+                                    sourceSelected ? "is-selected" : ""
+                                  }`}
+                                  onClick={() =>
+                                    selectOccurrence(
+                                      source.document,
+                                      source.location,
+                                      source.occurrence,
+                                    )
+                                  }
+                                  data-testid="result-excerpt-source"
+                                  data-document-name={source.document.displayName}
+                                  data-locator-label={source.location.locatorLabel}
+                                >
+                                  <span
+                                    className={`tree-doc-format excerpt-source-format format-${
+                                      source.document.format ?? "unknown"
+                                    }`}
+                                  >
+                                    {source.document.format
+                                      ? FORMAT_LABEL[source.document.format]
+                                      : "FILE"}
+                                  </span>
+                                  {" "}
+                                  <span
+                                    className="excerpt-source-name"
+                                    title={source.document.displayName}
+                                  >
+                                    {fileStem(source.document.displayName)}
+                                  </span>
+                                  <span className="excerpt-source-separator" aria-hidden="true">
+                                    {" · "}
+                                  </span>
+                                  <span className="excerpt-source-locator">
+                                    {source.location.locatorLabel}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                }
                 const { location, group } = row;
                 const locationSelected = selectedHit?.blockId === location.blockId;
                 const nextRow = rows[virtualRow.index + 1];
@@ -435,7 +650,7 @@ export function ResultsList({
                         type="button"
                         className="location-header"
                         onClick={() =>
-                          selectOccurrence(group, location, location.occurrences[0])
+                          selectOccurrence(group.document, location, location.occurrences[0])
                         }
                         aria-label={`${location.locatorLabel}, ${plural(
                           location.occurrenceCount,
@@ -466,7 +681,7 @@ export function ResultsList({
                               key={`${location.blockId}-${occurrence.indexAtLocation}`}
                               className={`snippet-line ${focused ? "is-focused" : ""}`}
                               onClick={() =>
-                                selectOccurrence(group, location, occurrence)
+                                selectOccurrence(group.document, location, occurrence)
                               }
                             >
                               <span className="snippet-number" aria-hidden="true">
@@ -484,9 +699,9 @@ export function ResultsList({
                     </div>
                   </div>
                 );
-              })}
-            </div>
-          </div>
+              })
+            }
+          </VirtualResults>
         </>
       )}
     </section>

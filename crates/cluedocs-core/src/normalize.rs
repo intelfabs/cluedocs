@@ -55,6 +55,71 @@ pub fn normalize_with_map(raw: &str, lowercase: bool) -> NormalizedText {
     NormalizedText { text, map }
 }
 
+/// Identity of a rendered excerpt: its normalized visible text plus the
+/// normalized byte range occupied by the highlighted wording.
+///
+/// Two excerpts are the same only when both fields match. The range is kept in
+/// byte offsets into `text` so callers can distinguish the same sentence with
+/// the highlight on different words.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CanonicalExcerpt {
+    pub text: String,
+    pub marked_start: usize,
+    pub marked_end: usize,
+}
+
+/// Canonicalizes the visible `(contextBefore, matchedText, contextAfter)`
+/// excerpt without changing its punctuation, symbols, or truncation markers.
+///
+/// The tuple is concatenated first while recording the highlighted source
+/// span, then normalized with the same whitespace folding and Unicode
+/// lowercase used by search. Because lowercasing can expand a character (for
+/// example `İ` becomes `i` plus a combining dot), the marked range is derived
+/// from the normalized-to-source byte map rather than copied from the input.
+pub fn canonical_excerpt(
+    context_before: &str,
+    matched_text: &str,
+    context_after: &str,
+) -> CanonicalExcerpt {
+    let marked_source_start = context_before.len();
+    let marked_source_end = marked_source_start + matched_text.len();
+    let mut combined = String::with_capacity(marked_source_end + context_after.len());
+    combined.push_str(context_before);
+    combined.push_str(matched_text);
+    combined.push_str(context_after);
+
+    let normalized = normalize_with_map(&combined, true);
+    let mut marked_start = None;
+    let mut marked_end = None;
+    for (offset, &(source_start, source_end)) in normalized.map.iter().enumerate() {
+        if source_start < marked_source_end && source_end > marked_source_start {
+            marked_start.get_or_insert(offset);
+            marked_end = Some(offset + 1);
+        }
+    }
+
+    let (start, end) = match (marked_start, marked_end) {
+        (Some(start), Some(end)) => (start, end),
+        _ => {
+            // An empty highlighted span has no mapped output bytes. Place it at
+            // the first normalized byte that still originates after the source
+            // boundary (or at the end when only trimmed whitespace follows).
+            let insertion = normalized
+                .map
+                .iter()
+                .position(|&(_, source_end)| source_end > marked_source_start)
+                .unwrap_or(normalized.map.len());
+            (insertion, insertion)
+        }
+    };
+
+    CanonicalExcerpt {
+        text: normalized.text,
+        marked_start: start,
+        marked_end: end,
+    }
+}
+
 /// Search normalization used for the persisted `normalized_text` column.
 pub fn normalize_for_search(raw: &str) -> String {
     normalize_with_map(raw, true).text
@@ -203,5 +268,83 @@ mod tests {
         assert_eq!(before, "…6789 ");
         assert_eq!(matched, "hello");
         assert_eq!(after, " abcd…");
+    }
+
+    #[test]
+    fn canonical_excerpt_folds_case_and_whitespace_runs() {
+        let mixed_case = canonical_excerpt("We study ", "Invite", " readers");
+        let same = canonical_excerpt("WE STUDY ", "INVITE", " READERS");
+        assert_eq!(mixed_case, same);
+        assert_eq!(mixed_case.text, "we study invite readers");
+        assert_eq!(
+            &mixed_case.text[mixed_case.marked_start..mixed_case.marked_end],
+            "invite"
+        );
+
+        let spaced = canonical_excerpt("We   study\n", "social\t media", " post   now");
+        let plain = canonical_excerpt("We study ", "social media", " post now");
+        assert_eq!(spaced, plain);
+        assert_eq!(
+            &spaced.text[spaced.marked_start..spaced.marked_end],
+            "social media"
+        );
+    }
+
+    #[test]
+    fn canonical_excerpt_preserves_punctuation_hyphens_and_diacritics() {
+        let hyphen = canonical_excerpt("A ", "well-being", " starts");
+        let joined = canonical_excerpt("A ", "wellbeing", " starts");
+        assert_ne!(hyphen, joined);
+        assert_eq!(hyphen.text, "a well-being starts");
+
+        let period = canonical_excerpt("Stop ", "now", ".");
+        let question = canonical_excerpt("Stop ", "now", "?");
+        assert_ne!(period, question);
+
+        let accented = canonical_excerpt("Un ", "café", " préféré");
+        let plain = canonical_excerpt("Un ", "cafe", " prefere");
+        assert_ne!(accented, plain);
+        assert_eq!(accented.text, "un café préféré");
+    }
+
+    #[test]
+    fn canonical_excerpt_distinguishes_highlight_position_and_truncation() {
+        let first_word = canonical_excerpt("one ", "two", " three");
+        let last_word = canonical_excerpt("one two ", "three", "");
+        assert_eq!(first_word.text, last_word.text);
+        assert_eq!((first_word.marked_start, first_word.marked_end), (4, 7));
+        assert_eq!((last_word.marked_start, last_word.marked_end), (8, 13));
+        assert_ne!(first_word, last_word);
+
+        let truncated_before = canonical_excerpt("…before ", "hit", " after");
+        let untruncated_before = canonical_excerpt("before ", "hit", " after");
+        assert_ne!(truncated_before, untruncated_before);
+
+        let truncated_after = canonical_excerpt("before ", "hit", " after…");
+        let untruncated_after = canonical_excerpt("before ", "hit", " after");
+        assert_ne!(truncated_after, untruncated_after);
+    }
+
+    #[test]
+    fn canonical_excerpt_maps_highlight_across_lowercase_expansion() {
+        // U+0130 lowercases to two characters ("i" + combining dot above), so
+        // every byte of the marked source character must map into the range.
+        let marked_expansion = canonical_excerpt("x", "İ", "y");
+        assert_eq!(marked_expansion.text, "xi\u{307}y");
+        assert_eq!(
+            &marked_expansion.text
+                [marked_expansion.marked_start..marked_expansion.marked_end],
+            "i\u{307}"
+        );
+        assert!(marked_expansion.text.is_char_boundary(marked_expansion.marked_start));
+        assert!(marked_expansion.text.is_char_boundary(marked_expansion.marked_end));
+
+        let prefix_expansion = canonical_excerpt("İ ", "INVITE", " İ");
+        assert_eq!(prefix_expansion.text, "i\u{307} invite i\u{307}");
+        assert_eq!(
+            &prefix_expansion.text
+                [prefix_expansion.marked_start..prefix_expansion.marked_end],
+            "invite"
+        );
     }
 }

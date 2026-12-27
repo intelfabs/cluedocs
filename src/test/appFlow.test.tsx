@@ -7,6 +7,13 @@ import type {
   LibraryDetail,
   StageResult,
 } from "../types";
+import {
+  makeDocument,
+  makeDocumentGroup,
+  makeLocation,
+  makeOccurrence,
+  makeStageResult,
+} from "./resultFixtures";
 
 const mocks = vi.hoisted(() => ({
   bootstrap: vi.fn(),
@@ -17,6 +24,7 @@ const mocks = vi.hoisted(() => ({
   newInvestigationDraft: vi.fn(),
   runSearch: vi.fn(),
   activateLibrary: vi.fn(),
+  getBlockPreview: vi.fn(),
 }));
 
 vi.mock("../api", () => ({
@@ -43,7 +51,7 @@ vi.mock("../api", () => ({
     renameInvestigation: vi.fn(),
     deleteInvestigation: vi.fn(),
     undoLastAction: vi.fn(),
-    getBlockPreview: vi.fn(),
+    getBlockPreview: mocks.getBlockPreview,
     openOriginal: vi.fn(),
     openPdfPage: vi.fn(),
     copyStageDocuments: vi.fn(),
@@ -488,5 +496,201 @@ describe("App flows", () => {
     expect(
       await screen.findByRole("button", { name: "Inside 2 documents" }),
     ).toBeInTheDocument();
+  });
+
+  it("opens independent evidence for grouped duplicate sources and returns to grouped view", async () => {
+    const clientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight");
+    const clientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+    const offsetHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetHeight");
+    const scrollIntoView = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = vi.fn();
+    Object.defineProperty(HTMLElement.prototype, "clientHeight", {
+      configurable: true,
+      get(this: HTMLElement) {
+        return this.classList?.contains("results-scroll") ? 4000 : 0;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+      configurable: true,
+      get(this: HTMLElement) {
+        return this.classList?.contains("results-scroll") ? 900 : 0;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, "offsetHeight", {
+      configurable: true,
+      get(this: HTMLElement) {
+        if (!this.classList?.contains("result-virtual-row")) return 0;
+        if (this.querySelector(".excerpt-card")) return 220;
+        if (this.querySelector(".doc-group")) return 50;
+        if (this.querySelector(".location-card")) return 100;
+        return 0;
+      },
+    });
+
+    try {
+      const names = [
+        "SS_UTP14_P1_RP_SE.docx",
+        "SS_UTP14_P1_RP_TE.docx",
+        "SS_UTP14_P1_RP_TE.pdf",
+        "UTP14 Reading.pdf",
+      ];
+      const documents = names.map((name, index) =>
+        makeDocument(`doc-${index + 1}`, name, {
+          format: name.endsWith(".pdf") ? "pdf" : "docx",
+          extension: name.endsWith(".pdf") ? "pdf" : "docx",
+        }),
+      );
+      const groups = documents.map((document, index) => {
+        const rawStart = index * 40;
+        const occurrence = makeOccurrence({
+          excerptKey: 77,
+          rawStart,
+          rawEnd: rawStart + "empirical".length,
+          matchedText: "empirical",
+          contextBefore: "…we design experiments to find ",
+          contextAfter: " answers. Human happiness is a major field of study…",
+        });
+        return makeDocumentGroup(document, [
+          makeLocation(500 + index, [occurrence], {
+            locatorLabel: `Paragraph ${38 + index}`,
+          }),
+        ]);
+      });
+      const grouped: StageResult = {
+        ...makeStageResult(groups, {
+          query: "empirical",
+          stageId: "stage-post",
+          investigationId: "inv-1",
+          scopeKind: "documents",
+          scopeDocumentCount: 4,
+          removedDocumentCount: 0,
+        }),
+      };
+      const inv = treeInvestigation();
+      const bootstrap: Bootstrap = {
+        ...emptyBootstrap(),
+        libraries: [{ ...library, coverage }],
+        investigations: [
+          {
+            id: inv.id,
+            libraryId: inv.libraryId,
+            libraryName: inv.libraryName,
+            name: inv.name,
+            searchCount: inv.stages.length,
+            createdAt: inv.createdAt,
+            updatedAt: inv.updatedAt,
+          },
+        ],
+        activeLibrary: { ...libraryDetail, coverage },
+        activeInvestigation: inv,
+      };
+      mocks.bootstrap.mockResolvedValue(bootstrap);
+      mocks.getStageView.mockResolvedValue({
+        investigation: inv,
+        stageResult: grouped,
+        notice: null,
+      });
+      mocks.getBlockPreview.mockImplementation(async (blockId: number) => {
+        const index = blockId - 500;
+        const group = groups[index];
+        const location = group.locations[0];
+        const occurrence = location.occurrences[0];
+        return {
+          blockId,
+          documentId: group.document.id,
+          ordinal: location.ordinal,
+          locator: location.locator,
+          locatorLabel: location.locatorLabel,
+          heading: location.heading,
+          rawText: `${"x".repeat(occurrence.rawStart)}${occurrence.matchedText} trailing context`,
+          document: group.document,
+        };
+      });
+
+      const { container } = render(<App />);
+      const card = await screen.findByTestId("result-excerpt");
+      expect(screen.getAllByTestId("result-excerpt")).toHaveLength(1);
+      expect(screen.getByText("Found in 4 documents")).toBeInTheDocument();
+      expect(screen.getByText("Sources (4)")).toBeInTheDocument();
+      const sources = within(card).getAllByTestId("result-excerpt-source");
+      expect(sources).toHaveLength(4);
+
+      // The third duplicate source opens its exact block, document, and occurrence.
+      fireEvent.click(sources[2]);
+      await waitFor(() => expect(mocks.getBlockPreview).toHaveBeenLastCalledWith(502));
+      await waitFor(() =>
+        expect(container.querySelector(".evidence-filename")).toHaveTextContent(
+          "SS_UTP14_P1_RP_TE.pdf",
+        ),
+      );
+      expect(container.querySelector(".evidence-text .focus-mark")).toHaveTextContent(
+        "empirical",
+      );
+      expect(screen.getByText("Read in context")).toBeInTheDocument();
+      await act(async () => {
+        await new Promise<void>((resolve) =>
+          window.requestAnimationFrame(() => resolve()),
+        );
+      });
+      // Evidence overlays the same grouped list and styling remains tied to that source.
+      expect(
+        screen.getByText("Grouped excerpts", { selector: ".results-toolbar-label" }),
+      ).toBeInTheDocument();
+      expect(container.querySelectorAll(".excerpt-card.is-selected")).toHaveLength(1);
+      expect(sources.filter((source) => source.classList.contains("is-selected"))).toEqual([
+        sources[2],
+      ]);
+
+      fireEvent.click(screen.getByRole("button", { name: "Back to results" }));
+      await waitFor(() => expect(container.querySelector(".evidence-pane")).toBeNull());
+      expect(
+        screen.getByText("Grouped excerpts", { selector: ".results-toolbar-label" }),
+      ).toBeInTheDocument();
+      expect(screen.getAllByTestId("result-excerpt")).toHaveLength(1);
+      expect(within(card).getAllByTestId("result-excerpt-source")).toHaveLength(4);
+      expect(screen.queryByTestId("result-document")).toBeNull();
+      // The existing close lifecycle clears the selected hit.
+      expect(container.querySelectorAll(".excerpt-card.is-selected")).toHaveLength(0);
+
+      // Another duplicate source opens a different block/document through the same grouped card.
+      fireEvent.click(within(card).getAllByTestId("result-excerpt-source")[0]);
+      await waitFor(() => expect(mocks.getBlockPreview).toHaveBeenLastCalledWith(500));
+      await waitFor(() =>
+        expect(container.querySelector(".evidence-filename")).toHaveTextContent(
+          "SS_UTP14_P1_RP_SE.docx",
+        ),
+      );
+      expect(container.querySelector(".evidence-text .focus-mark")).toHaveTextContent(
+        "empirical",
+      );
+      await act(async () => {
+        await new Promise<void>((resolve) =>
+          window.requestAnimationFrame(() => resolve()),
+        );
+      });
+      expect(container.querySelectorAll(".excerpt-source.is-selected")).toHaveLength(1);
+      expect(within(card).getAllByTestId("result-excerpt-source")[0]).toHaveClass(
+        "is-selected",
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Back to results" }));
+      await waitFor(() => expect(container.querySelector(".evidence-pane")).toBeNull());
+
+      // The explicit persistent toggle still restores the untouched document presentation.
+      fireEvent.click(screen.getByRole("button", { name: "By document" }));
+      expect(screen.getAllByTestId("result-document")).toHaveLength(4);
+      expect(window.localStorage.getItem("cluedocs.results.view.v1")).toBe("by-document");
+    } finally {
+      for (const [name, descriptor] of [
+        ["clientHeight", clientHeight],
+        ["clientWidth", clientWidth],
+        ["offsetHeight", offsetHeight],
+      ] as const) {
+        if (descriptor) Object.defineProperty(HTMLElement.prototype, name, descriptor);
+        else delete (HTMLElement.prototype as unknown as Record<string, unknown>)[name];
+      }
+      if (scrollIntoView) HTMLElement.prototype.scrollIntoView = scrollIntoView;
+      else delete (HTMLElement.prototype as unknown as Record<string, unknown>).scrollIntoView;
+      window.localStorage.clear();
+    }
   });
 });

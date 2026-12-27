@@ -370,6 +370,25 @@ try {
   assert(stage3Docs.includes("northstar-engagement.pdf") && stage3Docs.includes("editorial-planning.docx"), "stage 3 narrowed to the PDF and DOCX only");
   await capture(page, "04-narrowed-trail.png");
 
+  // The product now defaults to grouped excerpts. The existing end-to-end
+  // document-tree, expansion, and evidence checks below exercise the preserved
+  // By document presentation, so explicitly select that persistent view here.
+  const viewToggle = page.getByRole("button", { name: "By document" });
+  if ((await viewToggle.getAttribute("aria-pressed")) !== "true") {
+    await viewToggle.click();
+  }
+  await page.waitForFunction(
+    () =>
+      document.querySelector('button.results-view-toggle')?.getAttribute("aria-pressed") === "true" &&
+      document.querySelectorAll('[data-testid="result-document"]').length > 0,
+    null,
+    { timeout: 8000 },
+  );
+  assert(
+    (await page.evaluate(() => localStorage.getItem("cluedocs.results.view.v1"))) === "by-document",
+    "existing document-view e2e coverage explicitly selects and persists By document",
+  );
+
   console.log("3. Tree document view filter, keyboard activation, and scope isolation");
   const beforeSelect = await invoke(page, "bootstrap");
   const stage3Id = beforeSelect.activeInvestigation.activeStageId;
@@ -976,6 +995,19 @@ try {
   assert(reducedMotionStyles.step === "none" && reducedMotionStyles.result === "none", "reduced motion skips branch and result entrance animations");
   headline = await waitForHeadline(page, "3001 documents", 30000);
   assert(headline === "3001 documents · 3001 matches on 3001 locations", "large stage reports all 3,001 matching text documents");
+  // bulkDir has a fresh WebView profile, so explicitly restore the existing
+  // document presentation before exercising its large-list assertions.
+  const largeViewToggle = page.getByRole("button", { name: "By document" });
+  if ((await largeViewToggle.getAttribute("aria-pressed")) !== "true") {
+    await largeViewToggle.click();
+  }
+  await page.waitForFunction(
+    () =>
+      document.querySelector(".results-toolbar-label")?.textContent?.includes("Matches by document") &&
+      document.querySelectorAll('[data-testid="result-document"]').length > 0,
+    null,
+    { timeout: 10000 },
+  );
   await waitForTreeStepCount(page, 1);
   const activeLargeStep = page.locator('[data-testid="tree-step"][aria-current="true"]');
   assert((await activeLargeStep.getAttribute("aria-expanded")) === "true", "large active stage expands as a stage node");
