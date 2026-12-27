@@ -170,6 +170,8 @@ export function Sidebar({
                                 aria-current={active ? "page" : undefined}
                                 onClick={() => onSelectInvestigation(investigation.id)}
                                 title={investigation.name}
+                                data-context-menu="saved-search"
+                                data-investigation-id={investigation.id}
                               >
                                 <span className="sidebar-item-text">
                                   <span className="sidebar-item-title">{investigation.name}</span>

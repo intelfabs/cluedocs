@@ -209,6 +209,21 @@ export interface UndoResponse {
   notice: string | null;
 }
 
+export interface DeleteStageResponse {
+  investigation: InvestigationDetail | null;
+  stageResult: StageResult | null;
+  activeStageId: string | null;
+  activeChanged: boolean;
+  deletedStageCount: number;
+}
+
+export interface DeleteInvestigationResponse {
+  activeInvestigation: InvestigationDetail | null;
+  stageResult: StageResult | null;
+  activeStageId: string | null;
+  activeChanged: boolean;
+}
+
 export interface BlockPreview {
   blockId: number;
   documentId: string;

@@ -5,9 +5,10 @@ use std::sync::{Arc, Mutex};
 
 use cluedocs_core::engine::IndexRunSummary;
 use cluedocs_core::{
-    AddSourcesResponse, BlockPreview, Bootstrap, CopyReport, DocumentSummary, Engine, ExportKind,
-    ExportReport, IndexProgress, IndexStatus, InvestigationDetail, LibraryDetail, LibrarySummary,
-    PreviewSourcesResponse, SearchRequest, SearchRunResponse, UndoResponse,
+    AddSourcesResponse, BlockPreview, Bootstrap, CopyReport, DeleteInvestigationResponse,
+    DeleteStageResponse, DocumentSummary, Engine, ExportKind, ExportReport, IndexProgress,
+    IndexStatus, InvestigationDetail, LibraryDetail, LibrarySummary, PreviewSourcesResponse,
+    SearchRequest, SearchRunResponse, UndoResponse,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
@@ -417,9 +418,18 @@ async fn rename_investigation(
 async fn delete_investigation(
     state: State<'_, AppState>,
     investigation_id: String,
-) -> Result<(), String> {
+) -> Result<DeleteInvestigationResponse, String> {
     let engine = state.engine.clone();
     run_blocking(move || engine.delete_investigation(&investigation_id)).await
+}
+
+#[tauri::command]
+async fn delete_stage(
+    state: State<'_, AppState>,
+    stage_id: String,
+) -> Result<DeleteStageResponse, String> {
+    let engine = state.engine.clone();
+    run_blocking(move || engine.delete_stage(&stage_id)).await
 }
 
 #[tauri::command]
@@ -604,6 +614,7 @@ pub fn run() {
     set_active_stage,
     rename_investigation,
             delete_investigation,
+            delete_stage,
             undo_last_action,
             get_block_preview,
             open_original,

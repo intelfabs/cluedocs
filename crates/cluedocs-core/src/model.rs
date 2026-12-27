@@ -484,6 +484,25 @@ pub struct UndoResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DeleteStageResponse {
+    pub investigation: Option<InvestigationDetail>,
+    pub stage_result: Option<StageResult>,
+    pub active_stage_id: Option<String>,
+    pub active_changed: bool,
+    pub deleted_stage_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteInvestigationResponse {
+    pub active_investigation: Option<InvestigationDetail>,
+    pub stage_result: Option<StageResult>,
+    pub active_stage_id: Option<String>,
+    pub active_changed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BlockPreview {
     pub block_id: i64,
     pub document_id: String,

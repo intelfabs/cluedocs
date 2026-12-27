@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ChevronDown, ChevronRight, Layers3 } from "lucide-react";
 import type { DocumentHitGroup, StageRecord, StageResult } from "../types";
+import { ancestorStageIds, buildStageTree, type StageTreeNode } from "../treeModel";
 import { FORMAT_LABEL, modeLabel, parentStageIdOf, plural } from "../utils";
 
 export const TREE_SMALL_STAGE_LIMIT = 40;
@@ -21,11 +22,6 @@ interface SearchTreeProps {
   onSelectDocument: (group: DocumentHitGroup) => void;
 }
 
-interface SearchTreeNode {
-  stage: StageRecord;
-  children: SearchTreeNode[];
-}
-
 function ensureVisible(container: HTMLElement, target: HTMLElement, margin: number) {
   const view = container.getBoundingClientRect();
   const rect = target.getBoundingClientRect();
@@ -35,59 +31,6 @@ function ensureVisible(container: HTMLElement, target: HTMLElement, margin: numb
   } else if (rect.bottom > view.bottom - margin) {
     container.scrollTop += rect.bottom - (view.bottom - margin);
   }
-}
-
-function createsCycle(nodeId: string, parentId: string, nodes: Map<string, SearchTreeNode>): boolean {
-  let current = nodes.get(parentId);
-  const seen = new Set<string>();
-  while (current) {
-    if (current.stage.id === nodeId) return true;
-    if (seen.has(current.stage.id)) return true;
-    seen.add(current.stage.id);
-    const next = parentStageIdOf(current.stage);
-    current = next ? nodes.get(next) : undefined;
-  }
-  return false;
-}
-
-function buildTree(stages: StageRecord[]): SearchTreeNode[] {
-  const sorted = [...stages].sort(
-    (left, right) => left.position - right.position || left.id.localeCompare(right.id),
-  );
-  const nodes = new Map<string, SearchTreeNode>();
-  for (const stage of sorted) {
-    nodes.set(stage.id, { stage, children: [] });
-  }
-  const roots: SearchTreeNode[] = [];
-  for (const stage of sorted) {
-    const node = nodes.get(stage.id);
-    if (!node) continue;
-    const parentId = parentStageIdOf(stage);
-    const parent = parentId ? nodes.get(parentId) : undefined;
-    if (
-      parent &&
-      parent !== node &&
-      !createsCycle(stage.id, parentId as string, nodes)
-    ) {
-      parent.children.push(node);
-    } else {
-      roots.push(node);
-    }
-  }
-  return roots;
-}
-
-function ancestorIdsOf(stages: StageRecord[], stageId: string): Set<string> {
-  const byId = new Map(stages.map((stage) => [stage.id, stage]));
-  const ancestors = new Set<string>();
-  let current = parentStageIdOf(byId.get(stageId));
-  while (current && !ancestors.has(current)) {
-    const parent = byId.get(current);
-    if (!parent) break;
-    ancestors.add(current);
-    current = parentStageIdOf(parent);
-  }
-  return ancestors;
 }
 
 interface DocumentTreeItemProps {
@@ -163,9 +106,9 @@ export function SearchTree({
   const [docsExpanded, setDocsExpanded] = useState(false);
   const [docBatch, setDocBatch] = useState(TREE_DOC_BATCH);
 
-  const roots = useMemo(() => buildTree(stages), [stages]);
+  const roots = useMemo(() => buildStageTree(stages), [stages]);
   const ancestors = useMemo(
-    () => (activeStageId ? ancestorIdsOf(stages, activeStageId) : new Set<string>()),
+    () => (activeStageId ? ancestorStageIds(stages, activeStageId) : new Set<string>()),
     [stages, activeStageId],
   );
   const activeStage = activeStageId
@@ -190,7 +133,7 @@ export function SearchTree({
   // every ancestor so the selected search and its results are visible.
   useEffect(() => {
     if (!activeStageId) return;
-    const toExpand = ancestorIdsOf(stages, activeStageId);
+    const toExpand = ancestorStageIds(stages, activeStageId);
     toExpand.add(activeStageId);
     setCollapsedNodes((previous) => {
       let changed = false;
@@ -346,7 +289,7 @@ export function SearchTree({
     );
   };
 
-  const renderNode = (node: SearchTreeNode): ReactNode => {
+  const renderNode = (node: StageTreeNode): ReactNode => {
     const stage = node.stage;
     const active = stage.id === activeStageId;
     const onPath = ancestors.has(stage.id);
@@ -368,7 +311,11 @@ export function SearchTree({
         data-stage-id={stage.id}
         data-parent-stage-id={parentStageIdOf(stage) ?? undefined}
       >
-        <div className="tree-row">
+        <div
+          className="tree-row"
+          data-context-menu="branch"
+          data-stage-id={stage.id}
+        >
           <button
             type="button"
             className="tree-button tree-step-button"

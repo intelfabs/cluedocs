@@ -1,4 +1,4 @@
-# Third-party notices for ClueDocs 0.2.3
+# Third-party notices for ClueDocs 0.2.4
 
 ClueDocs' original source code, interface design, documentation, icons, and synthetic fixtures are released under the MIT License (see [`LICENSE`](LICENSE)).
 

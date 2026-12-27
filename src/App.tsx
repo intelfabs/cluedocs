@@ -28,6 +28,7 @@ import {
   pickSaveDestination,
 } from "./api";
 import { AddSourcesCard } from "./components/AddSourcesCard";
+import { ContextMenu } from "./components/ContextMenu";
 import { ConfirmDialog, Modal } from "./components/Modal";
 import { CoverageModal } from "./components/CoverageModal";
 import { EmptyState } from "./components/EmptyState";
@@ -41,6 +42,13 @@ import { SearchTree } from "./components/SearchTree";
 import { Sidebar } from "./components/Sidebar";
 import { ToastStack, type ToastMessage } from "./components/Toast";
 import { WorkspaceHeader } from "./components/WorkspaceHeader";
+import {
+  anchorContextMenuToTrigger,
+  isEditableTextTarget,
+  resolveContextMenuTrigger,
+  type ContextMenuModel,
+} from "./contextMenu";
+import { descendantStageIds } from "./treeModel";
 import type {
   AddSourcesResponse,
   BlockPreview,
@@ -72,7 +80,21 @@ import {
 type Banner = { text: string; tone: "info" | "notice" } | null;
 type ConfirmState =
   | { kind: "delete-library" }
-  | { kind: "delete-investigation" }
+  | {
+      kind: "delete-branch";
+      investigationId: string;
+      stageId: string;
+      query: string;
+      branchCount: number;
+      remainingBranchCount: number;
+      investigationName: string;
+    }
+  | {
+      kind: "delete-investigation";
+      investigationId: string;
+      name: string;
+      branchCount: number;
+    }
   | { kind: "remove-source"; source: Source }
   | null;
 type RenameTarget =
@@ -120,6 +142,34 @@ function narrowButtonLabel(count: number): string {
   return `Find within these ${count} documents`;
 }
 
+function nestedBranchPhrase(count: number): string {
+  return count === 1 ? "its 1 nested branch" : `its ${count} nested branches`;
+}
+
+function branchDeletedToast(target: {
+  query: string;
+  investigationName: string;
+  branchCount: number;
+  remainingBranchCount: number;
+}): string {
+  if (target.remainingBranchCount <= 0) {
+    if (target.branchCount === 1) {
+      return `Deleted the last branch “${target.query}” and removed the saved search “${target.investigationName}”. Indexed documents stay searchable.`;
+    }
+    return `Deleted “${target.query}” and ${nestedBranchPhrase(
+      target.branchCount - 1,
+    )}, and removed the now-empty saved search “${
+      target.investigationName
+    }”. Indexed documents stay searchable.`;
+  }
+  if (target.branchCount === 1) {
+    return `Deleted “${target.query}” from “${target.investigationName}”. Other branches and indexed documents stay.`;
+  }
+  return `Deleted “${target.query}” and ${nestedBranchPhrase(
+    target.branchCount - 1,
+  )} from “${target.investigationName}”. Other branches and indexed documents stay.`;
+}
+
 function useMediaQuery(query: string): boolean {
   const read = () =>
     typeof window !== "undefined" && typeof window.matchMedia === "function"
@@ -148,7 +198,7 @@ function prefersReducedMotion(): boolean {
 export default function App() {
   const [booting, setBooting] = useState(true);
   const [bootError, setBootError] = useState<string | null>(null);
-  const [appVersion, setAppVersion] = useState("0.2.3");
+  const [appVersion, setAppVersion] = useState("0.2.4");
   const [pdfiumAvailable, setPdfiumAvailable] = useState(true);
   const [pdfiumMessage, setPdfiumMessage] = useState("");
   const [libraries, setLibraries] = useState<LibrarySummary[]>([]);
@@ -181,6 +231,7 @@ export default function App() {
   const [confirm, setConfirm] = useState<ConfirmState>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
   const [renameTarget, setRenameTarget] = useState<RenameTarget>(null);
+  const [contextMenu, setContextMenu] = useState<ContextMenuModel | null>(null);
 
   const [selectedHit, setSelectedHit] = useState<SelectedHit | null>(null);
   const [evidenceClosing, setEvidenceClosing] = useState(false);
@@ -206,6 +257,8 @@ export default function App() {
   const toastIdRef = useRef(0);
   const toastTimersRef = useRef(new Map<number, number>());
   const lastFinishRef = useRef<{ libraryId: string; at: number }>({ libraryId: "", at: 0 });
+  const contextMenuRef = useRef<ContextMenuModel | null>(null);
+  const contextMenuNonceRef = useRef(0);
   const isNarrow = useMediaQuery("(max-width: 980px)");
 
   const clearEvidence = useCallback(() => {
@@ -221,6 +274,45 @@ export default function App() {
     setPreviewLoading(false);
     setPreviewError(null);
   }, []);
+
+  const closeContextMenu = useCallback((restoreFocus = true) => {
+    const current = contextMenuRef.current;
+    contextMenuRef.current = null;
+    setContextMenu(null);
+    if (restoreFocus && current?.restoreFocus?.isConnected) {
+      const target = current.restoreFocus;
+      window.requestAnimationFrame(() => {
+        if (!contextMenuRef.current && target.isConnected) {
+          target.focus({ preventScroll: true });
+        }
+      });
+    }
+  }, []);
+
+  const applyReplacementView = useCallback(
+    (
+      investigation: InvestigationDetail | null,
+      nextStageId: string | null,
+      nextStageResult: StageResult | null,
+    ) => {
+      closeContextMenu(false);
+      setActiveInv(investigation);
+      setActiveStageId(nextStageId);
+      setStageResult(nextStageResult);
+      setSelectedTreeDocumentId(null);
+      setNewStepArrival(null);
+      setEditing(false);
+      setQuery("");
+      setExportOpen(false);
+      setBanner(
+        investigation?.refreshNote
+          ? { text: investigation.refreshNote, tone: "info" }
+          : null,
+      );
+      clearEvidence();
+    },
+    [clearEvidence, closeContextMenu],
+  );
 
   const closeTreeDrawer = useCallback((restoreFocus = true) => {
     setTreeDrawerOpen(false);
@@ -475,6 +567,7 @@ export default function App() {
         addToast("Indexing is already running. Wait for it to finish or cancel it first.", "info");
         return false;
       }
+      closeContextMenu(false);
       indexBusyRef.current = true;
       setStartingIndex(libraryId);
       setProgress(progressInitial(libraryId));
@@ -491,7 +584,7 @@ export default function App() {
         return false;
       }
     },
-    [addToast],
+    [addToast, closeContextMenu],
   );
 
   const handleSourcesAdded = useCallback(
@@ -524,6 +617,7 @@ export default function App() {
 
   const handleSelectLibrary = useCallback(
     async (libraryId: string) => {
+      closeContextMenu(false);
       try {
         await api.activateLibrary(libraryId);
       } catch (error) {
@@ -546,11 +640,12 @@ export default function App() {
         addToast(errorMessage(error), "error");
       }
     },
-    [refreshAll, addToast, clearEvidence],
+    [refreshAll, addToast, clearEvidence, closeContextMenu],
   );
 
   const handleSelectInvestigation = useCallback(
     async (investigationId: string) => {
+      closeContextMenu(false);
       try {
         await api.openInvestigation(investigationId);
         setEditing(false);
@@ -564,10 +659,11 @@ export default function App() {
         addToast(errorMessage(error), "error");
       }
     },
-    [refreshAll, addToast, clearEvidence],
+    [refreshAll, addToast, clearEvidence, closeContextMenu],
   );
 
   const handleNewInvestigation = useCallback(async () => {
+    closeContextMenu(false);
     try {
       await api.newInvestigationDraft();
       setActiveInv(null);
@@ -584,10 +680,11 @@ export default function App() {
     } catch (error) {
       addToast(errorMessage(error), "error");
     }
-  }, [addToast, clearEvidence]);
+  }, [addToast, clearEvidence, closeContextMenu]);
 
   const loadStage = useCallback(
     async (stageId: string) => {
+      closeContextMenu(false);
       setLoadingStage(true);
       setSelectedTreeDocumentId(null);
       setNewStepArrival(null);
@@ -606,7 +703,7 @@ export default function App() {
         setLoadingStage(false);
       }
     },
-    [addToast, clearEvidence],
+    [addToast, clearEvidence, closeContextMenu],
   );
 
   const handleSelectTreeStage = useCallback(
@@ -628,6 +725,7 @@ export default function App() {
 
   const handleSelectTreeRoot = useCallback(() => {
     if (loadingStage || !activeInv) return;
+    closeContextMenu(false);
     setEditing(false);
     setQuery("");
     setExportOpen(false);
@@ -651,23 +749,33 @@ export default function App() {
       })
       .catch((error) => addToast(errorMessage(error), "error"));
     if (isNarrow) closeTreeDrawer(true);
-  }, [activeInv, addToast, clearEvidence, closeTreeDrawer, isNarrow, loadingStage]);
+  }, [
+    activeInv,
+    addToast,
+    clearEvidence,
+    closeContextMenu,
+    closeTreeDrawer,
+    isNarrow,
+    loadingStage,
+  ]);
 
   // Selecting a document is a local view filter only: no search, stage,
   // extraction, reconciliation, or saved-investigation mutation happens here.
   const handleSelectTreeDocument = useCallback(
     (group: DocumentHitGroup) => {
+      closeContextMenu(false);
       clearEvidence();
       setSelectedTreeDocumentId(group.document.id);
       if (isNarrow) closeTreeDrawer(true);
     },
-    [clearEvidence, closeTreeDrawer, isNarrow],
+    [clearEvidence, closeContextMenu, closeTreeDrawer, isNarrow],
   );
 
   const handleEditStep = useCallback(() => {
     if (!activeInv || !activeStageId) return;
     const stage = activeInv.stages.find((item) => item.id === activeStageId);
     if (!stage) return;
+    closeContextMenu(false);
     setQuery(stage.query);
     setMode(stage.mode);
     setMatchCase(stage.matchCase);
@@ -679,7 +787,7 @@ export default function App() {
       searchInputRef.current?.focus();
       searchInputRef.current?.select();
     }, 40);
-  }, [activeInv, activeStageId, clearEvidence]);
+  }, [activeInv, activeStageId, clearEvidence, closeContextMenu]);
 
   const runSearch = useCallback(
     async (
@@ -695,6 +803,7 @@ export default function App() {
         addToast("Enter a word or phrase to search for.", "info");
         return;
       }
+      closeContextMenu(false);
       setSearchBusy(true);
       setNewStepArrival(null);
       if (fromNoResults) setGlobalBusy(true);
@@ -733,6 +842,7 @@ export default function App() {
       activeInv?.id,
       addToast,
       clearEvidence,
+      closeContextMenu,
       matchCase,
       mode,
       query,
@@ -743,6 +853,7 @@ export default function App() {
 
   const handleUndo = useCallback(async () => {
     if (!activeInv || searchBusy) return;
+    closeContextMenu(false);
     setSearchBusy(true);
     setExportOpen(false);
     try {
@@ -762,7 +873,7 @@ export default function App() {
     } finally {
       setSearchBusy(false);
     }
-  }, [activeInv, addToast, clearEvidence, searchBusy, syncSidebar]);
+  }, [activeInv, addToast, clearEvidence, closeContextMenu, searchBusy, syncSidebar]);
 
   // Keyboard shortcuts: Ctrl+K / Ctrl+F focus search, Ctrl+Z undoes narrowing
   // when focus is not in an editable control, Esc closes the export menu.
@@ -774,6 +885,7 @@ export default function App() {
       if (modifier && (key === "k" || key === "f")) {
         if (!dialogOpen) {
           event.preventDefault();
+          closeContextMenu(false);
           searchInputRef.current?.focus();
           searchInputRef.current?.select();
         }
@@ -811,6 +923,7 @@ export default function App() {
     activeInv?.undoAvailable,
     addingOpen,
     confirm,
+    closeContextMenu,
     closeTreeDrawer,
     detailsOpen,
     exportOpen,
@@ -860,6 +973,127 @@ export default function App() {
     : indexingThisLibrary
       ? "Indexing is in progress. Search becomes available as soon as this refresh finishes."
       : undefined;
+  const contextMenusBlocked =
+    searchBusy ||
+    loadingStage ||
+    confirmBusy ||
+    addingOpen ||
+    detailsOpen ||
+    renameTarget !== null ||
+    confirm !== null ||
+    anyIndexing ||
+    exportBusy ||
+    copyBusy ||
+    citationsBusy;
+
+  useEffect(() => {
+    if (contextMenusBlocked) closeContextMenu(false);
+  }, [contextMenusBlocked, closeContextMenu]);
+
+  useEffect(() => {
+    closeContextMenu(false);
+  }, [activeLibraryId, activeInv?.id, activeStageId, closeContextMenu]);
+
+  useEffect(() => {
+    const dismissMenu = () => {
+      if (!contextMenuRef.current) return;
+      contextMenuRef.current = null;
+      setContextMenu(null);
+    };
+    const openForTrigger = (
+      target: NonNullable<ReturnType<typeof resolveContextMenuTrigger>>,
+      x: number,
+      y: number,
+    ) => {
+      if (contextMenusBlocked) {
+        dismissMenu();
+        return;
+      }
+      let investigationId: string | undefined;
+      if (target.kind === "branch") {
+        if (!activeInv || !activeInv.stages.some((stage) => stage.id === target.id)) {
+          dismissMenu();
+          return;
+        }
+        investigationId = activeInv.id;
+      } else {
+        investigationId = target.investigationId;
+        if (
+          !investigationId ||
+          !investigations.some((investigation) => investigation.id === investigationId)
+        ) {
+          dismissMenu();
+          return;
+        }
+      }
+      const menu: ContextMenuModel = {
+        key: ++contextMenuNonceRef.current,
+        kind: target.kind,
+        investigationId,
+        stageId: target.kind === "branch" ? target.id : undefined,
+        x,
+        y,
+        restoreFocus: target.restoreFocus,
+      };
+      contextMenuRef.current = menu;
+      setContextMenu(menu);
+      setExportOpen(false);
+    };
+
+    const onContextMenu = (event: MouseEvent) => {
+      if (isEditableTextTarget(event.target)) {
+        // Leave WebView2's native Cut/Copy/Paste/Select All menu available.
+        dismissMenu();
+        return;
+      }
+      event.preventDefault();
+      if (contextMenusBlocked) {
+        dismissMenu();
+        return;
+      }
+      const target = resolveContextMenuTrigger(event.target);
+      if (!target) {
+        dismissMenu();
+        return;
+      }
+      const anchor =
+        event.button === 2
+          ? { x: event.clientX, y: event.clientY }
+          : anchorContextMenuToTrigger(target.trigger);
+      openForTrigger(target, anchor.x, anchor.y);
+    };
+
+    const onKeyboardContextMenu = (event: KeyboardEvent) => {
+      const requested =
+        event.key === "ContextMenu" ||
+        event.key === "Apps" ||
+        (event.shiftKey && event.key === "F10");
+      if (!requested) return;
+      if (isEditableTextTarget(event.target)) {
+        dismissMenu();
+        return;
+      }
+      event.preventDefault();
+      if (contextMenusBlocked) {
+        dismissMenu();
+        return;
+      }
+      const target = resolveContextMenuTrigger(event.target);
+      if (!target) {
+        dismissMenu();
+        return;
+      }
+      const anchor = anchorContextMenuToTrigger(target.trigger);
+      openForTrigger(target, anchor.x, anchor.y);
+    };
+
+    document.addEventListener("contextmenu", onContextMenu);
+    document.addEventListener("keydown", onKeyboardContextMenu, true);
+    return () => {
+      document.removeEventListener("contextmenu", onContextMenu);
+      document.removeEventListener("keydown", onKeyboardContextMenu, true);
+    };
+  }, [activeInv, investigations, contextMenusBlocked]);
 
   const handleIndexRefresh = useCallback(() => {
     if (!activeLibraryId) return;
@@ -868,6 +1102,7 @@ export default function App() {
 
   const handleSelectHit = useCallback(
     async (hit: SelectedHit) => {
+      closeContextMenu(false);
       if (evidenceCloseTimerRef.current !== null) {
         window.clearTimeout(evidenceCloseTimerRef.current);
         evidenceCloseTimerRef.current = null;
@@ -894,7 +1129,7 @@ export default function App() {
         if (requestId === previewRequestRef.current) setPreviewLoading(false);
       }
     },
-    [],
+    [closeContextMenu],
   );
 
   const handleClosePreview = useCallback(() => {
@@ -1103,11 +1338,45 @@ export default function App() {
     [activeLibrary, addToast, refreshAll, startIndexNow],
   );
 
+  const handleContextMenuAction = useCallback(() => {
+    const menu = contextMenuRef.current;
+    if (!menu) return;
+    closeContextMenu(false);
+    if (menu.kind === "branch") {
+      if (!activeInv || activeInv.id !== menu.investigationId || !menu.stageId) return;
+      const stage = activeInv.stages.find((candidate) => candidate.id === menu.stageId);
+      if (!stage) return;
+      const branchCount = descendantStageIds(activeInv.stages, stage.id).size;
+      setConfirm({
+        kind: "delete-branch",
+        investigationId: activeInv.id,
+        stageId: stage.id,
+        query: stage.query,
+        branchCount,
+        remainingBranchCount: Math.max(0, activeInv.stages.length - branchCount),
+        investigationName: activeInv.name,
+      });
+      return;
+    }
+    const summary = investigations.find(
+      (investigation) => investigation.id === menu.investigationId,
+    );
+    if (!summary) return;
+    setConfirm({
+      kind: "delete-investigation",
+      investigationId: summary.id,
+      name: summary.name,
+      branchCount: summary.searchCount,
+    });
+  }, [activeInv, closeContextMenu, investigations]);
+
   const performConfirm = useCallback(async () => {
     if (!confirm || confirmBusy) return;
+    const target = confirm;
+    closeContextMenu(false);
     setConfirmBusy(true);
     try {
-      if (confirm.kind === "delete-library" && activeLibrary) {
+      if (target.kind === "delete-library" && activeLibrary) {
         const name = activeLibrary.library.name;
         await api.deleteLibrary(activeLibrary.library.id);
         setConfirm(null);
@@ -1116,29 +1385,87 @@ export default function App() {
         setBanner(null);
         await refreshAll(false);
         addToast(`Deleted library “${name}”. Original files were not touched.`, "success");
-      } else if (confirm.kind === "delete-investigation" && activeInv) {
-        const name = activeInv.name;
-        await api.deleteInvestigation(activeInv.id);
+      } else if (target.kind === "delete-branch") {
+        const response = await api.deleteStage(target.stageId);
         setConfirm(null);
-        clearEvidence();
-        setBanner(null);
-        await refreshAll(false);
-        addToast(`Deleted search “${name}”. Indexed documents are still searchable.`, "success");
-      } else if (confirm.kind === "remove-source") {
-        const sourceName = confirm.source.displayName;
-        const updated = await api.removeSource(confirm.source.id);
+        if (!response.investigation) {
+          applyReplacementView(null, null, null);
+          await refreshAll(false);
+          await syncSidebar();
+        } else if (response.activeChanged) {
+          applyReplacementView(
+            response.investigation,
+            response.activeStageId ?? response.investigation.activeStageId ?? null,
+            response.stageResult,
+          );
+          await syncSidebar();
+        } else {
+          setActiveInv(response.investigation);
+          setBanner(null);
+          await syncSidebar();
+        }
+        addToast(
+          branchDeletedToast({
+            query: target.query,
+            investigationName: target.investigationName,
+            branchCount: target.branchCount,
+            remainingBranchCount: response.investigation ? target.remainingBranchCount : 0,
+          }),
+          "success",
+        );
+      } else if (target.kind === "delete-investigation") {
+        const response = await api.deleteInvestigation(target.investigationId);
+        setConfirm(null);
+        if (!response.activeChanged) {
+          await syncSidebar();
+        } else if (response.activeInvestigation) {
+          applyReplacementView(
+            response.activeInvestigation,
+            response.activeStageId ?? response.activeInvestigation.activeStageId ?? null,
+            response.stageResult,
+          );
+          await syncSidebar();
+        } else {
+          applyReplacementView(null, null, null);
+          await refreshAll(false);
+          await syncSidebar();
+        }
+        addToast(
+          `Deleted saved search “${target.name}”. Indexed documents are still searchable.`,
+          "success",
+        );
+      } else if (target.kind === "remove-source") {
+        const sourceName = target.source.displayName;
+        const updated = await api.removeSource(target.source.id);
         setConfirm(null);
         setActiveLibrary(updated);
         await refreshAll(true);
         addToast(`Removed source “${sourceName}” from the library. The original was not changed.`, "success");
       }
     } catch (error) {
-      addToast(errorMessage(error), "error");
       setConfirm(null);
+      addToast(errorMessage(error), "error");
+      if (target.kind === "delete-branch" || target.kind === "delete-investigation") {
+        try {
+          await refreshAll(false);
+        } catch (refreshError) {
+          addToast(errorMessage(refreshError), "error");
+        }
+      }
     } finally {
       setConfirmBusy(false);
     }
-  }, [activeInv, activeLibrary, addToast, clearEvidence, confirm, confirmBusy, refreshAll]);
+  }, [
+    activeLibrary,
+    addToast,
+    applyReplacementView,
+    clearEvidence,
+    closeContextMenu,
+    confirm,
+    confirmBusy,
+    refreshAll,
+    syncSidebar,
+  ]);
 
   const handleRenameSave = useCallback(
     async (name: string) => {
@@ -1246,9 +1573,10 @@ export default function App() {
   }, [globalBusy, runSearch, stageResult]);
 
   const openDetails = useCallback(() => {
+    closeContextMenu(false);
     setExportOpen(false);
     setDetailsOpen(true);
-  }, []);
+  }, [closeContextMenu]);
 
   const canSearch = Boolean(activeLibrary && activeLibrary.coverage.searchable > 0);
   const composerDisabled = !canSearch || searchLocked || searchBusy;
@@ -1516,9 +1844,17 @@ export default function App() {
                       </div>
                       <button
                         className="icon-button subtle danger-hover"
-                        aria-label="Delete search"
-                        title="Delete search"
-                        onClick={() => setConfirm({ kind: "delete-investigation" })}
+                        aria-label="Delete saved search"
+                        title="Delete saved search"
+                        onClick={() => {
+                          closeContextMenu(false);
+                          setConfirm({
+                            kind: "delete-investigation",
+                            investigationId: activeInv.id,
+                            name: activeInv.name,
+                            branchCount: activeInv.stages.length,
+                          });
+                        }}
                       >
                         <Trash2 size={16} />
                       </button>
@@ -1809,17 +2145,25 @@ export default function App() {
           title={
             confirm.kind === "delete-library"
               ? "Delete this library?"
-              : confirm.kind === "delete-investigation"
-                ? "Delete this search?"
-                : "Remove this source?"
+              : confirm.kind === "delete-branch"
+                ? confirm.branchCount > 1
+                  ? "Delete this branch and its children?"
+                  : "Delete this branch?"
+                : confirm.kind === "delete-investigation"
+                  ? "Delete this saved search?"
+                  : "Remove this source?"
           }
           eyebrow="Please confirm"
           confirmLabel={
             confirm.kind === "delete-library"
               ? "Delete library"
-              : confirm.kind === "delete-investigation"
-                ? "Delete search"
-                : "Remove source"
+              : confirm.kind === "delete-branch"
+                ? confirm.branchCount > 1
+                  ? `Delete ${confirm.branchCount} branches`
+                  : "Delete branch"
+                : confirm.kind === "delete-investigation"
+                  ? "Delete saved search"
+                  : "Remove source"
           }
           busy={confirmBusy}
           onCancel={() => setConfirm(null)}
@@ -1835,14 +2179,46 @@ export default function App() {
                   <Check size={15} /> Your original folders and documents are not touched.
                 </p>
               </>
-            ) : confirm.kind === "delete-investigation" && activeInv ? (
+            ) : confirm.kind === "delete-branch" ? (
               <>
                 <p>
-                  This removes the saved search <strong>{activeInv.name}</strong> from this
-                  computer. Indexed documents stay searchable.
+                  {confirm.branchCount === 1 ? (
+                    <>
+                      This removes <strong>“{confirm.query}”</strong> from the saved search{" "}
+                      <strong>“{confirm.investigationName}”</strong>. Other branches and all
+                      indexed documents stay.
+                    </>
+                  ) : (
+                    <>
+                      This removes <strong>“{confirm.query}”</strong>,{" "}
+                      {nestedBranchPhrase(confirm.branchCount - 1)}, and all of their results
+                      from <strong>“{confirm.investigationName}”</strong> ({confirm.branchCount}{" "}
+                      branches total). Other branches and all indexed documents stay.
+                    </>
+                  )}
+                </p>
+                <p>
+                  This cannot be undone. No source documents or index entries are deleted.
+                </p>
+              </>
+            ) : confirm.kind === "delete-investigation" ? (
+              <>
+                <p>
+                  {confirm.branchCount === 1 ? (
+                    <>
+                      This removes the entire saved search <strong>“{confirm.name}”</strong> and
+                      its 1 branch from this computer. Indexed documents stay searchable.
+                    </>
+                  ) : (
+                    <>
+                      This removes the entire saved search <strong>“{confirm.name}”</strong> and
+                      all {confirm.branchCount} branches in it from this computer. Indexed
+                      documents stay searchable.
+                    </>
+                  )}
                 </p>
                 <p className="confirm-safe">
-                  <Check size={15} /> No source documents or index entries are deleted.
+                  <Check size={15} /> Your original files and index entries are not deleted.
                 </p>
               </>
             ) : confirm.kind === "remove-source" ? (
@@ -1857,6 +2233,14 @@ export default function App() {
               </>
             ) : null
           }
+        />
+      )}
+
+      {contextMenu && (
+        <ContextMenu
+          menu={contextMenu}
+          onAction={handleContextMenuAction}
+          onClose={closeContextMenu}
         />
       )}
 

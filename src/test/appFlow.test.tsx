@@ -25,6 +25,7 @@ const mocks = vi.hoisted(() => ({
   runSearch: vi.fn(),
   activateLibrary: vi.fn(),
   getBlockPreview: vi.fn(),
+  deleteStage: vi.fn(),
 }));
 
 vi.mock("../api", () => ({
@@ -50,6 +51,7 @@ vi.mock("../api", () => ({
     setActiveStage: vi.fn(),
     renameInvestigation: vi.fn(),
     deleteInvestigation: vi.fn(),
+    deleteStage: mocks.deleteStage,
     undoLastAction: vi.fn(),
     getBlockPreview: mocks.getBlockPreview,
     openOriginal: vi.fn(),

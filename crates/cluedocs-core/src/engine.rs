@@ -1628,6 +1628,105 @@ fn descendant_ids(stages: &[StageRow], root_id: &str) -> HashSet<String> {
     ids
 }
 
+/// Whether a surviving stage is rendered at the root of the branch tree after
+/// `removed` has been deleted. Missing parents and malformed cyclic ancestry
+/// are treated as root-level, matching the frontend tree projection.
+fn is_root_level_after_removal(
+    by_id: &HashMap<&str, &StageRow>,
+    removed: &HashSet<String>,
+    stage: &StageRow,
+) -> bool {
+    let Some(mut parent_id) = stage.parent_stage_id.as_deref() else {
+        return true;
+    };
+    if removed.contains(parent_id) {
+        return true;
+    }
+    let mut seen = HashSet::new();
+    loop {
+        if !seen.insert(parent_id) {
+            return true;
+        }
+        let Some(parent) = by_id.get(parent_id) else {
+            return true;
+        };
+        match parent.parent_stage_id.as_deref() {
+            None => return false,
+            Some(next) if removed.contains(next) => return true,
+            Some(next) => parent_id = next,
+        }
+    }
+}
+
+/// Pure replacement rule for deleting a branch when its investigation's
+/// selected stage is inside the removed subtree: nearest surviving ancestor,
+/// then the preceding surviving root by creation position, then the following
+/// surviving root, otherwise no branch remains.
+fn branch_fallback_id(
+    stages: &[StageRow],
+    removed: &HashSet<String>,
+    target_id: &str,
+) -> Option<String> {
+    let by_id: HashMap<&str, &StageRow> = stages
+        .iter()
+        .map(|stage| (stage.id.as_str(), stage))
+        .collect();
+    let target = by_id.get(target_id)?;
+
+    let mut seen = HashSet::new();
+    let mut ancestor_id = target.parent_stage_id.as_deref();
+    while let Some(id) = ancestor_id {
+        if !seen.insert(id) {
+            break;
+        }
+        let Some(ancestor) = by_id.get(id) else {
+            break;
+        };
+        if !removed.contains(id) {
+            return Some(ancestor.id.clone());
+        }
+        ancestor_id = ancestor.parent_stage_id.as_deref();
+    }
+
+    let survivors: Vec<&StageRow> = stages
+        .iter()
+        .filter(|stage| !removed.contains(&stage.id))
+        .collect();
+    if survivors.is_empty() {
+        return None;
+    }
+    let mut roots: Vec<&StageRow> = survivors
+        .iter()
+        .copied()
+        .filter(|stage| is_root_level_after_removal(&by_id, removed, stage))
+        .collect();
+    roots.sort_by(|left, right| {
+        left.position
+            .cmp(&right.position)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    if let Some(previous) = roots
+        .iter()
+        .rev()
+        .find(|stage| stage.position < target.position)
+    {
+        return Some(previous.id.clone());
+    }
+    if let Some(next) = roots.iter().find(|stage| stage.position > target.position) {
+        return Some(next.id.clone());
+    }
+    // Defensive fallback for an otherwise unreachable malformed graph: never
+    // leave a non-empty investigation without a branch when one survives.
+    survivors
+        .iter()
+        .max_by(|left, right| {
+            left.position
+                .cmp(&right.position)
+                .then_with(|| left.id.cmp(&right.id))
+        })
+        .map(|stage| stage.id.clone())
+}
+
 /// Candidate documents for a node given its parent's freshly recomputed matches.
 fn scope_ids_for_node(
     stage: &StageRow,
@@ -1729,23 +1828,192 @@ impl Engine {
         get_investigation_detail(&conn, investigation_id)
     }
 
-    pub fn delete_investigation(&self, investigation_id: &str) -> Result<()> {
-        let conn = self.db.conn()?;
-        let existing: Option<String> = conn
-            .query_row(
-                "SELECT id FROM investigations WHERE id = ?1",
-                [investigation_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if existing.is_none() {
-            return Err(ClueDocsError::NotFound);
+    pub fn delete_investigation(
+        &self,
+        investigation_id: &str,
+    ) -> Result<DeleteInvestigationResponse> {
+        let mut conn = self.db.conn()?;
+        let library_id = store::investigation_library_id(&conn, investigation_id)?;
+        let active_id = setting_get(&conn, "last_active_investigation_id")?;
+        if active_id.as_deref() != Some(investigation_id) {
+            let tx = conn.transaction()?;
+            store::delete_investigation(&tx, investigation_id)?;
+            tx.commit()?;
+            return Ok(DeleteInvestigationResponse {
+                active_investigation: None,
+                stage_result: None,
+                active_stage_id: None,
+                active_changed: false,
+            });
         }
-        conn.execute("DELETE FROM investigations WHERE id = ?1", [investigation_id])?;
-        if setting_get(&conn, "last_active_investigation_id")?.as_deref() == Some(investigation_id) {
-            setting_delete(&conn, "last_active_investigation_id")?;
+
+        // Snapshot the same updated_at DESC, id DESC order the sidebar shows,
+        // restricted to this library, before removing the active saved search.
+        let summaries = list_investigation_summaries(&conn)?;
+        let siblings: Vec<&InvestigationSummary> = summaries
+            .iter()
+            .filter(|summary| summary.library_id == library_id)
+            .collect();
+        let replacement_id = siblings
+            .iter()
+            .position(|summary| summary.id == investigation_id)
+            .and_then(|index| {
+                if index > 0 {
+                    Some(siblings[index - 1].id.clone())
+                } else {
+                    siblings.get(index + 1).map(|summary| summary.id.clone())
+                }
+            });
+
+        let tx = conn.transaction()?;
+        store::delete_investigation(&tx, investigation_id)?;
+        if let Some(replacement_id) = replacement_id.as_deref() {
+            setting_set(&tx, "last_active_investigation_id", replacement_id)?;
+            setting_set(&tx, "last_active_library_id", &library_id)?;
+        } else {
+            setting_delete(&tx, "last_active_investigation_id")?;
+            // Keep the deleted saved search's library active so bootstrap
+            // lands on that library's home rather than another library.
+            setting_set(&tx, "last_active_library_id", &library_id)?;
         }
-        Ok(())
+        tx.commit()?;
+
+        let Some(replacement_id) = replacement_id else {
+            return Ok(DeleteInvestigationResponse {
+                active_investigation: None,
+                stage_result: None,
+                active_stage_id: None,
+                active_changed: true,
+            });
+        };
+
+        let replacement = get_investigation_detail(&conn, &replacement_id)?;
+        if let Some(active_stage_id) = replacement.active_stage_id.clone() {
+            let view = self.get_stage_view(&active_stage_id)?;
+            return Ok(DeleteInvestigationResponse {
+                active_investigation: Some(view.investigation),
+                stage_result: Some(view.stage_result),
+                active_stage_id: Some(active_stage_id),
+                active_changed: true,
+            });
+        }
+        Ok(DeleteInvestigationResponse {
+            active_investigation: Some(replacement),
+            stage_result: None,
+            active_stage_id: None,
+            active_changed: true,
+        })
+    }
+
+    pub fn delete_stage(&self, stage_id: &str) -> Result<DeleteStageResponse> {
+        let mut conn = self.db.conn()?;
+        let target = get_stage(&conn, stage_id)?;
+        let investigation_id = target.investigation_id.clone();
+        let investigation = get_investigation_detail(&conn, &investigation_id)?;
+        let library_id = investigation.library_id.clone();
+        let stages = list_stages(&conn, &investigation_id)?;
+        let removed = descendant_ids(&stages, stage_id);
+        let deleted_stage_count = removed.len() as u32;
+        let selection_removed = investigation
+            .active_stage_id
+            .as_ref()
+            .is_some_and(|active_id| removed.contains(active_id));
+        let next_active_id = if selection_removed {
+            branch_fallback_id(&stages, &removed, stage_id)
+        } else {
+            investigation.active_stage_id.clone()
+        };
+        let remaining = stages
+            .iter()
+            .filter(|stage| !removed.contains(&stage.id))
+            .count();
+        debug_assert!(remaining == 0 || next_active_id.is_some());
+        let is_active_investigation = setting_get(&conn, "last_active_investigation_id")?
+            .as_deref()
+            == Some(investigation_id.as_str());
+        // Removing the last branch deletes the active saved search itself, so
+        // the active view changes even when the investigation was on its root.
+        let active_changed = is_active_investigation && (selection_removed || remaining == 0);
+        let now = now_iso();
+
+        {
+            let tx = conn.transaction()?;
+            {
+                let mut delete_stage_row = tx.prepare(
+                    "DELETE FROM stages WHERE investigation_id = ?1 AND id = ?2",
+                )?;
+                for removed_id in &removed {
+                    delete_stage_row.execute(params![investigation_id, removed_id])?;
+                }
+            }
+            // Branch deletion is not undoable. Drop every older edit snapshot
+            // for this saved search so Undo cannot resurrect a removed subtree.
+            tx.execute(
+                "DELETE FROM undo_stack WHERE investigation_id = ?1",
+                [&investigation_id],
+            )?;
+            if remaining > 0 {
+                tx.execute(
+                    "UPDATE investigations
+                        SET updated_at = ?1, refresh_note = NULL, active_stage_id = ?2
+                      WHERE id = ?3",
+                    params![now, next_active_id, investigation_id],
+                )?;
+                if is_active_investigation {
+                    setting_set(&tx, "last_active_investigation_id", &investigation_id)?;
+                    setting_set(&tx, "last_active_library_id", &library_id)?;
+                }
+            } else {
+                tx.execute(
+                    "DELETE FROM investigations WHERE id = ?1",
+                    [&investigation_id],
+                )?;
+                if is_active_investigation {
+                    setting_delete(&tx, "last_active_investigation_id")?;
+                    setting_set(&tx, "last_active_library_id", &library_id)?;
+                }
+            }
+            tx.commit()?;
+        }
+
+        if remaining == 0 {
+            return Ok(DeleteStageResponse {
+                investigation: None,
+                stage_result: None,
+                active_stage_id: None,
+                active_changed,
+                deleted_stage_count,
+            });
+        }
+
+        if active_changed {
+            if let Some(replacement_id) = next_active_id.clone() {
+                drop(conn);
+                // Compute the replacement's view after the commit so the
+                // response carries fresh results and reconciliation state.
+                let view = self.get_stage_view(&replacement_id)?;
+                return Ok(DeleteStageResponse {
+                    active_stage_id: view
+                        .investigation
+                        .active_stage_id
+                        .clone()
+                        .or(Some(replacement_id)),
+                    stage_result: Some(view.stage_result),
+                    investigation: Some(view.investigation),
+                    active_changed: true,
+                    deleted_stage_count,
+                });
+            }
+        }
+
+        let updated = get_investigation_detail(&conn, &investigation_id)?;
+        Ok(DeleteStageResponse {
+            investigation: Some(updated),
+            stage_result: None,
+            active_stage_id: next_active_id,
+            active_changed,
+            deleted_stage_count,
+        })
     }
 
     /// Searches every indexed block in the candidate scope. Returns a persisted
@@ -2499,3 +2767,100 @@ impl Engine {
 const DOC_SELECT_COLUMNS: &str = "id, library_id, source_id, path, path_key, relative_path, display_name, \
     format, extension, size_bytes, modified_ns, status, status_detail, page_count, block_count, \
     text_chars, extractor_version, extracted_at, indexed_at, created_at, updated_at";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stage(id: &str, position: u32, parent: Option<&str>) -> StageRow {
+        StageRow {
+            id: id.to_string(),
+            investigation_id: "inv-1".to_string(),
+            position,
+            query: id.to_string(),
+            mode: SearchMode::Exact,
+            match_case: false,
+            scope_kind: ScopeKind::Library,
+            parent_stage_id: parent.map(str::to_string),
+            scope_document_ids: Vec::new(),
+            scope_document_count: 0,
+            timestamp: "2026-12-27T00:00:00.000Z".to_string(),
+            matched_document_ids: Vec::new(),
+            matched_document_count: 0,
+            matched_location_count: 0,
+            total_occurrences: 0,
+            removed_document_count: 0,
+            format_breakdown: Vec::new(),
+            library_index_revision: 0,
+        }
+    }
+
+    fn fallback(stages: &[StageRow], target_id: &str) -> Option<String> {
+        let removed = descendant_ids(stages, target_id);
+        branch_fallback_id(stages, &removed, target_id)
+    }
+
+    #[test]
+    fn branch_fallback_prefers_parent_and_nearest_surviving_ancestor() {
+        let stages = vec![
+            stage("report", 1, None),
+            stage("speech", 2, Some("report")),
+            stage("editor", 3, Some("speech")),
+            stage("script", 4, Some("editor")),
+            stage("sibling", 5, Some("speech")),
+            stage("appendix", 6, None),
+            stage("second", 7, None),
+        ];
+        assert_eq!(fallback(&stages, "script").as_deref(), Some("editor"));
+        assert_eq!(fallback(&stages, "editor").as_deref(), Some("speech"));
+        assert_eq!(fallback(&stages, "speech").as_deref(), Some("report"));
+        assert_eq!(fallback(&stages, "sibling").as_deref(), Some("speech"));
+    }
+
+    #[test]
+    fn branch_fallback_uses_preceding_then_following_surviving_root() {
+        let stages = vec![
+            stage("report", 1, None),
+            stage("appendix", 6, None),
+            stage("second", 7, None),
+        ];
+        assert_eq!(fallback(&stages, "appendix").as_deref(), Some("report"));
+        assert_eq!(fallback(&stages, "second").as_deref(), Some("appendix"));
+        assert_eq!(fallback(&stages, "report").as_deref(), Some("appendix"));
+        assert_eq!(fallback(&stages[..1], "report"), None);
+    }
+
+    #[test]
+    fn branch_fallback_treats_missing_parent_as_root_level() {
+        let stages = vec![
+            stage("first", 1, None),
+            stage("orphan", 2, Some("missing-parent")),
+            stage("orphan-child", 3, Some("orphan")),
+            stage("last", 4, None),
+        ];
+        assert_eq!(fallback(&stages, "orphan").as_deref(), Some("first"));
+
+        let leading_orphan = vec![
+            stage("orphan", 1, Some("missing-parent")),
+            stage("orphan-child", 2, Some("orphan")),
+            stage("next-root", 3, None),
+        ];
+        assert_eq!(
+            fallback(&leading_orphan, "orphan").as_deref(),
+            Some("next-root")
+        );
+    }
+
+    #[test]
+    fn branch_fallback_handles_cyclic_parent_links_without_hanging() {
+        let stages = vec![
+            stage("a", 1, Some("b")),
+            stage("b", 2, Some("a")),
+            stage("root", 3, None),
+        ];
+        assert_eq!(fallback(&stages, "a").as_deref(), Some("root"));
+
+        let self_parent = vec![stage("before", 1, None), stage("self", 2, Some("self"))];
+        assert_eq!(fallback(&self_parent, "self").as_deref(), Some("before"));
+    }
+}

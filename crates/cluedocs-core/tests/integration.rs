@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 
 use cluedocs_core::{Engine, ExportKind, Format, Locator, SearchMode, SearchRequest, SearchTarget};
-use rusqlite::Connection;
+use rusqlite::{params, Connection};
 use tempfile::TempDir;
 
 static PDFIUM_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -1505,4 +1505,911 @@ fn immediate_cancel_never_reports_success_and_html_is_escaped() {
     engine.delete_library(&lib).unwrap();
     assert!(folder.join("markup.txt").is_file());
     assert_eq!(engine.bootstrap().unwrap().libraries.len(), 0);
+}
+
+struct BranchFixture {
+    _data: TempDir,
+    corpus: TempDir,
+    engine: Engine,
+    library_id: String,
+    investigation_id: String,
+    report: String,
+    speech: String,
+    editor: String,
+    script: String,
+    sibling: String,
+    appendix: String,
+    second: String,
+}
+
+fn build_branch_fixture() -> BranchFixture {
+    let data = TempDir::new().unwrap();
+    let corpus = TempDir::new().unwrap();
+    let folder = corpus.path().join("Context Menu Lab");
+    write_file(
+        &folder.join("a.txt"),
+        "report speech editor script sibling appendix second\n",
+    );
+    write_file(
+        &folder.join("b.txt"),
+        "report speech editor sibling appendix\n",
+    );
+    write_file(&folder.join("c.txt"), "report appendix\n");
+    let engine = open_engine(data.path());
+    let added = engine
+        .add_sources(None, None, &[folder.to_string_lossy().to_string()], true)
+        .unwrap();
+    let library_id = added.library.id.clone();
+    let summary = refresh(&engine, &library_id);
+    assert_eq!(summary.indexed, 3);
+
+    let report_run = search(
+        &engine,
+        None,
+        &library_id,
+        "report",
+        SearchMode::Exact,
+        false,
+        SearchTarget::Global,
+    );
+    let investigation_id = report_run.investigation.id.clone();
+    let report = report_run.active_stage_id.clone();
+    let speech = search(
+        &engine,
+        Some(&investigation_id),
+        &library_id,
+        "speech",
+        SearchMode::Exact,
+        false,
+        SearchTarget::Narrow {
+            after_stage_id: report.clone(),
+        },
+    )
+    .active_stage_id;
+    let editor = search(
+        &engine,
+        Some(&investigation_id),
+        &library_id,
+        "editor",
+        SearchMode::Exact,
+        false,
+        SearchTarget::Narrow {
+            after_stage_id: speech.clone(),
+        },
+    )
+    .active_stage_id;
+    let script = search(
+        &engine,
+        Some(&investigation_id),
+        &library_id,
+        "script",
+        SearchMode::Exact,
+        false,
+        SearchTarget::Narrow {
+            after_stage_id: editor.clone(),
+        },
+    )
+    .active_stage_id;
+    let sibling = search(
+        &engine,
+        Some(&investigation_id),
+        &library_id,
+        "sibling",
+        SearchMode::Exact,
+        false,
+        SearchTarget::Narrow {
+            after_stage_id: speech.clone(),
+        },
+    )
+    .active_stage_id;
+    let appendix = search(
+        &engine,
+        Some(&investigation_id),
+        &library_id,
+        "appendix",
+        SearchMode::Exact,
+        false,
+        SearchTarget::Global,
+    )
+    .active_stage_id;
+    let second = search(
+        &engine,
+        Some(&investigation_id),
+        &library_id,
+        "second",
+        SearchMode::Exact,
+        false,
+        SearchTarget::Global,
+    )
+    .active_stage_id;
+    BranchFixture {
+        _data: data,
+        corpus,
+        engine,
+        library_id,
+        investigation_id,
+        report,
+        speech,
+        editor,
+        script,
+        sibling,
+        appendix,
+        second,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ImmutableCounts {
+    libraries: i64,
+    sources: i64,
+    documents: i64,
+    blocks: i64,
+}
+
+fn immutable_counts(engine: &Engine) -> ImmutableCounts {
+    let conn = Connection::open(engine.database_path()).unwrap();
+    let count = |table: &str| -> i64 {
+        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+    };
+    ImmutableCounts {
+        libraries: count("libraries"),
+        sources: count("sources"),
+        documents: count("documents"),
+        blocks: count("blocks"),
+    }
+}
+
+fn stage_snapshot(detail: &cluedocs_core::InvestigationDetail) -> HashMap<String, String> {
+    detail
+        .stages
+        .iter()
+        .map(|stage| (stage.id.clone(), serde_json::to_string(stage).unwrap()))
+        .collect()
+}
+
+fn investigation_row_count(engine: &Engine, investigation_id: &str) -> i64 {
+    Connection::open(engine.database_path())
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM investigations WHERE id = ?1",
+            [investigation_id],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+fn undo_row_count(engine: &Engine, investigation_id: &str) -> i64 {
+    Connection::open(engine.database_path())
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM undo_stack WHERE investigation_id = ?1",
+            [investigation_id],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+fn set_updated_at(engine: &Engine, investigation_id: &str, timestamp: &str) {
+    let conn = Connection::open(engine.database_path()).unwrap();
+    conn.execute(
+        "UPDATE investigations SET updated_at = ?1 WHERE id = ?2",
+        params![timestamp, investigation_id],
+    )
+    .unwrap();
+}
+
+fn clear_active_stage_in_db(engine: &Engine, investigation_id: &str) {
+    let conn = Connection::open(engine.database_path()).unwrap();
+    conn.execute(
+        "UPDATE investigations SET active_stage_id = NULL WHERE id = ?1",
+        [investigation_id],
+    )
+    .unwrap();
+}
+
+#[test]
+fn deleting_an_inactive_leaf_preserves_active_view_and_untouched_rows() {
+    let _guard = PDFIUM_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let fixture = build_branch_fixture();
+    let before_detail = fixture
+        .engine
+        .get_investigation(&fixture.investigation_id)
+        .unwrap();
+    let before_stages = stage_snapshot(&before_detail);
+    let before_counts = immutable_counts(&fixture.engine);
+    let source_a = fixture.corpus.path().join("Context Menu Lab").join("a.txt");
+    let original_source = fs::read_to_string(&source_a).unwrap();
+
+    fixture.engine.get_stage_view(&fixture.script).unwrap();
+    let before_active = fixture.engine.get_stage_view(&fixture.script).unwrap();
+    let before_result = serde_json::to_value(&before_active.stage_result).unwrap();
+
+    let response = fixture.engine.delete_stage(&fixture.sibling).unwrap();
+    assert_eq!(response.deleted_stage_count, 1);
+    assert!(!response.active_changed);
+    assert!(response.stage_result.is_none());
+    assert_eq!(
+        response.active_stage_id.as_deref(),
+        Some(fixture.script.as_str())
+    );
+    let updated = response.investigation.expect("surviving investigation");
+    assert_eq!(
+        updated.active_stage_id.as_deref(),
+        Some(fixture.script.as_str())
+    );
+    assert_eq!(updated.stages.len(), 6);
+    assert!(!updated
+        .stages
+        .iter()
+        .any(|stage| stage.id == fixture.sibling));
+    let after_stages = stage_snapshot(&updated);
+    for (id, serialized) in &after_stages {
+        assert_eq!(
+            before_stages.get(id),
+            Some(serialized),
+            "untouched stage row changed: {id}"
+        );
+    }
+    assert_eq!(
+        updated
+            .stages
+            .iter()
+            .find(|stage| stage.id == fixture.speech)
+            .unwrap()
+            .parent_stage_id
+            .as_deref(),
+        Some(fixture.report.as_str())
+    );
+    assert_eq!(
+        updated
+            .stages
+            .iter()
+            .find(|stage| stage.id == fixture.report)
+            .unwrap()
+            .parent_stage_id,
+        None
+    );
+
+    let after_active = fixture.engine.get_stage_view(&fixture.script).unwrap();
+    assert_eq!(
+        serde_json::to_value(&after_active.stage_result).unwrap(),
+        before_result
+    );
+    let bootstrap = fixture.engine.bootstrap().unwrap();
+    assert_eq!(
+        bootstrap
+            .active_investigation
+            .unwrap()
+            .active_stage_id
+            .as_deref(),
+        Some(fixture.script.as_str())
+    );
+    assert_eq!(immutable_counts(&fixture.engine), before_counts);
+    assert_eq!(fs::read_to_string(&source_a).unwrap(), original_source);
+}
+
+#[test]
+fn deleting_an_internal_node_removes_only_its_subtree_without_renumbering() {
+    let _guard = PDFIUM_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let fixture = build_branch_fixture();
+    let before_detail = fixture
+        .engine
+        .get_investigation(&fixture.investigation_id)
+        .unwrap();
+    let before_stages = stage_snapshot(&before_detail);
+    let before_positions: HashMap<_, _> = before_detail
+        .stages
+        .iter()
+        .map(|stage| (stage.id.clone(), stage.position))
+        .collect();
+    let before_counts = immutable_counts(&fixture.engine);
+
+    let response = fixture.engine.delete_stage(&fixture.editor).unwrap();
+    assert_eq!(response.deleted_stage_count, 2);
+    assert!(response.stage_result.is_none());
+    let updated = response.investigation.unwrap();
+    let ids: BTreeSet<_> = updated
+        .stages
+        .iter()
+        .map(|stage| stage.id.as_str())
+        .collect();
+    assert!(!ids.contains(fixture.editor.as_str()));
+    assert!(!ids.contains(fixture.script.as_str()));
+    assert!(ids.contains(fixture.speech.as_str()));
+    assert!(ids.contains(fixture.sibling.as_str()));
+    assert!(ids.contains(fixture.report.as_str()));
+    assert!(ids.contains(fixture.appendix.as_str()));
+    assert!(ids.contains(fixture.second.as_str()));
+    for stage in &updated.stages {
+        assert_eq!(before_positions.get(&stage.id), Some(&stage.position));
+        if let Some(parent_id) = &stage.parent_stage_id {
+            assert!(
+                ids.contains(parent_id.as_str()),
+                "orphan promoted for {}",
+                stage.id
+            );
+        }
+    }
+    let after_stages = stage_snapshot(&updated);
+    for (id, serialized) in &after_stages {
+        assert_eq!(
+            before_stages.get(id),
+            Some(serialized),
+            "surviving stage row changed: {id}"
+        );
+    }
+    assert_eq!(immutable_counts(&fixture.engine), before_counts);
+}
+
+#[test]
+fn deleting_the_active_leaf_selects_its_parent_and_returns_fresh_results() {
+    let _guard = PDFIUM_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let fixture = build_branch_fixture();
+    fixture.engine.get_stage_view(&fixture.script).unwrap();
+    let response = fixture.engine.delete_stage(&fixture.script).unwrap();
+    assert_eq!(response.deleted_stage_count, 1);
+    assert!(response.active_changed);
+    assert_eq!(
+        response.active_stage_id.as_deref(),
+        Some(fixture.editor.as_str())
+    );
+    let result = response.stage_result.expect("fresh parent result");
+    assert_eq!(result.stage_id, fixture.editor);
+    assert_eq!(result.query, "editor");
+    assert!(result.matched_document_count > 0);
+    let updated = response.investigation.unwrap();
+    assert_eq!(
+        updated.active_stage_id.as_deref(),
+        Some(fixture.editor.as_str())
+    );
+    assert!(!updated
+        .stages
+        .iter()
+        .any(|stage| stage.id == fixture.script));
+    let expected = fixture.engine.get_stage_view(&fixture.editor).unwrap();
+    assert_eq!(
+        serde_json::to_value(&result).unwrap(),
+        serde_json::to_value(&expected.stage_result).unwrap()
+    );
+    let bootstrap = fixture.engine.bootstrap().unwrap();
+    assert_eq!(
+        bootstrap
+            .active_investigation
+            .unwrap()
+            .active_stage_id
+            .as_deref(),
+        Some(fixture.editor.as_str())
+    );
+}
+
+#[test]
+fn deleting_a_branch_containing_the_active_descendant_selects_its_parent() {
+    let _guard = PDFIUM_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let fixture = build_branch_fixture();
+    fixture.engine.get_stage_view(&fixture.script).unwrap();
+    let response = fixture.engine.delete_stage(&fixture.editor).unwrap();
+    assert_eq!(response.deleted_stage_count, 2);
+    assert!(response.active_changed);
+    assert_eq!(
+        response.active_stage_id.as_deref(),
+        Some(fixture.speech.as_str())
+    );
+    let result = response.stage_result.expect("fresh replacement result");
+    assert_eq!(result.stage_id, fixture.speech);
+    assert_eq!(result.query, "speech");
+    assert!(result.matched_document_count > 0);
+    let updated = response.investigation.unwrap();
+    assert_eq!(
+        updated.active_stage_id.as_deref(),
+        Some(fixture.speech.as_str())
+    );
+    assert!(updated
+        .stages
+        .iter()
+        .any(|stage| stage.id == fixture.sibling));
+    let bootstrap = fixture.engine.bootstrap().unwrap();
+    assert_eq!(
+        bootstrap
+            .active_investigation
+            .unwrap()
+            .active_stage_id
+            .as_deref(),
+        Some(fixture.speech.as_str())
+    );
+}
+
+#[test]
+fn deleting_a_root_branch_prefers_the_preceding_surviving_root() {
+    let _guard = PDFIUM_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let fixture = build_branch_fixture();
+    fixture.engine.get_stage_view(&fixture.appendix).unwrap();
+    let response = fixture.engine.delete_stage(&fixture.appendix).unwrap();
+    assert_eq!(response.deleted_stage_count, 1);
+    assert!(response.active_changed);
+    assert_eq!(
+        response.active_stage_id.as_deref(),
+        Some(fixture.report.as_str())
+    );
+    let result = response.stage_result.expect("fresh root result");
+    assert_eq!(result.stage_id, fixture.report);
+    assert_eq!(result.query, "report");
+    assert!(result.matched_document_count > 0);
+}
+
+#[test]
+fn deleting_the_first_root_branch_with_no_preceding_root_uses_the_following_root() {
+    let _guard = PDFIUM_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let fixture = build_branch_fixture();
+    fixture.engine.get_stage_view(&fixture.report).unwrap();
+    let response = fixture.engine.delete_stage(&fixture.report).unwrap();
+    assert_eq!(response.deleted_stage_count, 5);
+    assert!(response.active_changed);
+    assert_eq!(
+        response.active_stage_id.as_deref(),
+        Some(fixture.appendix.as_str())
+    );
+    let result = response.stage_result.expect("fresh following root result");
+    assert_eq!(result.stage_id, fixture.appendix);
+    assert_eq!(result.query, "appendix");
+    assert!(result.matched_document_count > 0);
+    let updated = response.investigation.unwrap();
+    let ids: BTreeSet<_> = updated
+        .stages
+        .iter()
+        .map(|stage| stage.id.as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        BTreeSet::from([fixture.appendix.as_str(), fixture.second.as_str()])
+    );
+}
+
+#[test]
+fn deleting_the_only_branch_removes_search_undo_and_keeps_library_and_documents() {
+    let _guard = PDFIUM_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let data = TempDir::new().unwrap();
+    let corpus = TempDir::new().unwrap();
+    let folder = corpus.path().join("Only Branch Lab");
+    let source = folder.join("only.txt");
+    write_file(&source, "report alpha report beta\n");
+    let engine = open_engine(data.path());
+    let added = engine
+        .add_sources(None, None, &[folder.to_string_lossy().to_string()], true)
+        .unwrap();
+    let library_id = added.library.id.clone();
+    refresh(&engine, &library_id);
+    let run = search(
+        &engine,
+        None,
+        &library_id,
+        "report",
+        SearchMode::Exact,
+        false,
+        SearchTarget::Global,
+    );
+    let investigation_id = run.investigation.id.clone();
+    let stage_id = run.active_stage_id.clone();
+    let edited = search(
+        &engine,
+        Some(&investigation_id),
+        &library_id,
+        "alpha",
+        SearchMode::Exact,
+        false,
+        SearchTarget::Edit {
+            stage_id: stage_id.clone(),
+        },
+    );
+    assert!(edited.investigation.undo_available);
+    assert_eq!(undo_row_count(&engine, &investigation_id), 1);
+    let before_counts = immutable_counts(&engine);
+    let original = fs::read_to_string(&source).unwrap();
+
+    let response = engine.delete_stage(&stage_id).unwrap();
+    assert_eq!(response.deleted_stage_count, 1);
+    assert!(response.active_changed);
+    assert!(response.investigation.is_none());
+    assert!(response.stage_result.is_none());
+    assert!(response.active_stage_id.is_none());
+    assert_eq!(investigation_row_count(&engine, &investigation_id), 0);
+    assert_eq!(undo_row_count(&engine, &investigation_id), 0);
+    assert!(!engine.get_investigation(&investigation_id).is_ok());
+    let conn = Connection::open(engine.database_path()).unwrap();
+    let stage_rows: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM stages WHERE investigation_id = ?1",
+            [&investigation_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stage_rows, 0);
+    assert!(engine.undo_last_action(&investigation_id).is_err());
+    assert_eq!(immutable_counts(&engine), before_counts);
+    let bootstrap = engine.bootstrap().unwrap();
+    assert!(bootstrap.active_investigation.is_none());
+    assert_eq!(bootstrap.active_library.unwrap().library.id, library_id);
+    assert!(bootstrap.investigations.is_empty());
+    assert_eq!(fs::read_to_string(&source).unwrap(), original);
+}
+
+#[test]
+fn deleting_a_branch_clears_undo_snapshots_so_a_subtree_cannot_return() {
+    let _guard = PDFIUM_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let fixture = build_branch_fixture();
+    let edited = search(
+        &fixture.engine,
+        Some(&fixture.investigation_id),
+        &fixture.library_id,
+        "speech",
+        SearchMode::Exact,
+        false,
+        SearchTarget::Edit {
+            stage_id: fixture.speech.clone(),
+        },
+    );
+    assert!(edited.investigation.undo_available);
+    assert!(undo_row_count(&fixture.engine, &fixture.investigation_id) > 0);
+
+    let response = fixture.engine.delete_stage(&fixture.script).unwrap();
+    assert!(!response.active_changed);
+    let updated = response.investigation.unwrap();
+    assert!(!updated.undo_available);
+    assert!(!updated
+        .stages
+        .iter()
+        .any(|stage| stage.id == fixture.script));
+    assert_eq!(
+        undo_row_count(&fixture.engine, &fixture.investigation_id),
+        0
+    );
+    assert!(fixture
+        .engine
+        .undo_last_action(&fixture.investigation_id)
+        .is_err());
+    let reloaded = fixture
+        .engine
+        .get_investigation(&fixture.investigation_id)
+        .unwrap();
+    assert!(!reloaded.undo_available);
+    assert!(!reloaded
+        .stages
+        .iter()
+        .any(|stage| stage.id == fixture.script));
+}
+
+#[test]
+fn deleting_a_missing_stage_returns_not_found_without_changes() {
+    let _guard = PDFIUM_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let fixture = build_branch_fixture();
+    let before_detail = fixture
+        .engine
+        .get_investigation(&fixture.investigation_id)
+        .unwrap();
+    let before_counts = immutable_counts(&fixture.engine);
+    let before_bootstrap = serde_json::to_value(fixture.engine.bootstrap().unwrap()).unwrap();
+
+    let error = fixture.engine.delete_stage("missing-stage-id").unwrap_err();
+    assert!(matches!(error, cluedocs_core::ClueDocsError::NotFound));
+    assert_eq!(
+        fixture
+            .engine
+            .get_investigation(&fixture.investigation_id)
+            .unwrap()
+            .stages
+            .len(),
+        before_detail.stages.len()
+    );
+    assert_eq!(
+        stage_snapshot(
+            &fixture
+                .engine
+                .get_investigation(&fixture.investigation_id)
+                .unwrap()
+        ),
+        stage_snapshot(&before_detail)
+    );
+    assert_eq!(immutable_counts(&fixture.engine), before_counts);
+    assert_eq!(
+        serde_json::to_value(fixture.engine.bootstrap().unwrap()).unwrap(),
+        before_bootstrap
+    );
+}
+
+#[test]
+fn deleting_an_inactive_saved_search_leaves_the_active_workspace_untouched() {
+    let _guard = PDFIUM_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let fixture = build_branch_fixture();
+    let inactive = search(
+        &fixture.engine,
+        None,
+        &fixture.library_id,
+        "appendix",
+        SearchMode::Exact,
+        false,
+        SearchTarget::Global,
+    );
+    let inactive_id = inactive.investigation.id.clone();
+    fixture
+        .engine
+        .set_active_investigation(Some(&fixture.investigation_id))
+        .unwrap();
+    fixture.engine.get_stage_view(&fixture.script).unwrap();
+    let before_result = serde_json::to_value(
+        fixture
+            .engine
+            .get_stage_view(&fixture.script)
+            .unwrap()
+            .stage_result,
+    )
+    .unwrap();
+    let before_counts = immutable_counts(&fixture.engine);
+
+    let response = fixture.engine.delete_investigation(&inactive_id).unwrap();
+    assert!(!response.active_changed);
+    assert!(response.active_investigation.is_none());
+    assert!(response.stage_result.is_none());
+    assert!(response.active_stage_id.is_none());
+    assert_eq!(investigation_row_count(&fixture.engine, &inactive_id), 0);
+    let bootstrap = fixture.engine.bootstrap().unwrap();
+    assert_eq!(bootstrap.investigations.len(), 1);
+    let active = bootstrap.active_investigation.unwrap();
+    assert_eq!(active.id, fixture.investigation_id);
+    assert_eq!(
+        active.active_stage_id.as_deref(),
+        Some(fixture.script.as_str())
+    );
+    let after_result = fixture
+        .engine
+        .get_stage_view(&fixture.script)
+        .unwrap()
+        .stage_result;
+    assert_eq!(serde_json::to_value(after_result).unwrap(), before_result);
+    assert_eq!(immutable_counts(&fixture.engine), before_counts);
+}
+
+#[test]
+fn deleting_active_saved_searches_uses_previous_then_next_in_the_same_library() {
+    let _guard = PDFIUM_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let fixture = build_branch_fixture();
+    let b_run = search(
+        &fixture.engine,
+        None,
+        &fixture.library_id,
+        "appendix",
+        SearchMode::Exact,
+        false,
+        SearchTarget::Global,
+    );
+    let c_run = search(
+        &fixture.engine,
+        None,
+        &fixture.library_id,
+        "second",
+        SearchMode::Exact,
+        false,
+        SearchTarget::Global,
+    );
+    let b_id = b_run.investigation.id.clone();
+    let b_stage = b_run.active_stage_id.clone();
+    let c_id = c_run.investigation.id.clone();
+    let c_stage = c_run.active_stage_id.clone();
+    let a_id = fixture.investigation_id.clone();
+    let a_stage = fixture.second.clone();
+    set_updated_at(&fixture.engine, &a_id, "2026-12-27T12:03:00.000Z");
+    set_updated_at(&fixture.engine, &b_id, "2026-12-27T12:02:00.000Z");
+    set_updated_at(&fixture.engine, &c_id, "2026-12-27T12:01:00.000Z");
+
+    // A second library with a saved search must never become the fallback.
+    let other_folder = fixture.corpus.path().join("Other Library");
+    write_file(&other_folder.join("other.txt"), "zeta alpha\n");
+    let other_added = fixture
+        .engine
+        .add_sources(
+            None,
+            None,
+            &[other_folder.to_string_lossy().to_string()],
+            true,
+        )
+        .unwrap();
+    let other_library = other_added.library.id.clone();
+    refresh(&fixture.engine, &other_library);
+    let other_run = search(
+        &fixture.engine,
+        None,
+        &other_library,
+        "zeta",
+        SearchMode::Exact,
+        false,
+        SearchTarget::Global,
+    );
+    let other_investigation = other_run.investigation.id.clone();
+    let before_counts = immutable_counts(&fixture.engine);
+
+    // Sidebar order in the target library is A, B, C. Deleting active B picks
+    // previous A and returns A's stored active branch and result.
+    fixture
+        .engine
+        .set_active_investigation(Some(&b_id))
+        .unwrap();
+    fixture.engine.get_stage_view(&b_stage).unwrap();
+    let remove_b = fixture.engine.delete_investigation(&b_id).unwrap();
+    assert!(remove_b.active_changed);
+    assert_eq!(remove_b.active_stage_id.as_deref(), Some(a_stage.as_str()));
+    assert_eq!(remove_b.active_investigation.as_ref().unwrap().id, a_id);
+    let a_result = remove_b
+        .stage_result
+        .expect("replacement's stored active result");
+    assert_eq!(a_result.stage_id, a_stage);
+    assert_eq!(a_result.query, "second");
+    assert_eq!(investigation_row_count(&fixture.engine, &b_id), 0);
+    let after_b = fixture.engine.bootstrap().unwrap();
+    assert_eq!(after_b.active_investigation.unwrap().id, a_id);
+
+    // After B is gone the order is A, C. Deleting first A picks next C.
+    let remove_a = fixture.engine.delete_investigation(&a_id).unwrap();
+    assert!(remove_a.active_changed);
+    assert_eq!(remove_a.active_stage_id.as_deref(), Some(c_stage.as_str()));
+    let replaced = remove_a.active_investigation.as_ref().unwrap();
+    assert_eq!(replaced.id, c_id);
+    assert_eq!(replaced.active_stage_id.as_deref(), Some(c_stage.as_str()));
+    let c_result = remove_a.stage_result.expect("next saved search result");
+    assert_eq!(c_result.stage_id, c_stage);
+    assert_eq!(c_result.query, "second");
+    assert_eq!(investigation_row_count(&fixture.engine, &a_id), 0);
+
+    // Removing the last saved search in this library stays in this library and
+    // never falls through to the other library's saved search.
+    let remove_c = fixture.engine.delete_investigation(&c_id).unwrap();
+    assert!(remove_c.active_changed);
+    assert!(remove_c.active_investigation.is_none());
+    assert!(remove_c.stage_result.is_none());
+    assert!(remove_c.active_stage_id.is_none());
+    let after_all = fixture.engine.bootstrap().unwrap();
+    assert!(after_all.active_investigation.is_none());
+    assert_eq!(
+        after_all.active_library.unwrap().library.id,
+        fixture.library_id
+    );
+    assert_eq!(after_all.investigations.len(), 1);
+    assert_eq!(after_all.investigations[0].id, other_investigation);
+    assert_eq!(
+        investigation_row_count(&fixture.engine, &other_investigation),
+        1
+    );
+    assert_eq!(immutable_counts(&fixture.engine), before_counts);
+}
+
+#[test]
+fn active_saved_search_fallback_preserves_root_view_and_undo_availability() {
+    let _guard = PDFIUM_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let fixture = build_branch_fixture();
+    let edited = search(
+        &fixture.engine,
+        Some(&fixture.investigation_id),
+        &fixture.library_id,
+        "speech",
+        SearchMode::Exact,
+        false,
+        SearchTarget::Edit {
+            stage_id: fixture.speech.clone(),
+        },
+    );
+    assert!(edited.investigation.undo_available);
+    clear_active_stage_in_db(&fixture.engine, &fixture.investigation_id);
+    let replacement_run = search(
+        &fixture.engine,
+        None,
+        &fixture.library_id,
+        "appendix",
+        SearchMode::Exact,
+        false,
+        SearchTarget::Global,
+    );
+    let active_id = replacement_run.investigation.id.clone();
+    set_updated_at(
+        &fixture.engine,
+        &fixture.investigation_id,
+        "2026-12-27T13:03:00.000Z",
+    );
+    set_updated_at(&fixture.engine, &active_id, "2026-12-27T13:02:00.000Z");
+    fixture
+        .engine
+        .set_active_investigation(Some(&active_id))
+        .unwrap();
+    assert!(
+        fixture
+            .engine
+            .get_investigation(&fixture.investigation_id)
+            .unwrap()
+            .undo_available
+    );
+
+    let response = fixture.engine.delete_investigation(&active_id).unwrap();
+    assert!(response.active_changed);
+    assert!(response.stage_result.is_none());
+    assert!(response.active_stage_id.is_none());
+    let replacement = response
+        .active_investigation
+        .expect("root-state replacement");
+    assert_eq!(replacement.id, fixture.investigation_id);
+    assert!(replacement.active_stage_id.is_none());
+    assert!(replacement.undo_available);
+    let bootstrap = fixture.engine.bootstrap().unwrap();
+    let active = bootstrap.active_investigation.unwrap();
+    assert_eq!(active.id, fixture.investigation_id);
+    assert!(active.active_stage_id.is_none());
+    assert!(active.undo_available);
+    assert_eq!(
+        bootstrap.active_library.unwrap().library.id,
+        fixture.library_id
+    );
+}
+
+#[test]
+fn deleting_last_branch_from_root_view_still_reports_active_change() {
+    let _guard = PDFIUM_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let data = TempDir::new().unwrap();
+    let corpus = TempDir::new().unwrap();
+    let folder = corpus.path().join("Root View Lab");
+    write_file(&folder.join("only.txt"), "report alpha beta\n");
+    let engine = open_engine(data.path());
+    let added = engine
+        .add_sources(None, None, &[folder.to_string_lossy().to_string()], true)
+        .unwrap();
+    let library_id = added.library.id.clone();
+    refresh(&engine, &library_id);
+    let run = search(
+        &engine,
+        None,
+        &library_id,
+        "report",
+        SearchMode::Exact,
+        false,
+        SearchTarget::Global,
+    );
+    let investigation_id = run.investigation.id.clone();
+    let stage_id = run.active_stage_id.clone();
+    let root_view = engine.set_active_stage(&investigation_id, None).unwrap();
+    assert!(root_view.active_stage_id.is_none());
+    assert!(root_view.stages.iter().any(|stage| stage.id == stage_id));
+
+    let response = engine.delete_stage(&stage_id).unwrap();
+    assert!(response.active_changed);
+    assert!(response.investigation.is_none());
+    assert!(response.stage_result.is_none());
+    assert!(response.active_stage_id.is_none());
+    assert_eq!(response.deleted_stage_count, 1);
+    let bootstrap = engine.bootstrap().unwrap();
+    assert!(bootstrap.active_investigation.is_none());
+    assert_eq!(bootstrap.active_library.unwrap().library.id, library_id);
+    assert!(bootstrap.investigations.is_empty());
 }

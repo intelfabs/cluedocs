@@ -6,6 +6,8 @@ import type {
   BlockPreview,
   Bootstrap,
   CopyReport,
+  DeleteInvestigationResponse,
+  DeleteStageResponse,
   DocumentSummary,
   ExportKind,
   ExportReport,
@@ -61,7 +63,9 @@ export const api = {
   renameInvestigation: (investigationId: string, name: string) =>
     invoke<InvestigationDetail>("rename_investigation", { investigationId, name }),
   deleteInvestigation: (investigationId: string) =>
-    invoke<void>("delete_investigation", { investigationId }),
+    invoke<DeleteInvestigationResponse>("delete_investigation", { investigationId }),
+  deleteStage: (stageId: string) =>
+    invoke<DeleteStageResponse>("delete_stage", { stageId }),
   undoLastAction: (investigationId: string) =>
     invoke<UndoResponse>("undo_last_action", { investigationId }),
   getBlockPreview: (blockId: number) => invoke<BlockPreview>("get_block_preview", { blockId }),
