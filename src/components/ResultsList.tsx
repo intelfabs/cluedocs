@@ -115,7 +115,17 @@ export function ResultsList({
   const virtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => scrollRef.current,
-    estimateSize: (index) => (rows[index]?.type === "group" ? 82 : 150),
+    estimateSize: (index) => (rows[index]?.type === "group" ? 48 : 88),
+    // Rows shift index whenever a document expands or collapses. Key the
+    // measurement cache by the row's stable identity (matching its React key)
+    // so cached heights move with their rows instead of overlapping them.
+    getItemKey: (index) => {
+      const row = rows[index];
+      if (!row) return index;
+      return row.type === "group"
+        ? `group-${row.group.document.id}`
+        : `location-${row.location.blockId}`;
+    },
     overscan: 6,
   });
 
@@ -161,67 +171,76 @@ export function ResultsList({
     >
       <div className="stage-summary">
         <div className="stage-summary-main">
-          <div className="stage-kicker">
-            Search result <span className="dot-separator">·</span>{" "}
-            {modeLabel(result.mode, result.matchCase)}
-          </div>
-          <h2 className="result-headline">{resultHeadline(result)}</h2>
-          <p className="result-subline">
-            {scopeIsLibrary ? (
-              <>
-                Searched all <strong>{plural(scopeCount, "searchable document")}</strong> in this
-                library
-              </>
-            ) : (
-              <>
-                Searched every indexed location in the{" "}
-                <strong>{plural(scopeCount, "document")}</strong>{" "}
-                {parentStage ? (
-                  <>
-                    matched by <strong>“{parentStage.query}”</strong>
-                  </>
-                ) : (
-                  "inside the parent search"
-                )}
-              </>
-            )}
-            <span className="dot-separator"> · </span>
-            <strong>{result.removedDocumentCount} removed</strong>
-            {scopeCount > 0 && ` (${reductionPercent}% narrower)`}
-          </p>
-          <div className="stage-meter-row">
-            <div className="narrow-meter" aria-hidden="true">
-              <div className="narrow-meter-fill" style={{ width: `${remainingPercent}%` }} />
+          <div className="stage-summary-head">
+            <div className="stage-kicker">
+              Search result <span className="dot-separator">·</span>{" "}
+              {modeLabel(result.mode, result.matchCase)}
             </div>
-            <div className="narrow-meter-labels">
-              <span>{scopeCount} candidate documents in scope</span>
-              <span>{result.matchedDocumentCount} matched this search</span>
+            <div className="stage-summary-actions">
+              <button
+                type="button"
+                className="button button-secondary button-small"
+                onClick={onEditStep}
+                disabled={controlsDisabled}
+              >
+                <Pencil size={14} /> Edit this search
+              </button>
             </div>
           </div>
-          {result.formatBreakdown.length > 0 && (
-            <div className="format-breakdown" aria-label="Format breakdown">
-              {result.formatBreakdown.map((item) => (
-                <span key={item.format} className={`format-chip format-chip-${item.format}`}>
-                  <span className={`format-badge format-${item.format}`}>
-                    {FORMAT_LABEL[item.format]}
+          <div className="stage-summary-title">
+            <div className="stage-query" title={result.query}>
+              {result.query}
+            </div>
+            <h2 className="result-headline">{resultHeadline(result)}</h2>
+          </div>
+          <div className="stage-summary-scope">
+            <p className="result-subline">
+              {scopeIsLibrary ? (
+                <>
+                  Searched all <strong>{plural(scopeCount, "searchable document")}</strong> in this
+                  library
+                </>
+              ) : (
+                <>
+                  Searched every indexed location in the{" "}
+                  <strong>{plural(scopeCount, "document")}</strong>{" "}
+                  {parentStage ? (
+                    <>
+                      matched by <strong>“{parentStage.query}”</strong>
+                    </>
+                  ) : (
+                    "inside the parent search"
+                  )}
+                </>
+              )}
+              <span className="dot-separator"> · </span>
+              <strong>{result.removedDocumentCount} removed</strong>
+              {scopeCount > 0 && ` (${reductionPercent}% narrower)`}
+            </p>
+            <div className="stage-meter-row">
+              <div className="narrow-meter" aria-hidden="true">
+                <div className="narrow-meter-fill" style={{ width: `${remainingPercent}%` }} />
+              </div>
+              <div className="narrow-meter-labels sr-only">
+                <span>{scopeCount} candidate documents in scope</span>
+                <span>{result.matchedDocumentCount} matched this search</span>
+              </div>
+            </div>
+            {result.formatBreakdown.length > 0 && (
+              <div className="format-breakdown" aria-label="Format breakdown">
+                {result.formatBreakdown.map((item) => (
+                  <span key={item.format} className={`format-chip format-chip-${item.format}`}>
+                    <span className={`format-badge format-${item.format}`}>
+                      {FORMAT_LABEL[item.format]}
+                    </span>
+                    {plural(item.documents, "document")} ·{" "}
+                    {plural(item.occurrences, "match", "matches")} on{" "}
+                    {plural(item.locations, "location")}
                   </span>
-                  {plural(item.documents, "document")} ·{" "}
-                  {plural(item.occurrences, "match", "matches")} on{" "}
-                  {plural(item.locations, "location")}
-                </span>
-              ))}
-            </div>
-          )}
-        </div>
-        <div className="stage-summary-actions">
-          <button
-            type="button"
-            className="button button-secondary button-small"
-            onClick={onEditStep}
-            disabled={controlsDisabled}
-          >
-            <Pencil size={14} /> Edit this search
-          </button>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
       </div>
 

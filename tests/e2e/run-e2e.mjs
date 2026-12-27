@@ -235,7 +235,7 @@ try {
   assert(
     emptySidebar.includes("Add source") &&
       emptySidebar.indexOf("Add source") < emptySidebar.indexOf("New search") &&
-      emptySidebar.includes("Libraries") &&
+      /libraries/i.test(emptySidebar) &&
       !emptySidebar.includes("Saved searches") &&
       !/investigation/i.test(emptySidebar),
     "sidebar uses compact Add source, New search, and Libraries without a global Saved searches section",

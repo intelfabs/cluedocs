@@ -15,7 +15,7 @@ all indexed documents
 
 Every search inside a result set reads the **full extracted content** of the documents matched by its parent search, not just the snippets or pages that matched before. A saved search is one persistent tree: searching from **All documents** adds a new root-level branch, searching inside a selected node adds a child, and existing branches are never replaced. Every search node can be reopened, edited, recomputed with its descendants, or undone.
 
-> **Status: v0.2.1 in development (not yet released).** The latest published Windows x64 downloads remain [v0.2.0](https://github.com/intelfabs/cluedocs/releases/tag/v0.2.0): an unsigned installer `.exe` and a portable `.zip`. Release builds are produced on GitHub Actions from the tagged commit and have not been published for v0.2.1.
+> **Status: v0.2.2 is the latest published Windows x64 release.** Download the unsigned installer `.exe` and portable `.zip` from [GitHub Releases v0.2.2](https://github.com/intelfabs/cluedocs/releases/tag/v0.2.2). This release includes the v0.2.1 workspace updates and the evidence-first Search result pane redesign. Release builds are produced on GitHub Actions from the tagged commit.
 
 ![ClueDocs after three successive narrowing searches, using synthetic documents](docs/screenshots/04-narrowed-trail.png)
 
@@ -45,26 +45,26 @@ npm run tauri build           # release exe + Windows installer
 Local build outputs:
 
 - `target/release/cluedocs.exe`
-- `target/release/bundle/nsis/ClueDocs_0.2.1_x64-setup.exe`
+- `target/release/bundle/nsis/ClueDocs_0.2.2_x64-setup.exe`
 - `target/release/cluedocs-cli.exe`
 
 The installer is not code-signed yet. Windows SmartScreen may warn when running a locally built installer. Publishing under a trusted certificate is a future distribution task.
 
 ### Release packages
 
-GitHub Releases for v0.2.0 provide two Windows x64 downloads:
+GitHub Releases for v0.2.2 provide two Windows x64 downloads:
 
-- `ClueDocs_0.2.0_x64-setup.exe` — unsigned NSIS installer.
-- `ClueDocs_0.2.0_x64-portable.zip` — extract anywhere and run `ClueDocs.exe`; portable data is kept in `ClueDocsData` beside the executable, with PDFium and licence notices included.
+- `ClueDocs_0.2.2_x64-setup.exe` — unsigned NSIS installer.
+- `ClueDocs_0.2.2_x64-portable.zip` — extract anywhere and run `ClueDocs.exe`; portable data is kept in `ClueDocsData` beside the executable, with PDFium and licence notices included.
 
-Both require Windows 10/11 x64 and the Microsoft Edge WebView2 Runtime. Release notes are kept in [`docs/releases/v0.2.0.md`](docs/releases/v0.2.0.md).
+Both require Windows 10/11 x64 and the Microsoft Edge WebView2 Runtime. Release notes are kept in [`docs/releases/v0.2.2.md`](docs/releases/v0.2.2.md). (v0.2.1 was a development version and was not separately published; v0.2.2 is its first release.)
 
 Release builds are automated by the **Release Windows** GitHub Actions workflow ([`.github/workflows/release-windows.yml`](.github/workflows/release-windows.yml)). Pushing a `v*` tag runs the frontend and Rust core tests on a clean `windows-latest` runner, builds the Tauri app and NSIS installer, packages the portable ZIP and `SHA256SUMS.txt`, and publishes all three files to the GitHub Release for that tag.
 
 To reproduce the release assets locally after `npm run tauri build`:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-release.ps1 -Version 0.2.0
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-release.ps1 -Version 0.2.2
 ```
 
 For an isolated development run:
@@ -184,8 +184,9 @@ Anything else is listed as unsupported and never described as searched. RTF, ODT
 
 ## Results, evidence, and saved searches
 
-- Results are grouped by document with a textual format badge, filename, relative path, size, modified time, status, and occurrence/location counts.
-- Documents expand to show matching locations, per-location counts, normalized surrounding context, and highlighted source wording.
+- The result pane is one flat research sheet: the active query leads as a large Georgia headline, the count sits beside it in a smaller sans-serif summary, and the scope sentence carries candidate and removal percentages with a slim rust meter and quiet unboxed format metadata. Format labels are plain letter-spaced text, not pills.
+- Results are grouped by document with a filename, relative path, size, modified time, status, and a single-line occurrence/location count. Warm hairlines separate documents instead of nested cards; expanded locations use a flat two-pixel left rule.
+- Documents expand to show matching locations, plain per-location counts, normalized surrounding context, and highlighted source wording. The matched sentence is the largest body text in the list (`14.5px / 1.6`), with the gold highlight as the main color accent.
 - The result list is virtualized with `@tanstack/react-virtual`; displayed counts always come from the engine.
 - Selecting a passage opens an evidence pane with the full extracted block, all occurrences highlighted, the selected occurrence emphasized, the locator, section heading when known, file metadata, match explanation, and format-specific notes.
 - At wide widths the evidence pane sits beside results; on narrower windows it becomes a right-hand overlay.
@@ -309,7 +310,7 @@ docs/                   Screenshots + dependency inventory
 | Desktop E2E | `node tests/e2e/run-e2e.mjs target/release/cluedocs.exe` | launches the real app with isolated data/WebView2 profile; empty state, sidebar actions, typed path add, indexing, nested search tree navigation, root-level branching from deep nodes and All documents, document view filter and scope isolation, embedded evidence and scroll return, 1024/1280/1440 layouts, slide-over drawer, keyboard, reduced motion, long/non-Latin labels, large-stage bounded disclosure, edit/undo, Start over, rename, no-results branch recovery, runtime copy/export commands, restart/resume, Ctrl+K, Ctrl+Z, fresh-data reset |
 | Release CI | GitHub Actions **Release Windows** workflow on `v*` tags | runs frontend and Rust core tests, builds the unsigned Windows x64 installer and portable ZIP on a clean runner, writes `SHA256SUMS.txt`, and publishes the assets to GitHub Releases |
 
-The v0.1.1 release executable passed the desktop E2E suite on Windows 11 x64. The E2E harness uses an isolated `CLUEDOCS_DATA_DIR` and communicates with WebView2 via CDP; its composer steps were updated for the v0.2.0 popover interactions. The v0.2.0 GitHub Actions release run covers the frontend tests, Rust core tests, production build, and release packaging.
+The v0.2.2 release executable passed the desktop E2E suite on Windows 11 x64 (204 assertions), including the 3,001-document virtualization fixture, long/non-Latin labels, evidence return, and the revised result pane. The E2E harness uses an isolated `CLUEDOCS_DATA_DIR` and communicates with WebView2 via CDP. The v0.2.2 GitHub Actions release run covers the frontend tests, Rust core tests, production build, installer, portable ZIP, checksums, and GitHub Release publication.
 
 ### Synthetic benchmark
 
