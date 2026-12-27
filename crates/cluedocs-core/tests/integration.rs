@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 
 use cluedocs_core::{Engine, ExportKind, Format, Locator, SearchMode, SearchRequest, SearchTarget};
@@ -246,7 +246,10 @@ fn mixed_library_indexes_and_narrows_successively() {
     assert_eq!(r2.total_occurrences, 4);
     assert_eq!(r2.matched_location_count, 4);
     assert_eq!(r2.removed_document_count, 2);
-    assert!(stage2.undo_available);
+    assert!(
+        !stage2.undo_available,
+        "adding a child branch is non-destructive and needs no undo"
+    );
     let docs2: BTreeSet<_> = r2.groups.iter().map(|g| g.document.display_name.as_str()).collect();
     assert_eq!(
         docs2,
@@ -353,28 +356,44 @@ fn mixed_library_indexes_and_narrows_successively() {
     assert_eq!(detail.stages[2].query, "invit*");
     assert_eq!(detail.stages[2].mode, SearchMode::Prefix);
     assert_eq!(detail.stages[2].scope_kind, cluedocs_core::ScopeKind::Documents);
-    assert!(detail.undo_available);
+    assert_eq!(detail.stages[0].parent_stage_id, None);
+    assert_eq!(
+        detail.stages[1].parent_stage_id.as_deref(),
+        Some(stage1.active_stage_id.as_str())
+    );
+    assert_eq!(
+        detail.stages[2].parent_stage_id.as_deref(),
+        Some(stage2.active_stage_id.as_str())
+    );
+    assert_eq!(detail.active_stage_id.as_deref(), Some(stage3.active_stage_id.as_str()));
+    assert!(!detail.undo_available, "branch creation must not offer Undo narrowing");
     assert!(detail.name.starts_with("social media post · "));
 
     // Stage view returns the same stored counts and full preview data.
     let view = engine.get_stage_view(&stage2.active_stage_id).unwrap();
     assert_eq!(view.stage_result.matched_document_count, 3);
     assert_eq!(view.stage_result.total_occurrences, 4);
+    assert_eq!(view.investigation.stages.len(), 3, "all branches stay intact");
     let first_block = view.stage_result.groups[0].locations[0].block_id;
     let preview = engine.get_block_preview(first_block).unwrap();
     assert!(preview.raw_text.len() > 10);
     assert!(!preview.raw_text.is_empty());
 
-    // Undo restores the previous candidate set and marks remain available.
-    let undone = engine.undo_last_action(&inv).unwrap();
-    assert_eq!(undone.investigation.stages.len(), 2);
-    assert_eq!(undone.stage_result.matched_document_count, 3);
-    assert_eq!(undone.active_stage_id, stage2.active_stage_id);
-    assert!(undone.undo_available);
-    let undone2 = engine.undo_last_action(&inv).unwrap();
-    assert_eq!(undone2.investigation.stages.len(), 1);
-    assert_eq!(undone2.stage_result.matched_document_count, 5);
-    assert!(!undone2.undo_available);
+    // Every node loads by id; selecting one makes the active selection explicit.
+    let view3 = engine.get_stage_view(&stage3.active_stage_id).unwrap();
+    assert_eq!(view3.stage_result.matched_document_count, 2);
+    assert_eq!(view3.stage_result.total_occurrences, 8);
+    assert_eq!(
+        view3.investigation.active_stage_id.as_deref(),
+        Some(stage3.active_stage_id.as_str())
+    );
+    let root_selected = engine.set_active_stage(&inv, None).unwrap();
+    assert_eq!(root_selected.active_stage_id, None);
+    assert_eq!(root_selected.stages.len(), 3);
+    let back = engine
+        .set_active_stage(&inv, Some(&stage3.active_stage_id))
+        .unwrap();
+    assert_eq!(back.active_stage_id.as_deref(), Some(stage3.active_stage_id.as_str()));
 
     // Saved investigation and active selection survive an app restart.
     engine.set_active_investigation(Some(&inv)).unwrap();
@@ -383,9 +402,310 @@ fn mixed_library_indexes_and_narrows_successively() {
     let bootstrap = reopened.bootstrap().unwrap();
     assert_eq!(bootstrap.libraries.len(), 1);
     assert_eq!(bootstrap.investigations.len(), 1);
+    assert_eq!(bootstrap.investigations[0].search_count, 3);
     assert_eq!(bootstrap.active_investigation.as_ref().unwrap().id, inv);
-    assert_eq!(bootstrap.active_investigation.as_ref().unwrap().stages.len(), 1);
+    assert_eq!(bootstrap.active_investigation.as_ref().unwrap().stages.len(), 3);
+    assert_eq!(
+        bootstrap.active_investigation.as_ref().unwrap().active_stage_id.as_deref(),
+        Some(stage3.active_stage_id.as_str())
+    );
     assert_eq!(bootstrap.active_library.as_ref().unwrap().library.id, library_id);
+}
+
+#[test]
+fn persistent_search_tree_branches_edits_and_reconciliation() {
+    let _guard = PDFIUM_TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    let data = TempDir::new().unwrap();
+    let corpus = TempDir::new().unwrap();
+    let folder = corpus.path().join("Tree Lab");
+    write_file(&folder.join("a.txt"), "speech post alpha\n");
+    write_file(&folder.join("b.txt"), "speech only beta\n");
+    write_file(&folder.join("c.txt"), "script gamma post\n");
+    write_file(&folder.join("d.txt"), "alpha delta\n");
+    let engine = open_engine(data.path());
+    let added = engine
+        .add_sources(None, None, &[folder.to_string_lossy().to_string()], true)
+        .unwrap();
+    let lib = added.library.id.clone();
+    let first_index = refresh(&engine, &lib);
+    assert_eq!(first_index.indexed, 4);
+
+    // 1. Search "speech" from All documents, then "post" inside it:
+    //    All documents -> speech -> post.
+    let s1 = search(&engine, None, &lib, "speech", SearchMode::Exact, false, SearchTarget::Global);
+    let inv = s1.investigation.id.clone();
+    let speech_id = s1.active_stage_id.clone();
+    assert_eq!(s1.stage_result.matched_document_count, 2);
+    let s2 = search(
+        &engine,
+        Some(&inv),
+        &lib,
+        "post",
+        SearchMode::Exact,
+        false,
+        SearchTarget::Narrow { after_stage_id: speech_id.clone() },
+    );
+    let post_id = s2.active_stage_id.clone();
+    assert_eq!(s2.stage_result.matched_document_count, 1);
+    assert_eq!(s2.stage_result.scope_document_count, 2);
+    let after_first_branch = engine.get_investigation(&inv).unwrap();
+    assert_eq!(after_first_branch.stages.len(), 2);
+    assert_eq!(after_first_branch.stages[0].parent_stage_id, None);
+    assert_eq!(after_first_branch.stages[1].parent_stage_id.as_deref(), Some(speech_id.as_str()));
+    assert_eq!(after_first_branch.active_stage_id.as_deref(), Some(post_id.as_str()));
+    assert!(!after_first_branch.undo_available);
+
+    // 2. From All documents search "script": a second root branch appears and
+    //    nothing disappears or is replaced.
+    let s3 = search(&engine, Some(&inv), &lib, "script", SearchMode::Exact, false, SearchTarget::Global);
+    let script_id = s3.active_stage_id.clone();
+    assert_eq!(s3.stage_result.matched_document_count, 1);
+    assert!(s3.notice.is_none(), "adding a root branch is non-destructive");
+    let after_root_branch = engine.get_investigation(&inv).unwrap();
+    assert_eq!(after_root_branch.stages.len(), 3);
+    assert_eq!(after_root_branch.active_stage_id.as_deref(), Some(script_id.as_str()));
+    let speech_node = after_root_branch.stages.iter().find(|s| s.id == speech_id).unwrap();
+    assert_eq!(speech_node.parent_stage_id, None);
+    assert_eq!(speech_node.matched_document_count, 2);
+    let post_node = after_root_branch.stages.iter().find(|s| s.id == post_id).unwrap();
+    assert_eq!(post_node.parent_stage_id.as_deref(), Some(speech_id.as_str()));
+    let script_node = after_root_branch.stages.iter().find(|s| s.id == script_id).unwrap();
+    assert_eq!(script_node.parent_stage_id, None);
+    assert!(script_node.position > post_node.position, "positions are stable creation order");
+    assert!(!after_root_branch.undo_available);
+
+    // 3. Search again inside a node that already has children: the new child
+    //    is added while the existing child remains.
+    let s4 = search(
+        &engine,
+        Some(&inv),
+        &lib,
+        "beta",
+        SearchMode::Exact,
+        false,
+        SearchTarget::Narrow { after_stage_id: speech_id.clone() },
+    );
+    let beta_child_id = s4.active_stage_id.clone();
+    assert_eq!(s4.stage_result.matched_document_count, 1);
+    assert_eq!(s4.stage_result.groups[0].document.display_name, "b.txt");
+    let after_second_child = engine.get_investigation(&inv).unwrap();
+    assert_eq!(after_second_child.stages.len(), 4);
+    assert_eq!(
+        after_second_child
+            .stages
+            .iter()
+            .filter(|s| s.parent_stage_id.as_deref() == Some(speech_id.as_str()))
+            .count(),
+        2
+    );
+    assert!(after_second_child.stages.iter().any(|s| s.id == post_id));
+    assert_eq!(after_second_child.active_stage_id.as_deref(), Some(beta_child_id.as_str()));
+
+    // Add a grandchild under post to exercise parent-before-child recompute.
+    let s5 = search(
+        &engine,
+        Some(&inv),
+        &lib,
+        "alpha",
+        SearchMode::Exact,
+        false,
+        SearchTarget::Narrow { after_stage_id: post_id.clone() },
+    );
+    let grandchild_id = s5.active_stage_id.clone();
+    assert_eq!(s5.stage_result.matched_document_count, 1);
+
+    // 4. "Search entire library" from the deep node adds another root branch
+    //    without changing the existing branch.
+    let s6 = search(&engine, Some(&inv), &lib, "delta", SearchMode::Exact, false, SearchTarget::Global);
+    let delta_root_id = s6.active_stage_id.clone();
+    assert_eq!(s6.stage_result.matched_document_count, 1);
+    assert!(s6.notice.is_none());
+    let after_all_branches = engine.get_investigation(&inv).unwrap();
+    assert_eq!(after_all_branches.stages.len(), 6);
+    assert_eq!(after_all_branches.active_stage_id.as_deref(), Some(delta_root_id.as_str()));
+    assert_eq!(
+        after_all_branches
+            .stages
+            .iter()
+            .filter(|s| s.parent_stage_id.is_none())
+            .count(),
+        3
+    );
+    let post_before = after_all_branches.stages.iter().find(|s| s.id == post_id).unwrap().clone();
+    assert_eq!(post_before.matched_document_count, 1);
+    let speech_before = after_all_branches.stages.iter().find(|s| s.id == speech_id).unwrap().clone();
+    assert_eq!(speech_before.matched_document_count, 2);
+
+    // Exporting a node follows only its branch (speech -> post -> alpha).
+    let out_dir = TempDir::new().unwrap();
+    let branch_html = out_dir.path().join("branch.html");
+    engine
+        .export_stage(&grandchild_id, ExportKind::Html, &branch_html.to_string_lossy())
+        .unwrap();
+    let branch_text = fs::read_to_string(&branch_html).unwrap();
+    assert!(branch_text.contains("speech"));
+    assert!(branch_text.contains("post"));
+    assert!(branch_text.contains("alpha"));
+    assert!(!branch_text.contains("delta"));
+    assert!(!branch_text.contains("beta"));
+
+    // 5. Close and reopen: every node id, parent link, and result loads by id.
+    drop(engine);
+    let engine = open_engine(data.path());
+    let reopened = engine.get_investigation(&inv).unwrap();
+    assert_eq!(reopened.stages.len(), 6);
+    assert_eq!(reopened.active_stage_id.as_deref(), Some(delta_root_id.as_str()));
+    for expected in [
+        (&speech_id, 2usize),
+        (&post_id, 1),
+        (&script_id, 1),
+        (&beta_child_id, 1),
+        (&grandchild_id, 1),
+        (&delta_root_id, 1),
+    ] {
+        let view = engine.get_stage_view(expected.0).unwrap();
+        assert_eq!(view.stage_result.matched_document_count as usize, expected.1);
+        assert_eq!(view.investigation.stages.len(), 6);
+    }
+    assert_eq!(
+        engine.get_investigation(&inv).unwrap().active_stage_id.as_deref(),
+        Some(delta_root_id.as_str())
+    );
+
+    // Index reconciliation recomputes the whole tree in parent-before-child
+    // order, preserving every branch and node id.
+    write_file(&folder.join("b.txt"), "speech post beta alpha\n");
+    write_file(&folder.join("e.txt"), "speech beta epsilon\n");
+    let refreshed = refresh(&engine, &lib);
+    assert_eq!(refreshed.indexed, 2);
+    let reconciled = engine.get_investigation(&inv).unwrap();
+    assert_eq!(reconciled.stages.len(), 6);
+    assert!(reconciled
+        .refresh_note
+        .as_deref()
+        .unwrap()
+        .contains("Results now reflect the current index"));
+    let count_of = |detail: &cluedocs_core::InvestigationDetail, id: &str| {
+        detail.stages.iter().find(|s| s.id == id).unwrap().matched_document_count
+    };
+    assert_eq!(count_of(&reconciled, &speech_id), 3);
+    assert_eq!(count_of(&reconciled, &post_id), 2);
+    assert_eq!(count_of(&reconciled, &script_id), 1);
+    assert_eq!(count_of(&reconciled, &beta_child_id), 2);
+    assert_eq!(count_of(&reconciled, &grandchild_id), 2);
+    assert_eq!(count_of(&reconciled, &delta_root_id), 1);
+    for id in [&speech_id, &post_id, &script_id, &beta_child_id, &grandchild_id, &delta_root_id] {
+        assert!(reconciled.stages.iter().any(|s| &s.id == id), "node id {id} preserved");
+    }
+    let post_after = reconciled.stages.iter().find(|s| s.id == post_id).unwrap();
+    assert_eq!(post_after.parent_stage_id.as_deref(), Some(speech_id.as_str()));
+    let grandchild_after = reconciled.stages.iter().find(|s| s.id == grandchild_id).unwrap();
+    assert_eq!(grandchild_after.parent_stage_id.as_deref(), Some(post_id.as_str()));
+    let grandchild_names: BTreeSet<_> = engine
+        .get_stage_view(&grandchild_id)
+        .unwrap()
+        .stage_result
+        .groups
+        .iter()
+        .map(|g| g.document.display_name.clone())
+        .collect();
+    assert_eq!(grandchild_names, BTreeSet::from(["a.txt".into(), "b.txt".into()]));
+    let beta_names: BTreeSet<_> = engine
+        .get_stage_view(&beta_child_id)
+        .unwrap()
+        .stage_result
+        .groups
+        .iter()
+        .map(|g| g.document.display_name.clone())
+        .collect();
+    assert_eq!(beta_names, BTreeSet::from(["b.txt".into(), "e.txt".into()]));
+
+    drop(engine);
+    let engine = open_engine(data.path());
+    let reloaded = engine.get_investigation(&inv).unwrap();
+    assert_eq!(reloaded.stages.len(), 6);
+    assert_eq!(count_of(&reloaded, &grandchild_id), 2);
+    assert_eq!(count_of(&reloaded, &post_id), 2);
+
+    // 6. Edit a parent: descendants stay and recompute against their parent's
+    //    updated matches; sibling branches are untouched; Undo restores it.
+    let edit = search(
+        &engine,
+        Some(&inv),
+        &lib,
+        "gamma",
+        SearchMode::Exact,
+        false,
+        SearchTarget::Edit { stage_id: speech_id.clone() },
+    );
+    assert!(edit.undo_available, "editing a search offers Undo");
+    assert!(edit.notice.as_deref().unwrap_or_default().contains("Undo"));
+    assert_eq!(edit.active_stage_id, speech_id);
+    assert_eq!(edit.stage_result.query, "gamma");
+    assert_eq!(edit.stage_result.matched_document_count, 1);
+    let edited = engine.get_investigation(&inv).unwrap();
+    assert_eq!(edited.stages.len(), 6);
+    assert_eq!(count_of(&edited, &speech_id), 1);
+    assert_eq!(count_of(&edited, &post_id), 1, "post recomputed inside gamma's matches");
+    assert_eq!(count_of(&edited, &beta_child_id), 0, "empty descendant stays visible");
+    assert_eq!(count_of(&edited, &grandchild_id), 0, "empty grandchild stays visible");
+    assert_eq!(count_of(&edited, &script_id), 1, "sibling branch untouched");
+    assert_eq!(count_of(&edited, &delta_root_id), 1, "other root branch untouched");
+    for id in [&speech_id, &post_id, &script_id, &beta_child_id, &grandchild_id, &delta_root_id] {
+        assert!(edited.stages.iter().any(|s| &s.id == id), "edit kept node id {id}");
+    }
+    let post_edited = edited.stages.iter().find(|s| s.id == post_id).unwrap();
+    assert_eq!(post_edited.parent_stage_id.as_deref(), Some(speech_id.as_str()));
+    let grandchild_edited = edited.stages.iter().find(|s| s.id == grandchild_id).unwrap();
+    assert_eq!(grandchild_edited.parent_stage_id.as_deref(), Some(post_id.as_str()));
+    assert_eq!(grandchild_edited.matched_document_count, 0);
+    let empty_view = engine.get_stage_view(&grandchild_id).unwrap();
+    assert!(empty_view.stage_result.groups.is_empty());
+    assert_eq!(empty_view.investigation.stages.len(), 6);
+
+    engine.set_active_stage(&inv, Some(&speech_id)).unwrap();
+    let undone = engine.undo_last_action(&inv).unwrap();
+    assert!(!undone.undo_available);
+    assert_eq!(undone.investigation.stages.len(), 6);
+    assert_eq!(undone.active_stage_id, speech_id);
+    assert_eq!(undone.stage_result.query, "speech");
+    assert_eq!(undone.stage_result.matched_document_count, 3);
+    assert_eq!(count_of(&undone.investigation, &speech_id), 3);
+    assert_eq!(count_of(&undone.investigation, &post_id), 2);
+    assert_eq!(count_of(&undone.investigation, &beta_child_id), 2);
+    assert_eq!(count_of(&undone.investigation, &grandchild_id), 2);
+    assert_eq!(count_of(&undone.investigation, &script_id), 1);
+    assert_eq!(count_of(&undone.investigation, &delta_root_id), 1);
+    for id in [&speech_id, &post_id, &script_id, &beta_child_id, &grandchild_id, &delta_root_id] {
+        assert!(undone.investigation.stages.iter().any(|s| &s.id == id), "undo kept node id {id}");
+    }
+
+    // 7. New Search opens a fresh workspace while the previous tree stays
+    //    saved under Saved searches.
+    engine.set_active_investigation(None).unwrap();
+    let draft = engine.bootstrap().unwrap();
+    assert!(draft.active_investigation.is_none());
+    assert_eq!(draft.investigations.len(), 1);
+    assert_eq!(draft.investigations[0].search_count, 6);
+    let fresh = search(&engine, None, &lib, "script", SearchMode::Exact, false, SearchTarget::Global);
+    assert_ne!(fresh.investigation.id, inv);
+    assert_eq!(fresh.investigation.stages.len(), 1);
+    let listed = engine.bootstrap().unwrap();
+    assert_eq!(listed.investigations.len(), 2);
+    assert_eq!(
+        listed
+            .investigations
+            .iter()
+            .find(|item| item.id == inv)
+            .unwrap()
+            .search_count,
+        6
+    );
+    let old_tree = engine.get_investigation(&inv).unwrap();
+    assert_eq!(old_tree.stages.len(), 6);
+    assert_eq!(count_of(&old_tree, &speech_id), 3);
+    assert_eq!(count_of(&old_tree, &grandchild_id), 2);
+    assert_eq!(engine.get_stage_view(&post_id).unwrap().stage_result.query, "post");
 }
 
 #[test]

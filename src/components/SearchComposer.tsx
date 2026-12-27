@@ -93,8 +93,8 @@ export function SearchComposer({
             onChange={(event) => onQueryChange(event.target.value)}
             placeholder={
               mode === "exact"
-                ? "Type an exact phrase, e.g. social media post"
-                : "Type a word or prefix, e.g. invit or invit*"
+                ? "Type a word or phrase"
+                : "Type a word or word start"
             }
             autoComplete="off"
             autoCapitalize="off"

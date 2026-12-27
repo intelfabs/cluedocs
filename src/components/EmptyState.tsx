@@ -5,9 +5,10 @@ import { AddSourcesCard } from "./AddSourcesCard";
 interface EmptyStateProps {
   onAdded: (result: AddSourcesResponse) => void;
   onError: (message: string) => void;
+  hideAddCard?: boolean;
 }
 
-export function EmptyState({ onAdded, onError }: EmptyStateProps) {
+export function EmptyState({ onAdded, onError, hideAddCard = false }: EmptyStateProps) {
   return (
     <div className="empty-state">
       <div className="empty-hero">
@@ -26,21 +27,25 @@ export function EmptyState({ onAdded, onError }: EmptyStateProps) {
       </div>
 
       <div className="empty-card-wrap">
-        <div className="empty-card-heading">
-          <div>
-            <span className="step-kicker">Start with your own documents</span>
-            <h2>Add your first sources</h2>
-          </div>
-          <div className="local-only-pill">
-            <ShieldCheck size={15} aria-hidden="true" /> Local only
-          </div>
-        </div>
-        <AddSourcesCard
-          libraryId={null}
-          autoFocus
-          onAdded={(result) => onAdded(result)}
-          onError={onError}
-        />
+        {!hideAddCard && (
+          <>
+            <div className="empty-card-heading">
+              <div>
+                <span className="step-kicker">Start with your own documents</span>
+                <h2>Add your first sources</h2>
+              </div>
+              <div className="local-only-pill">
+                <ShieldCheck size={15} aria-hidden="true" /> Local only
+              </div>
+            </div>
+            <AddSourcesCard
+              libraryId={null}
+              autoFocus
+              onAdded={(result) => onAdded(result)}
+              onError={onError}
+            />
+          </>
+        )}
       </div>
 
       <div className="empty-steps" aria-label="How ClueDocs works">
@@ -70,7 +75,7 @@ export function EmptyState({ onAdded, onError }: EmptyStateProps) {
           </span>
           <div>
             <strong>Verify the wording</strong>
-            <span>Read each passage in context and keep a visible trail of evidence.</span>
+            <span>Read each passage in context and keep a clear record of the evidence.</span>
           </div>
         </div>
       </div>

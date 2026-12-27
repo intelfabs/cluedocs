@@ -37,10 +37,15 @@ export function AddSourcesCard({
   const [includeSubfolders, setIncludeSubfolders] = useState(true);
   const [preview, setPreview] = useState<PreviewSourcesResponse | null>(null);
   const [previewing, setPreviewing] = useState(false);
-  const [adding, setAdding] = useState(false);
+  const [busyAction, setBusyAction] = useState<"picking" | "adding" | null>(null);
   const [inlineError, setInlineError] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  const submitLockRef = useRef(false);
+  const pickerLockRef = useRef(false);
+  const adding = busyAction === "adding";
+  const picking = busyAction === "picking";
+  const busy = busyAction !== null;
 
   useEffect(() => {
     if (autoFocus) {
@@ -89,6 +94,7 @@ export function AddSourcesCard({
   }, [pathsKey, includeSubfolders]);
 
   const applyDroppedPaths = useCallback((dropped: string[]) => {
+    if (submitLockRef.current || pickerLockRef.current) return;
     const clean = dropped.map((item) => item.trim()).filter(Boolean);
     if (clean.length === 0) return;
     setInlineError(null);
@@ -127,71 +133,114 @@ export function AddSourcesCard({
     };
   }, [applyDroppedPaths]);
 
-  const chooseFolder = async () => {
-    try {
-      const selected = await pickFolder();
-      if (selected) {
-        setPickedPaths([]);
-        setTypedPath(selected);
-        setInlineError(null);
+  // Single guarded submission path shared by the explicit "Add sources" action
+  // and the native folder picker's automatic add. The ref blocks synchronous
+  // double-clicks before React has rendered the busy state.
+  const submitPaths = async (
+    pathsToAdd: string[],
+    subfolders: boolean,
+    options: { requirePreview: boolean },
+  ): Promise<boolean> => {
+    const clean = pathsToAdd.map((path) => path.trim()).filter(Boolean);
+    if (clean.length === 0 || submitLockRef.current || pickerLockRef.current) return false;
+    if (options.requirePreview) {
+      if (previewing) return false;
+      if (!preview || preview.validCount === 0) {
+        setInlineError(
+          preview?.items.find((item) => item.error)?.error ??
+            "Enter a valid folder or document path before adding.",
+        );
+        return false;
       }
-    } catch (error) {
-      setInlineError(errorMessage(error));
     }
-  };
-
-  const chooseFiles = async () => {
-    try {
-      const selected = await pickFiles();
-      if (selected.length > 0) {
-        setTypedPath("");
-        setPickedPaths(selected);
-        setInlineError(null);
-      }
-    } catch (error) {
-      setInlineError(errorMessage(error));
-    }
-  };
-
-  const add = async () => {
-    if (paths.length === 0 || previewing || adding) return;
-    if (!preview || preview.validCount === 0) {
-      setInlineError(
-        preview?.items.find((item) => item.error)?.error ??
-          "Enter a valid folder or document path before adding.",
-      );
-      return;
-    }
-    setAdding(true);
+    submitLockRef.current = true;
+    setBusyAction("adding");
     setInlineError(null);
     try {
       const result = await api.addSources({
         libraryId,
         libraryName: null,
-        paths,
-        includeSubfolders,
+        paths: clean,
+        includeSubfolders: subfolders,
       });
       setTypedPath("");
       setPickedPaths([]);
       setPreview(null);
-      onAdded(result, includeSubfolders);
+      onAdded(result, subfolders);
+      return true;
     } catch (error) {
       const message = errorMessage(error);
       setInlineError(message);
       onError?.(message);
+      return false;
     } finally {
-      setAdding(false);
+      submitLockRef.current = false;
+      setBusyAction(null);
     }
+  };
+
+  const chooseFolder = async () => {
+    if (pickerLockRef.current || submitLockRef.current) return;
+    pickerLockRef.current = true;
+    setBusyAction("picking");
+    let selected: string | null = null;
+    try {
+      selected = await pickFolder();
+    } catch (error) {
+      pickerLockRef.current = false;
+      setBusyAction(null);
+      setInlineError(errorMessage(error));
+      return;
+    }
+    pickerLockRef.current = false;
+    if (!selected) {
+      // Cancelling the native picker is a no-op.
+      setBusyAction(null);
+      return;
+    }
+    // Choosing a folder is the final confirmation: add it directly with the
+    // current "Include subfolders" setting, including during first-time setup.
+    setPickedPaths([]);
+    setTypedPath("");
+    setPreview(null);
+    await submitPaths([selected], includeSubfolders, { requirePreview: false });
+  };
+
+  const chooseFiles = async () => {
+    if (pickerLockRef.current || submitLockRef.current) return;
+    pickerLockRef.current = true;
+    setBusyAction("picking");
+    try {
+      const selected = await pickFiles();
+      pickerLockRef.current = false;
+      if (selected.length > 0) {
+        setTypedPath("");
+        setPickedPaths(selected);
+        setInlineError(null);
+      }
+      setBusyAction(null);
+    } catch (error) {
+      pickerLockRef.current = false;
+      setBusyAction(null);
+      setInlineError(errorMessage(error));
+    }
+  };
+
+  const add = async () => {
+    if (paths.length === 0 || previewing || adding || picking || pickerLockRef.current) return;
+    await submitPaths(paths, includeSubfolders, { requirePreview: true });
   };
 
   const validItems = preview?.items.filter((item) => !item.error) ?? [];
   const invalidItems = preview?.items.filter((item) => item.error) ?? [];
   const totalUnsupported = preview?.totalUnsupported ?? 0;
-  const canAdd = paths.length > 0 && (preview?.validCount ?? 0) > 0 && !previewing && !adding;
+  const canAdd =
+    paths.length > 0 && (preview?.validCount ?? 0) > 0 && !previewing && !busy;
 
   return (
     <div
       className={`source-card ${dragging ? "is-dragging" : ""}`}
+      aria-busy={busy ? "true" : undefined}
       onDragOver={(event) => {
         if (!isTauriRuntime()) {
           event.preventDefault();
@@ -225,8 +274,9 @@ export function AddSourcesCard({
             className="path-input"
             type="text"
             value={pickedPaths.length > 0 ? "" : typedPath}
-            disabled={pickedPaths.length > 0}
+            disabled={pickedPaths.length > 0 || busy}
             onChange={(event) => {
+              if (busy) return;
               if (pickedPaths.length > 0) setPickedPaths([]);
               setTypedPath(event.target.value);
             }}
@@ -249,6 +299,7 @@ export function AddSourcesCard({
             <button
               className="input-clear"
               aria-label="Clear selected paths"
+              disabled={busy}
               onClick={() => {
                 setTypedPath("");
                 setPickedPaths([]);
@@ -277,10 +328,19 @@ export function AddSourcesCard({
         </div>
       )}
       <div className="picker-row">
-        <button className="button button-secondary" onClick={() => void chooseFolder()}>
-          <FolderOpen size={17} /> Choose folder…
+        <button
+          className="button button-secondary"
+          onClick={() => void chooseFolder()}
+          disabled={busy}
+        >
+          {picking ? <LoaderCircle size={17} className="spin" /> : <FolderOpen size={17} />}{" "}
+          {picking ? "Choosing…" : "Choose folder…"}
         </button>
-        <button className="button button-secondary" onClick={() => void chooseFiles()}>
+        <button
+          className="button button-secondary"
+          onClick={() => void chooseFiles()}
+          disabled={busy}
+        >
           <FilePlus2 size={17} /> Choose files…
         </button>
         <label className="checkbox-inline">
@@ -288,6 +348,7 @@ export function AddSourcesCard({
             type="checkbox"
             checked={includeSubfolders}
             onChange={(event) => setIncludeSubfolders(event.target.checked)}
+            disabled={busy}
           />
           <span>Include subfolders</span>
         </label>
@@ -303,8 +364,17 @@ export function AddSourcesCard({
       <p id="source-path-help" className="field-help">
         {pickedPaths.length > 0
           ? "You can refine this selection before adding it."
-          : "Paste a full local or network path, including %USERPROFILE% if useful. Surrounding quotes are fine."}
+          : "Choosing a folder adds it right away. Typed or pasted paths, dropped items, and chosen files preview before you press Add sources."}
       </p>
+
+      {busy && (
+        <div className="source-preview preview-loading" role="status">
+          <LoaderCircle size={16} className="spin" />
+          {picking
+            ? "Waiting for the native picker…"
+            : "Checking the folder and adding it to your library…"}
+        </div>
+      )}
 
       {previewing && paths.length > 0 && (
         <div className="source-preview preview-loading" role="status">

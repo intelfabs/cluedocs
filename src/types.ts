@@ -104,7 +104,9 @@ export interface StageRecord {
   mode: SearchMode;
   matchCase: boolean;
   scopeKind: ScopeKind;
-  scopePreviousStageId: string | null;
+  parentStageId?: string | null;
+  /** Backwards-compatible alias for the same durable parent link. */
+  scopePreviousStageId?: string | null;
   scopeDocumentCount: number;
   timestamp: string;
   matchedDocumentCount: number;
@@ -120,8 +122,7 @@ export interface InvestigationSummary {
   libraryId: string;
   libraryName: string;
   name: string;
-  stageCount: number;
-  finalDocumentCount: number;
+  searchCount: number;
   createdAt: string;
   updatedAt: string;
 }

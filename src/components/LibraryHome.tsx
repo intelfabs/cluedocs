@@ -40,11 +40,11 @@ export function LibraryHome({
   return (
     <div className="library-home">
       <div className="library-home-intro">
-        <span className="eyebrow">New investigation</span>
+        <span className="eyebrow">New search</span>
         <h2>Find your first clue.</h2>
         <p>
-          Search the full extracted text of every indexed document. Then narrow inside the matches,
-          one clue at a time.
+          Search the full extracted text of every indexed document. Then search inside the matches
+          and branch from any result set.
         </p>
       </div>
 
@@ -151,7 +151,7 @@ export function LibraryHome({
           <div className="section-heading-row">
             <div>
               <span className="eyebrow">Saved locally</span>
-              <h3>Continue a recent investigation</h3>
+              <h3>Continue a recent search</h3>
             </div>
             <FolderClock size={18} aria-hidden="true" />
           </div>
@@ -167,7 +167,7 @@ export function LibraryHome({
                   <ArrowRight size={16} aria-hidden="true" />
                 </span>
                 <span className="recent-card-meta">
-                  {plural(item.stageCount, "step")} · {plural(item.finalDocumentCount, "document")}
+                  {plural(item.searchCount, "search", "searches")}
                 </span>
                 <span className="recent-card-date">{formatDateTime(item.updatedAt)}</span>
               </button>
@@ -194,8 +194,11 @@ export function LibraryHome({
             <div className="how-step">
               <span>03</span>
               <div>
-                <strong>Keep a visible trail</strong>
-                <p>Each step is saved automatically. Undo a narrowing or return to any earlier crumb.</p>
+                <strong>Keep a visible search tree</strong>
+                <p>
+                  Every search is saved automatically. Branch inside any result set, or return to
+                  an earlier search.
+                </p>
               </div>
             </div>
           </div>

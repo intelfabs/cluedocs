@@ -338,6 +338,9 @@ pub struct StageRecord {
     pub mode: SearchMode,
     pub match_case: bool,
     pub scope_kind: ScopeKind,
+    pub parent_stage_id: Option<String>,
+    /// Backwards-compatible alias for the same durable parent link.
+    #[serde(rename = "scopePreviousStageId")]
     pub scope_previous_stage_id: Option<String>,
     pub scope_document_count: u32,
     pub timestamp: String,
@@ -356,8 +359,7 @@ pub struct InvestigationSummary {
     pub library_id: String,
     pub library_name: String,
     pub name: String,
-    pub stage_count: u32,
-    pub final_document_count: u32,
+    pub search_count: u32,
     pub created_at: String,
     pub updated_at: String,
 }

@@ -10,6 +10,7 @@ interface SidebarProps {
   activeInvestigationId: string | null;
   version: string;
   onNewInvestigation: () => void;
+  onAddSources: () => void;
   onSelectLibrary: (id: string) => void;
   onSelectInvestigation: (id: string) => void;
 }
@@ -21,6 +22,7 @@ export function Sidebar({
   activeInvestigationId,
   version,
   onNewInvestigation,
+  onAddSources,
   onSelectLibrary,
   onSelectInvestigation,
 }: SidebarProps) {
@@ -36,10 +38,14 @@ export function Sidebar({
 
       <button className="new-investigation-button" onClick={onNewInvestigation}>
         <Plus size={17} aria-hidden="true" />
-        New investigation
+        New Search
+      </button>
+      <button className="add-sources-sidebar-button" onClick={onAddSources}>
+        <Plus size={17} aria-hidden="true" />
+        Add Sources
       </button>
 
-      <nav className="sidebar-scroll" aria-label="Libraries and saved investigations">
+      <nav className="sidebar-scroll" aria-label="Libraries and saved searches">
         <section className="sidebar-section" aria-labelledby="libraries-heading">
           <div className="sidebar-heading-row">
             <h2 id="libraries-heading">Libraries</h2>
@@ -80,14 +86,15 @@ export function Sidebar({
 
         <section className="sidebar-section" aria-labelledby="investigations-heading">
           <div className="sidebar-heading-row">
-            <h2 id="investigations-heading">Investigations</h2>
+            <h2 id="investigations-heading">Saved searches</h2>
             {investigations.length > 0 && (
               <span className="sidebar-count">{investigations.length}</span>
             )}
           </div>
           {investigations.length === 0 ? (
             <p className="sidebar-empty">
-              Saved trails appear here. Each step stays inside the documents matched before it.
+              Saved searches appear here. Search the whole library, then branch inside any result
+              set.
             </p>
           ) : (
             <ul className="sidebar-list">
@@ -107,8 +114,8 @@ export function Sidebar({
                       <span className="sidebar-item-text">
                         <span className="sidebar-item-title">{investigation.name}</span>
                         <span className="sidebar-item-meta">
-                          {investigation.libraryName} · {plural(investigation.stageCount, "step")} ·{" "}
-                          {investigation.finalDocumentCount} docs
+                          {investigation.libraryName} ·{" "}
+                          {plural(investigation.searchCount, "search", "searches")}
                         </span>
                         <span className="sidebar-item-date">
                           {formatDateTime(investigation.updatedAt)}

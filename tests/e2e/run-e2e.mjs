@@ -231,6 +231,26 @@ try {
   assert((await page.getByRole("button", { name: "Choose folder…" }).count()) === 1, "Choose folder is available");
   assert((await page.getByRole("button", { name: "Choose files…" }).count()) === 1, "Choose files is available");
   assert((await page.locator("body").innerText()).includes("Search. Narrow."), "tagline is present");
+  const emptySidebar = normalize(await page.locator(".sidebar").innerText());
+  assert(
+    emptySidebar.includes("New Search") &&
+      emptySidebar.includes("Add Sources") &&
+      emptySidebar.includes("Saved searches") &&
+      !/investigation/i.test(emptySidebar),
+    "sidebar uses New Search, Add Sources, and Saved searches",
+  );
+  // The sidebar's Add Sources action still works before any library exists,
+  // and only one AddSourcesCard is mounted while the modal is open.
+  await page.getByRole("button", { name: "Add Sources", exact: true }).click();
+  await page.waitForSelector(".modal-panel", { timeout: 5000 });
+  assert((await page.locator("#source-path").count()) === 1, "first-time Add Sources opens a modal with one live card");
+  assert(
+    await page.locator(".modal-panel #source-path").isVisible(),
+    "the modal's folder and path controls are usable before a library exists",
+  );
+  await page.getByRole("button", { name: "Close dialog" }).click();
+  await page.waitForSelector(".modal-panel", { state: "detached", timeout: 5000 });
+  assert((await page.locator("#source-path").count()) === 1, "closing the modal restores the inline first-source card");
   await capture(page, "01-empty-state.png");
 
   console.log("2. Add a folder by typed path, index, and use the search tree");
@@ -255,6 +275,10 @@ try {
     { timeout: 15000 },
   );
   assert(!(await page.locator("#query-input").isDisabled()), "search is unlocked after indexing finishes");
+  assert(
+    (await page.locator("#query-input").getAttribute("placeholder")) === "Type a word or phrase",
+    "exact-phrase placeholder uses plain language with no example phrase",
+  );
   await dismissIndexCard(page);
   await dismissToasts(page);
   await capture(page, "02-library-ready.png");
@@ -289,6 +313,7 @@ try {
   let treeText = normalize(await page.locator(".search-tree").innerText());
   assert(treeText.includes("All documents 9") && treeText.includes("social media post"), "tree shows the root count and real query text");
   assert(treeText.includes("5 docs"), "tree shows the stage's real matched-document count");
+  assert(!/Step\s+\d/i.test(treeText), "tree nodes carry no linear Step N labels");
   assert((await page.getByTestId("tree-document").count()) === 5, "small active stages expose their document leaves");
   await waitForTreeSettle(page);
   await capture(page, "03-first-search.png");
@@ -317,6 +342,14 @@ try {
   assert(await treeStep(page, "letter to the editor").getAttribute("aria-current") === "true", "returning to the latest step restores it as current");
 
   await page.getByRole("radio", { name: "Word family" }).click();
+  assert(
+    (await page.locator("#query-input").getAttribute("placeholder")) === "Type a word or word start",
+    "word-family placeholder uses plain language with no example phrase",
+  );
+  assert(
+    !/e\.g\.|invit|social media post/i.test(await page.locator("#query-input").getAttribute("placeholder")),
+    "word-family placeholder contains no example or sample search",
+  );
   const helper = await page.locator("#composer-helper").innerText();
   assert(helper.includes("Matches words starting with invit"), "word family helper names the prefix plainly");
   await page.locator("#query-input").fill("invit*");
@@ -344,8 +377,8 @@ try {
   await page.waitForSelector(".document-filter-bar", { timeout: 8000 });
   const filterText = normalize(await page.locator(".document-filter-bar").innerText());
   assert(filterText.includes("Viewing matches in") && filterText.includes("northstar-engagement.pdf"), "document selection clearly labels the active view filter");
-  assert(filterText.includes("Show all results for this step"), "filtered view offers a return to the whole step");
-  assert(filterText.includes("Copy and export still cover the whole step"), "filtered view states that step actions still apply to the whole step");
+  assert(filterText.includes("Show all results for this search"), "filtered view offers a return to the whole search");
+  assert(filterText.includes("Copy and export still cover the whole search"), "filtered view states that search actions still apply to the whole search");
   assert((await northstarDocButton.getAttribute("aria-current")) === "true", "selected tree document exposes aria-current");
   assert((await page.locator('[data-testid="result-document"]').count()) === 1, "right pane renders only the selected document's group");
   assert((await page.locator('[data-testid="result-document"][data-document-name="editorial-planning.docx"]').count()) === 0, "other documents are filtered out of the result pane");
@@ -358,7 +391,7 @@ try {
   assert(!(await page.locator("#query-input").isDisabled()), "composer input remains ready while a document filter is active");
   await capture(page, "10-tree-document-filter.png");
 
-  await page.getByRole("button", { name: "Show all results for this step" }).click();
+  await page.getByRole("button", { name: "Show all results for this search" }).click();
   await page.waitForSelector(".document-filter-bar", { state: "detached", timeout: 5000 });
   assert((await page.locator('[data-testid="result-document"][data-document-name="editorial-planning.docx"]').count()) === 1, "Show all results restores every document in the step");
   assert((await northstarDocButton.getAttribute("aria-current")) === null, "clearing the filter clears the tree document selection");
@@ -371,14 +404,22 @@ try {
   await page.getByRole("button", { name: /Find within these 2 documents/i }).click();
   await waitForTreeStepCount(page, 4);
   const scopeState = await invoke(page, "bootstrap");
-  const newStage = scopeState.activeInvestigation.stages[scopeState.activeInvestigation.stages.length - 1];
-  assert(newStage.scopeKind === "documents" && newStage.scopeDocumentCount === 2, "next search after document filtering still searches all 2 documents of the step");
-  assert(newStage.scopePreviousStageId === stage3Id, "next search narrows from the active investigation step");
+  const newStage = scopeState.activeInvestigation.stages.find(
+    (stage) => stage.id === scopeState.activeInvestigation.activeStageId,
+  );
+  assert(newStage.scopeKind === "documents" && newStage.scopeDocumentCount === 2, "next search after document filtering still searches all 2 documents of the selected search");
+  assert(newStage.parentStageId === stage3Id, "next search adds a child of the selected search node");
   await page.waitForSelector(".document-filter-bar", { state: "detached", timeout: 5000 });
-  await page.getByRole("button", { name: /Undo narrowing/i }).click();
-  await waitForTreeStepCount(page, 3);
+  // Branch creation is non-destructive: selecting the old node again keeps the
+  // newly added child branch visible in the tree.
+  await treeStep(page, "invit*").click();
   headline = await waitForHeadline(page, "2 documents");
-  assert(headline === "2 documents · 8 matches on 5 locations", "Undo removes the scope-isolation test step and restores stage 3");
+  assert(headline === "2 documents · 8 matches on 5 locations", "selecting invit* restores its saved results while keeping the child branch");
+  await waitForTreeStepCount(page, 4);
+  assert(
+    normalize(await page.locator(".search-tree").innerText()).includes("community"),
+    "the added child branch remains visible after selecting its parent",
+  );
   await dismissBanner(page);
 
   console.log("4. Embedded evidence, scroll/focus return, wide layout, and pane containment");
@@ -580,109 +621,260 @@ try {
   await page.waitForSelector('.tree-pane[data-drawer-open="true"]', { timeout: 5000 });
   await treeStep(page, "invit*").click();
   await waitForHeadline(page, "2 documents");
-  await waitForTreeStepCount(page, 3);
+  await waitForTreeStepCount(page, 4);
   await sleep(250);
   await page.setViewportSize({ width: 1280, height: 800 });
   await sleep(300);
 
-  console.log("6. Keyboard tree traversal, Undo narrowing, rename, and no-results recovery");
+  console.log("6. Keyboard tree traversal, persistent branches, edit/undo, rename, and no-results recovery");
+  const stageButton = (id) =>
+    page.locator(`[data-stage-id="${id}"] > .tree-row .tree-step-button`);
+  const initialTree = await invoke(page, "bootstrap");
+  const initialStages = initialTree.activeInvestigation.stages;
+  assert(initialStages.length === 4, "four saved search nodes form the initial tree");
+  const oldLetter = initialStages.find((item) => item.query === "letter to the editor");
+  const oldInvit = initialStages.find((item) => item.query === "invit*");
+  const oldCommunity = initialStages.find((item) => item.query === "community");
+  assert(
+    Boolean(oldLetter && oldInvit && oldCommunity) &&
+      oldLetter.parentStageId === initialStages[0].id &&
+      oldInvit.parentStageId === oldLetter.id &&
+      oldCommunity.parentStageId === oldInvit.id,
+    "the initial tree has durable parent links speech -> letter -> invit* -> community",
+  );
+
   const step1Button = treeStep(page, "social media post");
   await step1Button.focus();
   await page.keyboard.press("Enter");
   await waitForHeadline(page, "5 documents");
-  assert((await page.getByTestId("tree-step").count()) === 3, "keyboard Enter on an earlier tree step selects it without deleting later steps");
+  assert((await page.getByTestId("tree-step").count()) === 4, "keyboard Enter on an earlier tree node selects it without deleting later nodes");
   await treeStep(page, "invit*").focus();
   await page.keyboard.press("Space");
   await waitForHeadline(page, "2 documents");
-  assert(await treeStep(page, "invit*").getAttribute("aria-current") === "true", "keyboard Space activates the latest tree step");
+  assert((await treeStep(page, "invit*").getAttribute("aria-current")) === "true", "keyboard Space activates the deep tree node");
 
-  await page.getByRole("button", { name: /Undo narrowing/i }).click();
-  headline = await waitForHeadline(page, "3 documents");
-  assert(headline === "3 documents · 4 matches on 4 locations", "Undo narrowing restores the previous candidate set");
-  await waitForTreeStepCount(page, 2);
-  treeText = normalize(await page.locator(".search-tree").innerText());
-  assert(treeText.includes("letter to the editor") && !treeText.includes("invit*"), "Undo removes the most recent step and updates the tree");
-  assert(await page.getByRole("button", { name: /Undo narrowing/i }).isEnabled(), "undo is still available for the earlier narrowing");
-
-  await page.getByRole("button", { name: "Rename investigation" }).click();
-  await page.locator("#rename-input").fill("Campaign wording trail");
+  await page.getByRole("button", { name: "Rename search" }).click();
+  await page.locator("#rename-input").fill("Campaign wording tree");
   await page.getByRole("button", { name: "Save name" }).click();
-  await page.waitForFunction(() => document.querySelector(".investigation-name-wrap h1")?.textContent === "Campaign wording trail");
-  assert((await page.locator(".investigation-name-wrap h1").innerText()) === "Campaign wording trail", "investigation rename is reflected immediately");
-  assert((await page.locator(".sidebar").innerText()).includes("Campaign wording trail"), "renamed investigation appears in the sidebar");
+  await page.waitForFunction(() => document.querySelector(".investigation-name-wrap h1")?.textContent === "Campaign wording tree");
+  assert((await page.locator(".investigation-name-wrap h1").innerText()) === "Campaign wording tree", "search rename is reflected immediately");
+  const renamedSidebar = normalize(await page.locator(".sidebar").innerText());
+  assert(renamedSidebar.includes("Campaign wording tree") && !/investigation/i.test(renamedSidebar), "renamed search appears in Saved searches with plain language");
+
+  await page.getByRole("radio", { name: "Exact phrase" }).click();
+  assert(
+    (await page.locator("#query-input").getAttribute("placeholder")) === "Type a word or phrase",
+    "returning to Exact phrase restores the plain placeholder",
+  );
+  // Search entire library from a deep node adds a new root branch; nothing in
+  // the old branch is replaced or truncated.
+  await page.locator("#query-input").fill("social media post");
+  await page.getByRole("button", { name: "Search entire library", exact: true }).click();
+  await waitForTreeStepCount(page, 5);
+  headline = await waitForHeadline(page, "5 documents");
+  assert(headline === "5 documents · 7 matches on 7 locations", "library-wide search from a deep node shows its full results");
+  const afterDeepGlobal = await invoke(page, "bootstrap");
+  const deepStages = afterDeepGlobal.activeInvestigation.stages;
+  assert(deepStages.length === 5, "deep-node Search entire library adds one node instead of replacing the tree");
+  const newRoot = deepStages.find((item) => item.id === afterDeepGlobal.activeInvestigation.activeStageId);
+  assert(
+    Boolean(newRoot) && newRoot.parentStageId === null && newRoot.scopeKind === "library",
+    "the new node is a root-level branch",
+  );
+  for (const before of initialStages) {
+    const now = deepStages.find((item) => item.id === before.id);
+    assert(
+      Boolean(now) && now.parentStageId === before.parentStageId && now.matchedDocumentCount === before.matchedDocumentCount,
+      `existing node “${before.query}” remains intact`,
+    );
+  }
+  assert((await treeStep(page, "social media post").count()) === 2, "both old and new root branches stay visible");
+  treeText = normalize(await page.locator(".search-tree").innerText());
+  assert(
+    ["letter to the editor", "invit*", "community"].every((text) => treeText.includes(text)),
+    "the old branch and all its descendants stay visible after a root-level search",
+  );
+
+  // Selecting All documents shows the root while every branch stays visible,
+  // then another search from the root adds a second root-level branch.
+  await page.getByRole("button", { name: /All documents/ }).click();
+  await page.waitForSelector(".root-view", { timeout: 8000 });
+  assert((await page.getByTestId("tree-step").count()) === 5, "selecting All documents keeps every branch in the tree");
+  assert((await page.locator(".tree-root").getAttribute("class")).includes("is-current"), "All documents is marked current");
+  assert((await page.locator('[data-testid="tree-step"][aria-current="true"]').count()) === 0, "no search node is current at the root");
+  const beforeRootSearch = await invoke(page, "bootstrap");
+  await page.locator("#query-input").fill("editorial");
+  await page.locator(".search-submit").click();
+  await waitForTreeStepCount(page, 6);
+  const afterRootSearch = await invoke(page, "bootstrap");
+  const editorialRoot = afterRootSearch.activeInvestigation.stages.find(
+    (item) => item.id === afterRootSearch.activeInvestigation.activeStageId,
+  );
+  assert(
+    Boolean(editorialRoot) && editorialRoot.query === "editorial" && editorialRoot.parentStageId === null && editorialRoot.scopeKind === "library",
+    "searching from All documents adds another root-level branch",
+  );
+  assert(editorialRoot.matchedDocumentCount > 0, "the new root branch produced search results");
+  await page.waitForFunction(
+    (count) => document.querySelector(".result-headline")?.textContent?.includes(`${count} document`),
+    editorialRoot.matchedDocumentCount,
+    { timeout: 10000 },
+  );
+  assert(
+    normalize(await page.locator('.tree-step.is-current .tree-query').innerText()) === "editorial",
+    "the new root branch is selected and visible in the tree",
+  );
+  for (const before of beforeRootSearch.activeInvestigation.stages) {
+    const now = afterRootSearch.activeInvestigation.stages.find((item) => item.id === before.id);
+    assert(Boolean(now) && now.parentStageId === before.parentStageId && now.matchedDocumentCount === before.matchedDocumentCount, "searching from All documents removed nothing");
+  }
+
+  // Return to the old child node and recover from a narrow/global no-results search.
+  await stageButton(oldLetter.id).click();
+  headline = await waitForHeadline(page, "3 documents");
+  assert(headline === "3 documents · 4 matches on 4 locations", "selecting the old nested node restores its saved results");
+  await waitForTreeStepCount(page, 6);
 
   await page.locator("#query-input").fill("zzzznotfound");
   await page.getByRole("button", { name: /Find within these 3 documents/i }).click();
   await page.waitForSelector(".no-results", { timeout: 10000 });
   assert((await page.locator(".no-results h2").innerText()) === "No matches in these 3 documents", "narrow no-results state names the scope");
-  await waitForTreeStepCount(page, 3);
-  assert(await page.locator(".search-tree").isVisible(), "tree remains visible when a step has zero matches");
-  assert(normalize(await page.locator(".search-tree").innerText()).includes("No matching documents"), "zero-match step shows a clear tree leaf instead of hiding the tree");
-  assert((await page.getByTestId("tree-document").count()) === 0, "zero-match stage has no document leaves");
+  await waitForTreeStepCount(page, 7);
+  assert(await page.locator(".search-tree").isVisible(), "tree remains visible when a search node has zero matches");
+  treeText = normalize(await page.locator(".search-tree").innerText());
+  assert(treeText.includes("No matching documents") && treeText.includes("zzzznotfound"), "zero-match node stays visible as an empty branch");
+  assert((await page.getByTestId("tree-document").count()) === 0, "zero-match node has no document leaves");
   await page.locator(".no-results").getByRole("button", { name: "Search entire library" }).click();
   await page.waitForFunction(() => document.querySelector(".no-results h2")?.textContent === "No matches in the entire library", null, { timeout: 10000 });
-  assert((await page.locator(".no-results h2").innerText()) === "No matches in the entire library", "one-click fallback reports the global no-results scope");
-  const replaceBanner = normalize(await page.locator(".action-banner").innerText());
-  assert(replaceBanner.includes("replaced") && replaceBanner.includes("Undo"), "global replacement gives an explicit Undo banner");
-  await page.locator(".action-banner").getByRole("button", { name: "Undo", exact: true }).click();
-  await page.waitForFunction(() => document.querySelector(".no-results h2")?.textContent === "No matches in these 3 documents", null, { timeout: 10000 });
-  await waitForTreeStepCount(page, 3);
-  assert((await page.getByTestId("tree-step").count()) === 3, "Undo restores the full tree including the no-results step");
-  await page.getByRole("button", { name: /Undo narrowing/i }).click();
+  await waitForTreeStepCount(page, 8);
+  const afterFallback = await invoke(page, "bootstrap");
+  const fallbackRoot = afterFallback.activeInvestigation.stages.find(
+    (item) => item.id === afterFallback.activeInvestigation.activeStageId,
+  );
+  assert(
+    Boolean(fallbackRoot) && fallbackRoot.parentStageId === null && fallbackRoot.query === "zzzznotfound",
+    "Search entire library from no results adds a root branch which also reports no matches",
+  );
+  assert((await page.locator(".action-banner").count()) === 0, "adding branches shows no replacement notice");
+  for (const before of beforeRootSearch.activeInvestigation.stages) {
+    const now = afterFallback.activeInvestigation.stages.find((item) => item.id === before.id);
+    assert(Boolean(now) && now.parentStageId === before.parentStageId, "no-results recovery kept every earlier branch");
+  }
+
+  await stageButton(oldLetter.id).click();
   headline = await waitForHeadline(page, "3 documents");
-  assert(headline === "3 documents · 4 matches on 4 locations", "Undo after global replacement restores the saved narrowed trail");
-  await waitForTreeStepCount(page, 2);
-  assert((await page.getByTestId("tree-step").count()) === 2, "a second undo removes the no-results step");
+  await waitForTreeStepCount(page, 8);
+
+  // Editing a parent keeps all descendants and node ids, recomputes the
+  // descendants in order, leaves sibling branches untouched, and Undo restores.
+  const preEdit = await invoke(page, "bootstrap");
+  const preStages = preEdit.activeInvestigation.stages;
+  assert(preEdit.activeInvestigation.activeStageId === oldLetter.id, "the old letter node is selected for editing");
+  await page.getByRole("button", { name: "Edit this search", exact: true }).click();
+  assert((await page.locator("#query-input").inputValue()) === "letter to the editor", "Edit this search loads the node's query");
+  await page.locator("#query-input").fill("social media post");
+  await page.getByRole("button", { name: "Update this search" }).click();
+  headline = await waitForHeadline(page, "5 documents");
+  assert(headline === "5 documents · 7 matches on 7 locations", "edited parent shows recomputed results in its original scope");
+  await waitForTreeStepCount(page, 8);
+  const editBanner = normalize(await page.locator(".action-banner").innerText());
+  assert(editBanner.includes("Updated this search") && editBanner.includes("Undo"), "editing offers Undo without mentioning replaced steps");
+  const afterEdit = await invoke(page, "bootstrap");
+  const editedStages = afterEdit.activeInvestigation.stages;
+  assert(editedStages.length === 8, "editing keeps all eight search nodes");
+  for (const before of preStages) {
+    const now = editedStages.find((item) => item.id === before.id);
+    assert(Boolean(now) && now.parentStageId === before.parentStageId && now.position === before.position, `edit kept node id, parent, and position for “${before.query}”`);
+  }
+  const editedLetter = editedStages.find((item) => item.id === oldLetter.id);
+  assert(editedLetter.query === "social media post" && editedLetter.matchedDocumentCount === 5, "edited parent recomputed to five documents");
+  const editedInvit = editedStages.find((item) => item.id === oldInvit.id);
+  const editedCommunity = editedStages.find((item) => item.id === oldCommunity.id);
+  assert(editedInvit.scopeDocumentCount === 5, "child search was recomputed against the edited parent's updated matches");
+  assert(editedCommunity.scopeDocumentCount === editedInvit.matchedDocumentCount, "grandchild was recomputed after its parent");
+  for (const before of preStages) {
+    if ([oldLetter.id, oldInvit.id, oldCommunity.id].includes(before.id)) continue;
+    const now = editedStages.find((item) => item.id === before.id);
+    assert(
+      now.query === before.query && now.matchedDocumentCount === before.matchedDocumentCount && now.parentStageId === before.parentStageId,
+      `sibling/other branch “${before.query}” was untouched by the edit`,
+    );
+  }
+  await page.locator(".result-headline").click();
+  await page.keyboard.press("Control+z");
+  await page.waitForFunction(() => document.querySelector(".result-headline")?.textContent?.includes("3 documents"), null, { timeout: 10000 });
+  await waitForTreeStepCount(page, 8);
+  headline = normalize(await page.locator(".result-headline").innerText());
+  assert(headline === "3 documents · 4 matches on 4 locations", "Undo restores the previous parent and results");
+  const restored = await invoke(page, "bootstrap");
+  for (const before of preStages) {
+    const now = restored.activeInvestigation.stages.find((item) => item.id === before.id);
+    assert(
+      Boolean(now) && now.query === before.query && now.matchedDocumentCount === before.matchedDocumentCount && now.parentStageId === before.parentStageId,
+      `Undo restored node “${before.query}” without affecting other branches`,
+    );
+  }
+  assert(restored.activeInvestigation.stages.length === 8 && restored.activeInvestigation.undoAvailable === false, "Undo kept all nodes and consumed the edit snapshot");
 
   console.log("7. Runtime Rust copy/export commands (the OS save/folder pickers are interactive-only)");
   const state = await invoke(page, "bootstrap");
   const investigation = state.activeInvestigation;
-  const stageId = investigation.stages[investigation.stages.length - 1].id;
+  const stageId = investigation.activeStageId;
+  assert(stageId === oldLetter.id, "the selected letter node is still the active search");
   const copyReport = await invoke(page, "copy_stage_documents", { stageId, destination: copyDest });
   assert(copyReport.copied.length === 3 && copyReport.copied.every((item) => item.verified), "runtime copy copies the 3 matched documents and verifies hashes");
   assert(fs.existsSync(path.join(copyDest, "northstar-engagement.pdf")), "copy preserves original filename and extension");
   const htmlReport = await invoke(page, "export_stage", { stageId, kind: "html", destination: path.join(exportDir, "report.html") });
   assert(fs.statSync(htmlReport.path).size > 5000, "runtime HTML report export writes a readable report");
   const occReport = await invoke(page, "export_stage", { stageId, kind: "occurrences_csv", destination: path.join(exportDir, "occurrences.csv") });
-  assert(occReport.rows === 4, "runtime occurrences CSV has one row per occurrence at the selected step");
+  assert(occReport.rows === 4, "runtime occurrences CSV has one row per occurrence at the selected search");
   const shortReport = await invoke(page, "export_stage", { stageId, kind: "shortlist_csv", destination: path.join(exportDir, "shortlist.csv") });
   assert(shortReport.rows === 3, "runtime shortlist CSV has one row per matched document");
   const citations = await invoke(page, "citations_for_stage", { stageId });
   assert(citations.includes("PDF p.3") && citations.includes("DOCX paragraph 3"), "runtime citations use format-aware locator labels");
 
-  console.log("8. Start over, then restart/resume the saved investigation");
-  const savedInvestigationId = investigation.id;
+  console.log("8. Start over, then restart/resume the saved search");
+  const savedInvestigationId = restored.activeInvestigation.id;
   await page.getByRole("button", { name: "Start over" }).click();
   await page.waitForSelector(".library-home", { timeout: 8000 });
-  assert((await page.locator(".sidebar").innerText()).includes("Campaign wording trail"), "Start over leaves the saved investigation available in Recent/sidebar");
+  assert((await page.locator(".sidebar").innerText()).includes("Campaign wording tree"), "Start over leaves the saved search available in Saved searches");
   const reopened = await invoke(page, "bootstrap");
-  assert(reopened.activeInvestigation === null, "Start over opens a fresh draft instead of mutating the saved trail");
-  // Reopen the saved investigation so restart/resume preserves it as active.
+  assert(reopened.activeInvestigation === null, "Start over opens a fresh draft instead of mutating the saved tree");
+  // Reopen the saved search so restart/resume preserves it as active.
   await invoke(page, "open_investigation", { investigationId: savedInvestigationId });
-  await page.locator(".sidebar").getByRole("button", { name: /Campaign wording trail/ }).click();
+  await page.locator(".sidebar").getByRole("button", { name: /Campaign wording tree/ }).click();
   await waitForHeadline(page, "3 documents");
-  await waitForTreeStepCount(page, 2);
+  await waitForTreeStepCount(page, 8);
   await stop(instance);
 
   instance = await launch(dataDir, nextPort++);
   page = instance.page;
   const resumed = await invoke(page, "bootstrap");
-  assert(resumed.libraries.length === 1 && resumed.investigations.length === 1, "one library and one saved investigation persist");
-  assert(resumed.activeInvestigation?.name === "Campaign wording trail", "renamed active investigation resumes on launch");
-  assert(resumed.activeInvestigation?.stages.length === 2, "restored trail keeps the two steps left after Undo");
+  assert(resumed.libraries.length === 1 && resumed.investigations.length === 1, "one library and one saved search persist");
+  assert(resumed.activeInvestigation?.name === "Campaign wording tree", "renamed active search resumes on launch");
+  assert(resumed.activeInvestigation?.stages.length === 8, "restored tree keeps all eight search nodes across restart");
+  assert(resumed.activeInvestigation?.activeStageId === oldLetter.id, "selected node id survives restart");
   headline = await waitForHeadline(page, "3 documents");
-  assert(headline === "3 documents · 4 matches on 4 locations", "resumed trail recomputes and shows its live results");
-  await waitForTreeStepCount(page, 2);
-  assert((await page.locator(".sidebar").innerText()).includes("Campaign wording trail"), "resumed investigation is listed in the sidebar");
-  assert(normalize(await page.locator(".search-tree").innerText()).includes("letter to the editor"), "resumed investigation rebuilds its search tree");
+  assert(headline === "3 documents · 4 matches on 4 locations", "resumed tree recomputes and shows its live results");
+  await waitForTreeStepCount(page, 8);
+  assert((await page.locator(".sidebar").innerText()).includes("Campaign wording tree"), "resumed search is listed in the sidebar");
+  const resumedTreeText = normalize(await page.locator(".search-tree").innerText());
+  assert(
+    resumedTreeText.includes("letter to the editor") &&
+      resumedTreeText.includes("invit*") &&
+      resumedTreeText.includes("editorial") &&
+      resumedTreeText.includes("zzzznotfound"),
+    "resumed search rebuilds every root branch and descendant",
+  );
   await page.locator("#query-input").focus();
   await page.keyboard.press("Control+k");
   assert(await page.locator("#query-input").evaluate((node) => document.activeElement === node), "Ctrl+K returns focus to search");
   await page.locator("#query-input").blur();
   await page.keyboard.press("Control+z");
-  await waitForTreeStepCount(page, 1);
-  headline = await waitForHeadline(page, "5 documents");
-  assert(headline === "5 documents · 7 matches on 7 locations", "Ctrl+Z with non-editable focus undoes the last narrowing and updates the tree");
+  await sleep(350);
+  await waitForTreeStepCount(page, 8);
+  headline = normalize(await page.locator(".result-headline").innerText());
+  assert(headline === "3 documents · 4 matches on 4 locations", "Ctrl+Z with no pending edit leaves the saved tree unchanged");
   await stop(instance);
 
   console.log("9. Cleared app data returns to the welcoming empty state");

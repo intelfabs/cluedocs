@@ -65,6 +65,7 @@ import {
   formatBytes,
   formatDate,
   modeLabel,
+  parentStageIdOf,
   plural,
   slugify,
 } from "./utils";
@@ -137,7 +138,7 @@ function prefersReducedMotion(): boolean {
 export default function App() {
   const [booting, setBooting] = useState(true);
   const [bootError, setBootError] = useState<string | null>(null);
-  const [appVersion, setAppVersion] = useState("0.1.1");
+  const [appVersion, setAppVersion] = useState("0.1.2");
   const [pdfiumAvailable, setPdfiumAvailable] = useState(true);
   const [pdfiumMessage, setPdfiumMessage] = useState("");
   const [libraries, setLibraries] = useState<LibrarySummary[]>([]);
@@ -145,7 +146,7 @@ export default function App() {
   const [activeLibrary, setActiveLibrary] = useState<LibraryDetail | null>(null);
   const [activeInv, setActiveInv] = useState<InvestigationDetail | null>(null);
   const [stageResult, setStageResult] = useState<StageResult | null>(null);
-  const [viewIndex, setViewIndex] = useState(-1);
+  const [activeStageId, setActiveStageId] = useState<string | null>(null);
   const [loadingStage, setLoadingStage] = useState(false);
 
   const [query, setQuery] = useState("");
@@ -266,9 +267,12 @@ export default function App() {
     if (data.indexStatus.running) setProgressVisible(true);
     if (data.activeInvestigation && data.activeInvestigation.stages.length > 0) {
       const inv = data.activeInvestigation;
-      const lastStage = inv.stages[inv.stages.length - 1];
+      const storedActive =
+        inv.activeStageId && inv.stages.some((stage) => stage.id === inv.activeStageId)
+          ? inv.activeStageId
+          : null;
       setActiveInv(inv);
-      setViewIndex(inv.stages.length - 1);
+      setActiveStageId(storedActive);
       setSelectedTreeDocumentId(null);
       setNewStepArrival(null);
       if (!preserveDraft) {
@@ -277,22 +281,27 @@ export default function App() {
       }
       clearEvidence();
       setExportOpen(false);
-      setLoadingStage(true);
-      try {
-        const view = await api.getStageView(lastStage.id);
-        setActiveInv(view.investigation);
-        setStageResult(view.stageResult);
-        const index = view.investigation.stages.findIndex((stage) => stage.id === lastStage.id);
-        setViewIndex(index >= 0 ? index : view.investigation.stages.length - 1);
-        const note = view.notice ?? view.investigation.refreshNote;
-        if (note) setBanner({ text: note, tone: "info" });
-      } finally {
+      if (storedActive) {
+        setLoadingStage(true);
+        try {
+          const view = await api.getStageView(storedActive);
+          setActiveInv(view.investigation);
+          setStageResult(view.stageResult);
+          setActiveStageId(view.investigation.activeStageId ?? storedActive);
+          const note = view.notice ?? view.investigation.refreshNote;
+          setBanner(note ? { text: note, tone: "info" } : null);
+        } finally {
+          setLoadingStage(false);
+        }
+      } else {
+        setStageResult(null);
         setLoadingStage(false);
+        setBanner(inv.refreshNote ? { text: inv.refreshNote, tone: "info" } : null);
       }
     } else {
       setActiveInv(null);
       setStageResult(null);
-      setViewIndex(-1);
+      setActiveStageId(null);
       setSelectedTreeDocumentId(null);
       setNewStepArrival(null);
       clearEvidence();
@@ -490,7 +499,7 @@ export default function App() {
       }
       setActiveInv(null);
       setStageResult(null);
-      setViewIndex(-1);
+      setActiveStageId(null);
       setSelectedTreeDocumentId(null);
       setNewStepArrival(null);
       clearEvidence();
@@ -530,7 +539,7 @@ export default function App() {
       await api.newInvestigationDraft();
       setActiveInv(null);
       setStageResult(null);
-      setViewIndex(-1);
+      setActiveStageId(null);
       setSelectedTreeDocumentId(null);
       setNewStepArrival(null);
       clearEvidence();
@@ -553,12 +562,11 @@ export default function App() {
       setExportOpen(false);
       try {
         const view = await api.getStageView(stageId);
-        const index = view.investigation.stages.findIndex((stage) => stage.id === stageId);
         setActiveInv(view.investigation);
         setStageResult(view.stageResult);
-        setViewIndex(index);
+        setActiveStageId(view.investigation.activeStageId ?? stageId);
         const note = view.notice ?? view.investigation.refreshNote;
-        if (note) setBanner({ text: note, tone: "info" });
+        setBanner(note ? { text: note, tone: "info" } : null);
       } catch (error) {
         addToast(errorMessage(error), "error");
       } finally {
@@ -568,44 +576,49 @@ export default function App() {
     [addToast, clearEvidence],
   );
 
-  const handleSelectCrumb = useCallback(
-    (index: number) => {
+  const handleSelectTreeStage = useCallback(
+    (stageId: string) => {
       if (loadingStage || !activeInv) return;
+      const stage = activeInv.stages.find((item) => item.id === stageId);
+      if (!stage) return;
       setEditing(false);
       setQuery("");
       setExportOpen(false);
       setNewStepArrival(null);
       clearEvidence();
       setSelectedTreeDocumentId(null);
-      if (index === -1) {
-        setViewIndex(-1);
-        setStageResult(null);
-        return;
-      }
-      const stage = activeInv.stages[index];
-      if (!stage) return;
-      setViewIndex(index);
       void loadStage(stage.id);
-    },
-    [activeInv, clearEvidence, loadStage, loadingStage],
-  );
-
-  const handleSelectTreeStage = useCallback(
-    (index: number) => {
-      if (loadingStage || !activeInv) return;
-      const stage = activeInv.stages[index];
-      if (!stage) return;
-      handleSelectCrumb(index);
       if (isNarrow) closeTreeDrawer(true);
     },
-    [activeInv, closeTreeDrawer, handleSelectCrumb, isNarrow, loadingStage],
+    [activeInv, clearEvidence, closeTreeDrawer, isNarrow, loadStage, loadingStage],
   );
 
   const handleSelectTreeRoot = useCallback(() => {
-    if (loadingStage) return;
-    handleSelectCrumb(-1);
+    if (loadingStage || !activeInv) return;
+    setEditing(false);
+    setQuery("");
+    setExportOpen(false);
+    setNewStepArrival(null);
+    clearEvidence();
+    setSelectedTreeDocumentId(null);
+    setActiveStageId(null);
+    setStageResult(null);
+    const investigationId = activeInv.id;
+    setActiveInv((previous) =>
+      previous && previous.id === investigationId
+        ? { ...previous, activeStageId: null }
+        : previous,
+    );
+    void api
+      .setActiveStage(investigationId, null)
+      .then((updated) => {
+        setActiveInv((previous) =>
+          previous && previous.id === updated.id ? updated : previous,
+        );
+      })
+      .catch((error) => addToast(errorMessage(error), "error"));
     if (isNarrow) closeTreeDrawer(true);
-  }, [closeTreeDrawer, handleSelectCrumb, isNarrow, loadingStage]);
+  }, [activeInv, addToast, clearEvidence, closeTreeDrawer, isNarrow, loadingStage]);
 
   // Selecting a document is a local view filter only: no search, stage,
   // extraction, reconciliation, or saved-investigation mutation happens here.
@@ -619,8 +632,8 @@ export default function App() {
   );
 
   const handleEditStep = useCallback(() => {
-    if (!activeInv || viewIndex < 0) return;
-    const stage = activeInv.stages[viewIndex];
+    if (!activeInv || !activeStageId) return;
+    const stage = activeInv.stages.find((item) => item.id === activeStageId);
     if (!stage) return;
     setQuery(stage.query);
     setMode(stage.mode);
@@ -633,7 +646,7 @@ export default function App() {
       searchInputRef.current?.focus();
       searchInputRef.current?.select();
     }, 40);
-  }, [activeInv, clearEvidence, viewIndex]);
+  }, [activeInv, activeStageId, clearEvidence]);
 
   const runSearch = useCallback(
     async (
@@ -664,10 +677,7 @@ export default function App() {
         const response = await api.runSearch(request);
         setActiveInv(response.investigation);
         setStageResult(response.stageResult);
-        const index = response.investigation.stages.findIndex(
-          (stage) => stage.id === response.activeStageId,
-        );
-        setViewIndex(index >= 0 ? index : response.investigation.stages.length - 1);
+        setActiveStageId(response.activeStageId);
         setEditing(false);
         setQuery("");
         setSelectedTreeDocumentId(null);
@@ -706,10 +716,7 @@ export default function App() {
       const response = await api.undoLastAction(activeInv.id);
       setActiveInv(response.investigation);
       setStageResult(response.stageResult);
-      const index = response.investigation.stages.findIndex(
-        (stage) => stage.id === response.activeStageId,
-      );
-      setViewIndex(index >= 0 ? index : response.investigation.stages.length - 1);
+      setActiveStageId(response.activeStageId);
       setEditing(false);
       setQuery("");
       setSelectedTreeDocumentId(null);
@@ -816,7 +823,7 @@ export default function App() {
   const anyIndexing = startingIndex !== null || indexStatus.running;
   const searchLocked = indexingThisLibrary || loadingStage;
   const searchDisabledReason = loadingStage
-    ? "Loading this step’s results…"
+    ? "Loading this search’s results…"
     : indexingThisLibrary
       ? "Indexing is in progress. Search becomes available as soon as this refresh finishes."
       : undefined;
@@ -933,7 +940,7 @@ export default function App() {
     try {
       const text = await api.citationsForStage(stageId);
       if (!text.trim()) {
-        addToast("There are no matched locations to cite at this step.", "info");
+        addToast("There are no matched locations to cite for this search.", "info");
         return;
       }
       const count = text.split("\n").length;
@@ -989,7 +996,7 @@ export default function App() {
       if (!stageId || !activeInv || exportBusy) return;
       setExportOpen(false);
       const stage = activeInv.stages.find((item) => item.id === stageId);
-      const base = `cluedocs-${slugify(activeInv.name)}-step${stage?.position ?? 1}-${dateStamp()}`;
+      const base = `cluedocs-${slugify(activeInv.name)}-${slugify(stage?.query ?? "search")}-${dateStamp()}`;
       const config: Record<ExportKind, { name: string; label: string; ext: string }> = {
         html: { name: `${base}-report.html`, label: "Evidence report (HTML)", ext: "html" },
         occurrences_csv: {
@@ -1083,7 +1090,7 @@ export default function App() {
         clearEvidence();
         setBanner(null);
         await refreshAll(false);
-        addToast(`Deleted investigation “${name}”. Indexed documents are still searchable.`, "success");
+        addToast(`Deleted search “${name}”. Indexed documents are still searchable.`, "success");
       } else if (confirm.kind === "remove-source") {
         const sourceName = confirm.source.displayName;
         const updated = await api.removeSource(confirm.source.id);
@@ -1116,22 +1123,25 @@ export default function App() {
         const updated = await api.renameInvestigation(renameTarget.id, name);
         setActiveInv((previous) => (previous?.id === updated.id ? updated : previous));
         await syncSidebar();
-        addToast(`Investigation renamed to “${updated.name}”.`, "success");
+        addToast(`Search renamed to “${updated.name}”.`, "success");
       }
       setRenameTarget(null);
     },
     [addToast, renameTarget, syncSidebar],
   );
 
-  // Derived investigation view values.
+  // Derived saved-search view values. Selection is always identified by node
+  // id; null means the "All documents" root.
   const stages = activeInv?.stages ?? [];
   const selectedStage =
-    activeInv && viewIndex >= 0 && viewIndex < stages.length ? stages[viewIndex] : null;
+    activeInv && activeStageId
+      ? (stages.find((stage) => stage.id === activeStageId) ?? null)
+      : null;
   const editingStage = editing && selectedStage ? selectedStage : null;
-  const activeStage = activeInv && viewIndex >= 0 ? selectedStage : null;
+  const activeStage = activeInv ? selectedStage : null;
   const activeResult =
     activeStage && stageResult && stageResult.stageId === activeStage.id ? stageResult : null;
-  const rootSelected = Boolean(activeInv) && viewIndex === -1;
+  const rootSelected = Boolean(activeInv) && !selectedStage;
   const composerVisible = Boolean(activeLibrary);
 
   const selectedTreeDocumentGroup = useMemo(() => {
@@ -1160,15 +1170,22 @@ export default function App() {
     }
     const searchable = activeLibrary.coverage.searchable;
     if (editingStage) {
+      const editingParentId = parentStageIdOf(editingStage);
+      const parentStage =
+        editingParentId != null
+          ? stages.find((stage) => stage.id === editingParentId)
+          : null;
       return {
         primaryLabel: "Update this search",
-        scopeEyebrow: `Editing step ${editingStage.position}`,
+        scopeEyebrow: "Editing search",
         scopeTitle:
           editingStage.scopeKind === "library"
             ? `Same scope: all ${plural(editingStage.scopeDocumentCount, "searchable document")}`
-            : `Same scope: the ${plural(editingStage.scopeDocumentCount, "document")} matched by step ${editingStage.position - 1}`,
+            : `Same scope: the ${plural(editingStage.scopeDocumentCount, "document")} matched by ${
+                parentStage ? `“${parentStage.query}”` : "its parent search"
+              }`,
         scopeDetail:
-          "Recomputes this step in its original scope. Any later steps are replaced, with Undo available.",
+          "Recomputes this search and its descendants. Other branches stay untouched, and Undo restores the previous results.",
       };
     }
     if (activeInv && selectedStage) {
@@ -1176,10 +1193,7 @@ export default function App() {
       return {
         primaryLabel:
           count > 0 ? narrowButtonLabel(count) : "No documents to narrow inside",
-        scopeEyebrow:
-          viewIndex < stages.length - 1
-            ? `Continue from step ${selectedStage.position}`
-            : `Within step ${selectedStage.position} results`,
+        scopeEyebrow: "Inside this search",
         scopeTitle:
           count > 0
             ? `Inside ${plural(count, "document")} matched by “${selectedStage.query}”`
@@ -1187,19 +1201,19 @@ export default function App() {
         scopeDetail:
           count > 0
             ? "Searches the full extracted content of these documents, not only the passages that matched before."
-            : "Edit this step, return to All, or search the entire library.",
+            : "Edit this search, return to All documents, or search the entire library.",
       };
     }
     return {
       primaryLabel: "Find in all indexed documents",
-      scopeEyebrow: rootSelected ? "Starting point" : activeInv ? "Next step" : "First search",
+      scopeEyebrow: activeInv ? "All documents" : "First search",
       scopeTitle: `All ${plural(searchable, "searchable document")} in ${activeLibrary.library.name}`,
       scopeDetail:
         rootSelected && stages.length > 0
-          ? "Searching here replaces the visible trail; Undo can restore it."
+          ? "Adds a new branch from All documents. Existing branches stay in the tree."
           : "Searches the full extracted text of every indexed PDF, DOCX, TXT, and Markdown document.",
     };
-  }, [activeInv, activeLibrary, editingStage, rootSelected, selectedStage, stages.length, viewIndex]);
+  }, [activeInv, activeLibrary, editingStage, rootSelected, selectedStage, stages]);
 
   const submitPrimary = useCallback(() => {
     if (!activeLibrary) return;
@@ -1290,6 +1304,10 @@ export default function App() {
         activeInvestigationId={activeInv?.id ?? null}
         version={appVersion}
         onNewInvestigation={() => void handleNewInvestigation()}
+        onAddSources={() => {
+          setExportOpen(false);
+          setAddingOpen(true);
+        }}
         onSelectLibrary={(id) => void handleSelectLibrary(id)}
         onSelectInvestigation={(id) => void handleSelectInvestigation(id)}
       />
@@ -1301,6 +1319,7 @@ export default function App() {
               <EmptyState
                 onAdded={(result) => void handleSourcesAdded(result)}
                 onError={(message) => addToast(message, "error")}
+                hideAddCard={addingOpen}
               />
             </div>
           ) : (
@@ -1357,8 +1376,8 @@ export default function App() {
                         <h1 title={activeInv.name}>{activeInv.name}</h1>
                         <button
                           className="icon-button subtle"
-                          aria-label="Rename investigation"
-                          title="Rename investigation"
+                          aria-label="Rename search"
+                          title="Rename search"
                           onClick={() =>
                             setRenameTarget({
                               kind: "investigation",
@@ -1390,7 +1409,7 @@ export default function App() {
                         className="button button-secondary button-small"
                         onClick={() => void handleCopyDocuments()}
                         disabled={!hasMatches || copyBusy || Boolean(anyIndexing)}
-                        title="Copy all documents matched at this step. Never moves or overwrites."
+                        title="Copy all documents matched by this search. Never moves or overwrites."
                       >
                         {copyBusy ? (
                           <LoaderCircle size={15} className="spin" />
@@ -1439,7 +1458,7 @@ export default function App() {
                                 <FileCode2 size={17} />
                                 <span>
                                   <strong>Evidence report</strong>
-                                  <small>Readable HTML with highlights and trail</small>
+                                  <small>Readable HTML with highlights and search path</small>
                                 </span>
                                 <span className="menu-ext">.html</span>
                               </button>
@@ -1461,7 +1480,7 @@ export default function App() {
                                 <FileSpreadsheet size={17} />
                                 <span>
                                   <strong>Document shortlist</strong>
-                                  <small>One CSV row per document, by step</small>
+                                  <small>One CSV row per document for this search</small>
                                 </span>
                                 <span className="menu-ext">.csv</span>
                               </button>
@@ -1471,8 +1490,8 @@ export default function App() {
                       </div>
                       <button
                         className="icon-button subtle danger-hover"
-                        aria-label="Delete investigation"
-                        title="Delete investigation"
+                        aria-label="Delete search"
+                        title="Delete search"
                         onClick={() => setConfirm({ kind: "delete-investigation" })}
                       >
                         <Trash2 size={16} />
@@ -1512,7 +1531,9 @@ export default function App() {
                       matchCase={matchCase}
                       onMatchCaseChange={setMatchCase}
                       onSubmit={submitPrimary}
-                      onGlobalSubmit={!editingStage && viewIndex >= 0 ? submitGlobal : undefined}
+                      onGlobalSubmit={
+                        !editingStage && activeInv && selectedStage ? submitGlobal : undefined
+                      }
                       primaryLabel={scope.primaryLabel}
                       scopeEyebrow={scope.scopeEyebrow}
                       scopeTitle={scope.scopeTitle}
@@ -1555,7 +1576,7 @@ export default function App() {
                       <SearchTree
                         stages={stages}
                         allCount={activeLibrary.coverage.searchable}
-                        activeIndex={viewIndex}
+                        activeStageId={activeStageId}
                         activeResult={activeResult}
                         loading={loadingStage}
                         selectedDocumentId={selectedTreeDocumentGroup?.document.id ?? null}
@@ -1572,15 +1593,15 @@ export default function App() {
                           className="button button-quiet button-small"
                           onClick={() => void handleUndo()}
                           disabled={!activeInv.undoAvailable || searchBusy}
-                          title="Undo the last search change, including replaced steps"
+                          title="Undo the last search edit"
                         >
-                          <Undo2 size={14} /> Undo narrowing
+                          <Undo2 size={14} /> Undo edit
                         </button>
                         <button
                           type="button"
                           className="button button-quiet button-small"
                           onClick={() => void handleNewInvestigation()}
-                          title="Start a fresh investigation. This saved trail stays in Recent."
+                          title="Start a new saved search. This search tree stays in Saved searches."
                         >
                           <RotateCcw size={14} /> Start over
                         </button>
@@ -1605,7 +1626,7 @@ export default function App() {
                         {loadingStage ? (
                           <div className="result-loading" role="status">
                             <LoaderCircle size={18} className="spin" aria-hidden="true" />
-                            Loading step…
+                            Loading search…
                           </div>
                         ) : activeStage && activeResult ? (
                           <ResultsList
@@ -1622,7 +1643,7 @@ export default function App() {
                           />
                         ) : activeStage ? (
                           <div className="result-loading" role="status">
-                            This step could not be loaded. Select it again to retry.
+                            This search could not be loaded. Select it again to retry.
                           </div>
                         ) : (
                           <div className="root-view">
@@ -1630,13 +1651,12 @@ export default function App() {
                               <FileText size={22} />
                             </span>
                             <h2>
-                              Starting set: all{" "}
+                              All{" "}
                               {plural(activeLibrary.coverage.searchable, "searchable document")}
                             </h2>
                             <p>
-                              You’re viewing the whole library. Enter a search above to start a new
-                              trail from here. Your existing trail will be replaced, and Undo can
-                              bring it back.
+                              You’re viewing the whole library. Enter a search above to add a new
+                              branch from All documents. Existing branches stay in the tree.
                             </p>
                             {activeInv.undoAvailable && (
                               <button
@@ -1710,16 +1730,16 @@ export default function App() {
         </div>
       </div>
 
-      {addingOpen && activeLibrary && (
+      {addingOpen && (
         <Modal
           title="Add sources"
-          eyebrow={activeLibrary.library.name}
+          eyebrow={activeLibrary?.library.name ?? "New library"}
           onClose={() => setAddingOpen(false)}
           width="lg"
         >
           <AddSourcesCard
-            libraryId={activeLibrary.library.id}
-            libraryName={activeLibrary.library.name}
+            libraryId={activeLibrary?.library.id ?? null}
+            libraryName={activeLibrary?.library.name}
             autoFocus
             onAdded={(result) => void handleSourcesAdded(result)}
             onError={(message) => addToast(message, "error")}
@@ -1754,9 +1774,9 @@ export default function App() {
 
       {renameTarget && (
         <RenameDialog
-          title={renameTarget.kind === "library" ? "Rename library" : "Rename investigation"}
-          eyebrow={renameTarget.kind === "library" ? "Library name" : "Investigation name"}
-          label={renameTarget.kind === "library" ? "Library name" : "Investigation name"}
+          title={renameTarget.kind === "library" ? "Rename library" : "Rename search"}
+          eyebrow={renameTarget.kind === "library" ? "Library name" : "Search name"}
+          label={renameTarget.kind === "library" ? "Library name" : "Search name"}
           initialName={renameTarget.name}
           onSave={handleRenameSave}
           onClose={() => setRenameTarget(null)}
@@ -1769,7 +1789,7 @@ export default function App() {
             confirm.kind === "delete-library"
               ? "Delete this library?"
               : confirm.kind === "delete-investigation"
-                ? "Delete this investigation?"
+                ? "Delete this search?"
                 : "Remove this source?"
           }
           eyebrow="Please confirm"
@@ -1777,7 +1797,7 @@ export default function App() {
             confirm.kind === "delete-library"
               ? "Delete library"
               : confirm.kind === "delete-investigation"
-                ? "Delete investigation"
+                ? "Delete search"
                 : "Remove source"
           }
           busy={confirmBusy}
@@ -1788,7 +1808,7 @@ export default function App() {
               <>
                 <p>
                   This removes <strong>{activeLibrary.library.name}</strong>, its local search
-                  index, source list, and saved investigations from ClueDocs.
+                  index, source list, and saved searches from ClueDocs.
                 </p>
                 <p className="confirm-safe">
                   <Check size={15} /> Your original folders and documents are not touched.
@@ -1797,8 +1817,8 @@ export default function App() {
             ) : confirm.kind === "delete-investigation" && activeInv ? (
               <>
                 <p>
-                  This removes the saved trail <strong>{activeInv.name}</strong> from this computer.
-                  Indexed documents stay searchable.
+                  This removes the saved search <strong>{activeInv.name}</strong> from this
+                  computer. Indexed documents stay searchable.
                 </p>
                 <p className="confirm-safe">
                   <Check size={15} /> No source documents or index entries are deleted.

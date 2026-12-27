@@ -194,14 +194,15 @@ fn export_shortlist_csv(
         "final_stage_locator_type".into(),
         "final_stage_locators".into(),
     ];
-    for stage in stages {
-        header.push(format!("stage_{}_query", stage.position));
-        header.push(format!("stage_{}_mode", stage.position));
-        header.push(format!("stage_{}_matched", stage.position));
-        header.push(format!("stage_{}_occurrences", stage.position));
-        header.push(format!("stage_{}_locations", stage.position));
-        header.push(format!("stage_{}_locator_type", stage.position));
-        header.push(format!("stage_{}_locators", stage.position));
+    for (offset, _stage) in stages.iter().enumerate() {
+        let column = offset + 1;
+        header.push(format!("stage_{column}_query"));
+        header.push(format!("stage_{column}_mode"));
+        header.push(format!("stage_{column}_matched"));
+        header.push(format!("stage_{column}_occurrences"));
+        header.push(format!("stage_{column}_locations"));
+        header.push(format!("stage_{column}_locator_type"));
+        header.push(format!("stage_{column}_locators"));
     }
     let mut rows = 0u64;
     let bytes = csv_bytes(
@@ -333,7 +334,7 @@ fn html_report(
     html.push_str("<header class=\"top\"><div><div class=\"brand\">ClueDocs</div><div class=\"meta\">Search. Narrow. Find the evidence.</div></div><div class=\"meta\" style=\"text-align:right\">Evidence report<br>");
     html.push_str(&escape_html(&exported));
     html.push_str("</div></header>");
-    html.push_str("<div class=\"eyebrow\">Investigation report</div><h1>");
+    html.push_str("<div class=\"eyebrow\">Saved search report</div><h1>");
     html.push_str(&escape_html(&investigation.name));
     html.push_str("</h1><p class=\"meta\">Library: <strong>");
     html.push_str(&escape_html(&library.name));
@@ -341,7 +342,7 @@ fn html_report(
     html.push_str(&escape_html(&exported));
     html.push_str("</p>");
 
-    html.push_str("<div class=\"trail\" aria-label=\"Full query trail\"><span class=\"start\">All ");
+    html.push_str("<div class=\"trail\" aria-label=\"Search path\"><span class=\"start\">All ");
     html.push_str(&escape_html(&library.coverage.searchable.to_string()));
     html.push_str(" searchable</span>");
     for stage in stages {
@@ -362,7 +363,7 @@ fn html_report(
     html.push_str("</div>");
     html.push_str("<div class=\"headline\">");
     html.push_str(&escape_html(&summary_headline(final_result)));
-    html.push_str("</div><p class=\"sub\">Final step narrowed ");
+    html.push_str("</div><p class=\"sub\">This search narrowed ");
     html.push_str(&final_result.scope_document_count.to_string());
     html.push_str(" candidate document");
     if final_result.scope_document_count != 1 {
@@ -382,12 +383,12 @@ fn html_report(
     html.push_str(&final_result.matched_location_count.to_string());
     html.push_str("</strong><span>matched locations</span></div><div class=\"stat\"><strong>");
     html.push_str(&final_result.removed_document_count.to_string());
-    html.push_str("</strong><span>documents removed at this step</span></div></div>");
+    html.push_str("</strong><span>documents removed by this search</span></div></div>");
 
-    html.push_str("<h2 style=\"font-size:13px;text-transform:uppercase;letter-spacing:.1em;color:#535c56\">Query trail</h2><table class=\"stages\"><thead><tr><th>#</th><th>Query &amp; mode</th><th>Scope</th><th>Documents</th><th>Locations</th><th>Occurrences</th><th>Removed</th><th>Recorded (UTC)</th></tr></thead><tbody>");
-    for stage in stages {
+    html.push_str("<h2 style=\"font-size:13px;text-transform:uppercase;letter-spacing:.1em;color:#535c56\">Search path</h2><table class=\"stages\"><thead><tr><th>#</th><th>Query &amp; mode</th><th>Scope</th><th>Documents</th><th>Locations</th><th>Occurrences</th><th>Removed</th><th>Recorded (UTC)</th></tr></thead><tbody>");
+    for (offset, stage) in stages.iter().enumerate() {
         html.push_str("<tr><td>");
-        html.push_str(&stage.position.to_string());
+        html.push_str(&(offset + 1).to_string());
         html.push_str("</td><td><strong>");
         html.push_str(&escape_html(&stage.query));
         html.push_str("</strong><br><span class=\"meta\">");
@@ -404,7 +405,7 @@ fn html_report(
         if stage.scope_kind == ScopeKind::Library {
             html.push_str("Entire library");
         } else {
-            html.push_str("Previous matches");
+            html.push_str("Parent search matches");
         }
         html.push_str("<br><span class=\"meta\">");
         html.push_str(&stage.scope_document_count.to_string());
@@ -424,7 +425,7 @@ fn html_report(
 
     html.push_str("<h2 style=\"font-size:13px;text-transform:uppercase;letter-spacing:.1em;color:#535c56\">Matched documents</h2>");
     if final_result.groups.is_empty() {
-        html.push_str("<div class=\"empty\">No documents matched the final query in this scope.</div>");
+        html.push_str("<div class=\"empty\">No documents matched this search in its scope.</div>");
     }
     for group in &final_result.groups {
         let document = &group.document;

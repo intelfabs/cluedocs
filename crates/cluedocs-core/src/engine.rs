@@ -1562,6 +1562,97 @@ fn default_investigation_name(query: &str) -> String {
     )
 }
 
+fn next_position(stages: &[StageRow]) -> u32 {
+    stages
+        .iter()
+        .map(|stage| stage.position)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1)
+}
+
+/// Parent-before-child order derived from durable parent links (never from array
+/// position). Sibling order follows the stable creation `position`.
+fn tree_order(stages: &[StageRow]) -> Vec<usize> {
+    let count = stages.len();
+    let index_by_id: HashMap<&str, usize> = stages
+        .iter()
+        .enumerate()
+        .map(|(index, stage)| (stage.id.as_str(), index))
+        .collect();
+    let mut emitted = vec![false; count];
+    let mut order = Vec::with_capacity(count);
+    while order.len() < count {
+        let mut progressed = false;
+        for (index, stage) in stages.iter().enumerate() {
+            if emitted[index] {
+                continue;
+            }
+            let parent_ready = match &stage.parent_stage_id {
+                None => true,
+                Some(parent_id) => match index_by_id.get(parent_id.as_str()) {
+                    None => true,
+                    Some(&parent_index) => emitted[parent_index] || parent_index == index,
+                },
+            };
+            if parent_ready {
+                emitted[index] = true;
+                order.push(index);
+                progressed = true;
+            }
+        }
+        if !progressed {
+            // Corrupt cyclic links must not hang the app; render order falls
+            // back to stable creation order for the unreachable remainder.
+            for (index, done) in emitted.iter_mut().enumerate() {
+                if !*done {
+                    *done = true;
+                    order.push(index);
+                }
+            }
+        }
+    }
+    order
+}
+
+fn descendant_ids(stages: &[StageRow], root_id: &str) -> HashSet<String> {
+    let mut ids: HashSet<String> = HashSet::from([root_id.to_string()]);
+    for index in tree_order(stages) {
+        let stage = &stages[index];
+        if let Some(parent_id) = &stage.parent_stage_id {
+            if ids.contains(parent_id) {
+                ids.insert(stage.id.clone());
+            }
+        }
+    }
+    ids
+}
+
+/// Candidate documents for a node given its parent's freshly recomputed matches.
+fn scope_ids_for_node(
+    stage: &StageRow,
+    parent_matched: Option<&[String]>,
+    indexed_ids: &[String],
+    indexed_set: &HashSet<String>,
+) -> Vec<String> {
+    if let Some(parent_ids) = parent_matched {
+        parent_ids
+            .iter()
+            .filter(|id| indexed_set.contains(*id))
+            .cloned()
+            .collect()
+    } else if stage.scope_kind == ScopeKind::Library {
+        indexed_ids.to_vec()
+    } else {
+        stage
+            .scope_document_ids
+            .iter()
+            .filter(|id| indexed_set.contains(*id))
+            .cloned()
+            .collect()
+    }
+}
+
 impl Engine {
     // ---------------------------------------------------------------------
     // Scoped search and investigations
@@ -1632,7 +1723,7 @@ impl Engine {
     }
 
     pub fn rename_investigation(&self, investigation_id: &str, name: &str) -> Result<InvestigationDetail> {
-        let name = clean_display_name(name, "Investigation name")?;
+        let name = clean_display_name(name, "Search name")?;
         let conn = self.db.conn()?;
         store::rename_investigation(&conn, investigation_id, &name)?;
         get_investigation_detail(&conn, investigation_id)
@@ -1861,31 +1952,21 @@ impl Engine {
             return Ok((get_investigation_detail(conn, investigation_id)?, None));
         }
 
-        let old_final = stages.last().cloned();
-        let old_final_ids: HashSet<String> = old_final
-            .as_ref()
-            .map(|stage| stage.matched_document_ids.iter().cloned().collect())
-            .unwrap_or_default();
         let indexed_ids = list_indexed_document_ids(conn, &library_id)?;
         let indexed_set: HashSet<String> = indexed_ids.iter().cloned().collect();
-        let mut previous_matched: Option<Vec<String>> = None;
-        let mut recomputed: Vec<StageRow> = Vec::with_capacity(stages.len());
-        for old in &stages {
-            let scope_ids: Vec<String> = if old.scope_kind == ScopeKind::Library {
-                indexed_ids.clone()
-            } else if let Some(previous) = &previous_matched {
-                previous
-                    .iter()
-                    .filter(|id| indexed_set.contains(*id))
-                    .cloned()
-                    .collect()
-            } else {
-                old.scope_document_ids
-                    .iter()
-                    .filter(|id| indexed_set.contains(*id))
-                    .cloned()
-                    .collect()
-            };
+        let mut recomputed_by_id: HashMap<String, StageRow> = HashMap::new();
+        let mut slots: Vec<Option<StageRow>> = vec![None; stages.len()];
+        // Recompute in parent-before-child order while keeping every branch and
+        // every node id. Each child is recomputed against its parent's new matches.
+        for index in tree_order(&stages) {
+            let old = &stages[index];
+            let parent_matched = old.parent_stage_id.as_ref().and_then(|parent_id| {
+                recomputed_by_id
+                    .get(parent_id)
+                    .map(|parent| parent.matched_document_ids.as_slice())
+            });
+            let scope_ids =
+                scope_ids_for_node(old, parent_matched, &indexed_ids, &indexed_set);
             let skeleton = StageRow {
                 id: old.id.clone(),
                 investigation_id: old.investigation_id.clone(),
@@ -1894,7 +1975,7 @@ impl Engine {
                 mode: old.mode,
                 match_case: old.match_case,
                 scope_kind: old.scope_kind,
-                scope_previous_stage_id: old.scope_previous_stage_id.clone(),
+                parent_stage_id: old.parent_stage_id.clone(),
                 scope_document_ids: scope_ids,
                 scope_document_count: 0,
                 timestamp: old.timestamp.clone(),
@@ -1908,48 +1989,44 @@ impl Engine {
             };
             let (mut new_stage, _) = self.compute_stage(conn, &library_id, skeleton)?;
             new_stage.timestamp = old.timestamp.clone();
-            previous_matched = Some(new_stage.matched_document_ids.clone());
-            recomputed.push(new_stage);
+            recomputed_by_id.insert(new_stage.id.clone(), new_stage.clone());
+            slots[index] = Some(new_stage);
         }
+        let recomputed: Vec<StageRow> = slots
+            .into_iter()
+            .enumerate()
+            .map(|(index, slot)| slot.ok_or_else(|| {
+                ClueDocsError::message(format!(
+                    "The saved search could not be recomputed (search {index} was missing)."
+                ))
+            }))
+            .collect::<Result<Vec<_>>>()?;
 
-        let new_final = recomputed.last();
-        let new_final_ids: HashSet<String> = new_final
-            .map(|stage| stage.matched_document_ids.iter().cloned().collect())
-            .unwrap_or_default();
-        let removed_from_final = old_final_ids.difference(&new_final_ids).count();
-        let added_to_final = new_final_ids.difference(&old_final_ids).count();
-        let old_docs = old_final
-            .as_ref()
-            .map(|stage| stage.matched_document_count)
-            .unwrap_or(0);
-        let new_docs = new_final.map(|stage| stage.matched_document_count).unwrap_or(0);
-        let old_occ = old_final.as_ref().map(|stage| stage.total_occurrences).unwrap_or(0);
-        let new_occ = new_final.map(|stage| stage.total_occurrences).unwrap_or(0);
-        let note = if removed_from_final == 0
-            && added_to_final == 0
-            && old_docs == new_docs
-            && old_occ == new_occ
-        {
-            "The index was refreshed and this trail was rechecked. Its results did not change."
+        let mut changed_nodes = 0usize;
+        let mut old_total_docs = 0u64;
+        let mut new_total_docs = 0u64;
+        let mut old_total_occ = 0u64;
+        let mut new_total_occ = 0u64;
+        for (old, new) in stages.iter().zip(recomputed.iter()) {
+            old_total_docs += old.matched_document_count as u64;
+            new_total_docs += new.matched_document_count as u64;
+            old_total_occ += old.total_occurrences as u64;
+            new_total_occ += new.total_occurrences as u64;
+            if old.matched_document_count != new.matched_document_count
+                || old.total_occurrences != new.total_occurrences
+            {
+                changed_nodes += 1;
+            }
+        }
+        let note = if changed_nodes == 0 {
+            "The index was refreshed and this saved search was rechecked. Its results did not change."
                 .to_string()
         } else {
-            let mut message = format!(
-                "The index changed since this trail was saved. Results now reflect the current index: the final step moved from {old_docs} to {new_docs} documents and from {old_occ} to {new_occ} matches."
-            );
-            if removed_from_final > 0 {
-                message.push_str(&format!(
-                    " {removed_from_final} previously matched document{} {} no longer searchable (changed, missing, or removed).",
-                    if removed_from_final == 1 { "" } else { "s" },
-                    if removed_from_final == 1 { "is" } else { "are" }
-                ));
-            }
-            if added_to_final > 0 {
-                message.push_str(&format!(
-                    " {added_to_final} document{} now match as well.",
-                    if added_to_final == 1 { " also" } else { "s also" }
-                ));
-            }
-            message
+            format!(
+                "The index changed since this saved search was saved. Results now reflect the current index: {changed_nodes} of {} search{} changed. Matched documents across the tree went from {old_total_docs} to {new_total_docs}, and matches from {old_total_occ} to {new_total_occ}.",
+                recomputed.len(),
+                if recomputed.len() == 1 { "" } else { "es" }
+            )
         };
         let tx = conn.transaction()?;
         replace_stages_tx(&tx, investigation_id, &recomputed)?;
@@ -1973,7 +2050,7 @@ impl Engine {
             let belongs = store::investigation_library_id(&conn, id)?;
             if belongs != request.library_id {
                 return Err(ClueDocsError::InvalidQuery(
-                    "That investigation belongs to a different library.".into(),
+                    "That saved search belongs to a different library.".into(),
                 ));
             }
             let _ = self.reconcile_investigation_conn(&mut conn, id)?;
@@ -1992,22 +2069,24 @@ impl Engine {
         let indexed_set: HashSet<String> = indexed_ids.iter().cloned().collect();
         let now = now_iso();
         let before_snapshot = current_stages.clone();
+        let editing = matches!(request.target, SearchTarget::Edit { .. });
         let mut new_stages: Vec<StageRow>;
         let mut notice: Option<String> = None;
-        let mut selected_result: Option<StageResult> = None;
+        let selected_result: Option<StageResult>;
+        let active_stage_id: String;
 
         match &request.target {
             SearchTarget::Global => {
                 let stage_id = store::new_id();
                 let skeleton = StageRow {
-                    id: stage_id,
+                    id: stage_id.clone(),
                     investigation_id: investigation_id.clone().unwrap_or_default(),
-                    position: 1,
+                    position: next_position(&current_stages),
                     query: query_display.clone(),
                     mode: request.mode,
                     match_case: request.match_case,
                     scope_kind: ScopeKind::Library,
-                    scope_previous_stage_id: None,
+                    parent_stage_id: None,
                     scope_document_ids: indexed_ids.clone(),
                     scope_document_count: indexed_ids.len() as u32,
                     timestamp: now.clone(),
@@ -2020,27 +2099,24 @@ impl Engine {
                     library_index_revision: library.index_revision,
                 };
                 let (stage, result) = self.compute_stage(&mut conn, &library.id, skeleton)?;
-                if !before_snapshot.is_empty() {
-                    notice = Some(format!(
-                        "Searched the entire library and replaced {} earlier step{}. Use Undo to restore the previous trail.",
-                        before_snapshot.len(),
-                        if before_snapshot.len() == 1 { "" } else { "s" }
-                    ));
-                }
-                new_stages = vec![stage];
+                // A library-wide search is always a new root branch beside the
+                // existing tree; it never replaces or truncates existing nodes.
+                new_stages = current_stages.clone();
+                new_stages.push(stage);
                 selected_result = Some(result);
+                active_stage_id = stage_id;
             }
             SearchTarget::Narrow { after_stage_id } => {
                 let Some(inv_id) = investigation_id.clone() else {
                     return Err(ClueDocsError::InvalidQuery(
-                        "Start an investigation before narrowing its results.".into(),
+                        "Start a saved search before searching inside its results.".into(),
                     ));
                 };
-                let index = current_stages
+                let selected = current_stages
                     .iter()
-                    .position(|stage| &stage.id == after_stage_id)
+                    .find(|stage| &stage.id == after_stage_id)
+                    .cloned()
                     .ok_or(ClueDocsError::NotFound)?;
-                let selected = current_stages[index].clone();
                 let scope_ids: Vec<String> = selected
                     .matched_document_ids
                     .iter()
@@ -2049,20 +2125,20 @@ impl Engine {
                     .collect();
                 if scope_ids.is_empty() {
                     return Err(ClueDocsError::InvalidQuery(
-                        "The previous step matched no documents to narrow inside. Search the entire library or edit an earlier step."
+                        "This search matched no documents to search inside. Edit this search, return to All documents, or search the entire library."
                             .into(),
                     ));
                 }
-                let dropped = current_stages.len().saturating_sub(index + 1);
+                let stage_id = store::new_id();
                 let skeleton = StageRow {
-                    id: store::new_id(),
+                    id: stage_id.clone(),
                     investigation_id: inv_id,
-                    position: selected.position + 1,
+                    position: next_position(&current_stages),
                     query: query_display.clone(),
                     mode: request.mode,
                     match_case: request.match_case,
                     scope_kind: ScopeKind::Documents,
-                    scope_previous_stage_id: Some(selected.id.clone()),
+                    parent_stage_id: Some(selected.id.clone()),
                     scope_document_ids: scope_ids.clone(),
                     scope_document_count: scope_ids.len() as u32,
                     timestamp: now.clone(),
@@ -2075,21 +2151,16 @@ impl Engine {
                     library_index_revision: library.index_revision,
                 };
                 let (stage, result) = self.compute_stage(&mut conn, &library.id, skeleton)?;
-                if dropped > 0 {
-                    notice = Some(format!(
-                        "Replaced {dropped} later step{} after this point. Use Undo to restore {}.",
-                        if dropped == 1 { "" } else { "s" },
-                        if dropped == 1 { "it" } else { "them" }
-                    ));
-                }
-                new_stages = current_stages[..=index].to_vec();
+                // Adding a child keeps every existing child and sibling.
+                new_stages = current_stages.clone();
                 new_stages.push(stage);
                 selected_result = Some(result);
+                active_stage_id = stage_id;
             }
             SearchTarget::Edit { stage_id } => {
                 let Some(inv_id) = investigation_id.clone() else {
                     return Err(ClueDocsError::InvalidQuery(
-                        "There is no saved step to update.".into(),
+                        "There is no saved search to update.".into(),
                     ));
                 };
                 let index = current_stages
@@ -2097,32 +2168,27 @@ impl Engine {
                     .position(|stage| &stage.id == stage_id)
                     .ok_or(ClueDocsError::NotFound)?;
                 let original = current_stages[index].clone();
-                let scope_ids: Vec<String> = if original.scope_kind == ScopeKind::Library {
-                    indexed_ids.clone()
-                } else {
-                    original
-                        .scope_document_ids
-                        .iter()
-                        .filter(|id| indexed_set.contains(*id))
-                        .cloned()
-                        .collect()
-                };
-                if scope_ids.is_empty() {
-                    return Err(ClueDocsError::InvalidQuery(
-                        "This step's original scope has no searchable documents. Search the entire library instead."
-                            .into(),
-                    ));
-                }
-                let dropped = current_stages.len().saturating_sub(index + 1);
+                let mut updated = current_stages.clone();
+                let parent_matched = original
+                    .parent_stage_id
+                    .as_ref()
+                    .and_then(|parent_id| updated.iter().find(|stage| &stage.id == parent_id))
+                    .map(|parent| parent.matched_document_ids.clone());
+                let scope_ids = scope_ids_for_node(
+                    &original,
+                    parent_matched.as_deref(),
+                    &indexed_ids,
+                    &indexed_set,
+                );
                 let skeleton = StageRow {
                     id: original.id.clone(),
-                    investigation_id: inv_id,
+                    investigation_id: inv_id.clone(),
                     position: original.position,
                     query: query_display.clone(),
                     mode: request.mode,
                     match_case: request.match_case,
                     scope_kind: original.scope_kind,
-                    scope_previous_stage_id: original.scope_previous_stage_id.clone(),
+                    parent_stage_id: original.parent_stage_id.clone(),
                     scope_document_ids: scope_ids.clone(),
                     scope_document_count: scope_ids.len() as u32,
                     timestamp: now.clone(),
@@ -2134,19 +2200,61 @@ impl Engine {
                     format_breakdown: Vec::new(),
                     library_index_revision: library.index_revision,
                 };
-                let (stage, result) = self.compute_stage(&mut conn, &library.id, skeleton)?;
-                notice = Some(if dropped > 0 {
-                    format!(
-                        "Updated this step in its original scope and replaced {dropped} later step{}. Use Undo to restore {}.",
-                        if dropped == 1 { "" } else { "s" },
-                        if dropped == 1 { "it" } else { "them" }
-                    )
-                } else {
-                    "Updated this step in its original scope.".into()
-                });
-                new_stages = current_stages[..index].to_vec();
-                new_stages.push(stage);
+                let (mut new_node, result) = self.compute_stage(&mut conn, &library.id, skeleton)?;
+                new_node.timestamp = now.clone();
+                updated[index] = new_node;
+                // Keep every descendant id; recompute each against its parent's
+                // freshly updated matches. Sibling branches are not touched.
+                let affected = descendant_ids(&updated, stage_id);
+                for position in tree_order(&updated) {
+                    let node_id = updated[position].id.clone();
+                    if &node_id == stage_id || !affected.contains(&node_id) {
+                        continue;
+                    }
+                    let old = updated[position].clone();
+                    let parent_matched = old
+                        .parent_stage_id
+                        .as_ref()
+                        .and_then(|parent_id| updated.iter().find(|stage| &stage.id == parent_id))
+                        .map(|parent| parent.matched_document_ids.clone());
+                    let scope_ids = scope_ids_for_node(
+                        &old,
+                        parent_matched.as_deref(),
+                        &indexed_ids,
+                        &indexed_set,
+                    );
+                    let skeleton = StageRow {
+                        id: old.id.clone(),
+                        investigation_id: inv_id.clone(),
+                        position: old.position,
+                        query: old.query.clone(),
+                        mode: old.mode,
+                        match_case: old.match_case,
+                        scope_kind: old.scope_kind,
+                        parent_stage_id: old.parent_stage_id.clone(),
+                        scope_document_ids: scope_ids.clone(),
+                        scope_document_count: scope_ids.len() as u32,
+                        timestamp: old.timestamp.clone(),
+                        matched_document_ids: Vec::new(),
+                        matched_document_count: 0,
+                        matched_location_count: 0,
+                        total_occurrences: 0,
+                        removed_document_count: 0,
+                        format_breakdown: Vec::new(),
+                        library_index_revision: library.index_revision,
+                    };
+                    let (mut recomputed, _) =
+                        self.compute_stage(&mut conn, &library.id, skeleton)?;
+                    recomputed.timestamp = old.timestamp.clone();
+                    updated[position] = recomputed;
+                }
+                new_stages = updated;
                 selected_result = Some(result);
+                active_stage_id = stage_id.clone();
+                notice = Some(
+                    "Updated this search and recomputed its branch. Use Undo to restore the previous results."
+                        .into(),
+                );
             }
         }
 
@@ -2173,19 +2281,22 @@ impl Engine {
             ClueDocsError::message("The search didn't produce a result.")
         })?;
         stage_result.investigation_id = inv_id.clone();
-        let active_stage_id = new_stages
-            .last()
-            .map(|stage| stage.id.clone())
-            .ok_or(ClueDocsError::NotFound)?;
 
         let tx = conn.transaction()?;
-        if !creating && !before_snapshot.is_empty() {
+        if editing && !creating && !before_snapshot.is_empty() {
             push_undo_snapshot(&tx, &inv_id, &before_snapshot)?;
+        } else {
+            // Adding branches is non-destructive, so only an edit can be undone.
+            // Clearing older edit snapshots guarantees Undo can never erase a
+            // branch created afterwards.
+            tx.execute("DELETE FROM undo_stack WHERE investigation_id = ?1", [&inv_id])?;
         }
         replace_stages_tx(&tx, &inv_id, &new_stages)?;
         tx.execute(
-            "UPDATE investigations SET updated_at = ?1, refresh_note = NULL WHERE id = ?2",
-            params![now, inv_id],
+            "UPDATE investigations
+                SET updated_at = ?1, refresh_note = NULL, active_stage_id = ?2
+              WHERE id = ?3",
+            params![now, active_stage_id, inv_id],
         )?;
         setting_set(&tx, "last_active_investigation_id", &inv_id)?;
         setting_set(&tx, "last_active_library_id", &library.id)?;
@@ -2206,24 +2317,54 @@ impl Engine {
         let library_id = store::investigation_library_id(&conn, investigation_id)?;
         let restored = pop_undo_snapshot(&mut conn, investigation_id)?;
         if restored.is_empty() {
-            return Err(ClueDocsError::message("There's no earlier search to undo."));
+            return Err(ClueDocsError::message(
+                "There's no earlier search edit to undo.",
+            ));
         }
         // Library refreshes clear undo history, so revisions normally match.
         // If anything did change, reconcile immediately rather than showing
         // stale restored counts.
-        let (_, reconcile_note) = self.reconcile_investigation_conn(&mut conn, investigation_id)?;
-        let stages = list_stages(&conn, investigation_id)?;
-        let latest = stages.last().cloned().ok_or(ClueDocsError::NotFound)?;
-        let detail = get_investigation_detail(&conn, investigation_id)?;
-        let (_, stage_result) = self.compute_stage(&mut conn, &library_id, latest.clone())?;
-        let notice = reconcile_note.unwrap_or_else(|| "Undid the last search change.".into());
+        let (mut detail, reconcile_note) =
+            self.reconcile_investigation_conn(&mut conn, investigation_id)?;
+        let active_stage_id = match detail
+            .active_stage_id
+            .clone()
+            .filter(|id| detail.stages.iter().any(|stage| &stage.id == id))
+        {
+            Some(id) => id,
+            None => {
+                let fallback = detail
+                    .stages
+                    .iter()
+                    .max_by_key(|stage| stage.position)
+                    .map(|stage| stage.id.clone())
+                    .ok_or(ClueDocsError::NotFound)?;
+                store::set_investigation_active_stage(&conn, investigation_id, Some(&fallback))?;
+                detail.active_stage_id = Some(fallback.clone());
+                fallback
+            }
+        };
+        let active = get_stage(&conn, &active_stage_id)?;
+        let (_, stage_result) = self.compute_stage(&mut conn, &library_id, active)?;
+        let notice = reconcile_note.unwrap_or_else(|| "Undid the last search edit.".into());
         Ok(UndoResponse {
             undo_available: detail.undo_available,
             investigation: detail,
             stage_result,
-            active_stage_id: latest.id,
+            active_stage_id,
             notice: Some(notice),
         })
+    }
+
+    pub fn set_active_stage(
+        &self,
+        investigation_id: &str,
+        stage_id: Option<&str>,
+    ) -> Result<InvestigationDetail> {
+        let mut conn = self.db.conn()?;
+        let _ = self.reconcile_investigation_conn(&mut conn, investigation_id)?;
+        store::set_investigation_active_stage(&conn, investigation_id, stage_id)?;
+        get_investigation_detail(&conn, investigation_id)
     }
 
     pub fn get_stage_view(&self, stage_id: &str) -> Result<StageViewResponse> {
@@ -2235,6 +2376,11 @@ impl Engine {
             note
         };
         let stage = get_stage(&conn, stage_id)?;
+        store::set_investigation_active_stage(
+            &conn,
+            &original.investigation_id,
+            Some(stage_id),
+        )?;
         let investigation = get_investigation_detail(&conn, &original.investigation_id)?;
         let (_, stage_result) = self.compute_stage(&mut conn, &library_id, stage.clone())?;
         Ok(StageViewResponse {
@@ -2285,12 +2431,30 @@ impl Engine {
         let dest = validate_export_path(destination)?;
         let library_id = investigation.library_id.clone();
         let library = get_library_summary(&conn, &library_id)?;
-        let all_stages = list_stages(&conn, &investigation.id)?;
-        let upto = all_stages
+        let all_rows = list_stages(&conn, &investigation.id)?;
+        let by_id: HashMap<&str, &StageRow> = all_rows
             .iter()
-            .position(|item| item.id == stage.id)
-            .ok_or(ClueDocsError::NotFound)?;
-        let stages = all_stages[..=upto].to_vec();
+            .map(|row| (row.id.as_str(), row))
+            .collect();
+        // Export the branch that leads to the selected node: its ancestors from
+        // the root level down to this search. Other branches are not included.
+        let mut stages: Vec<StageRow> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut cursor = Some(stage.id.clone());
+        while let Some(id) = cursor {
+            if !seen.insert(id.clone()) {
+                break;
+            }
+            let Some(row) = by_id.get(id.as_str()) else {
+                break;
+            };
+            stages.push((*row).clone());
+            cursor = row.parent_stage_id.clone();
+        }
+        stages.reverse();
+        if stages.is_empty() {
+            return Err(ClueDocsError::NotFound);
+        }
         let mut results = Vec::with_capacity(stages.len());
         for item in &stages {
             let (_, result) = self.compute_stage(&mut conn, &library_id, item.clone())?;

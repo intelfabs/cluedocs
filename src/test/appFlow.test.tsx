@@ -1,0 +1,292 @@
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import type {
+  AddSourcesResponse,
+  Bootstrap,
+  InvestigationDetail,
+  LibraryDetail,
+  StageResult,
+} from "../types";
+
+const mocks = vi.hoisted(() => ({
+  bootstrap: vi.fn(),
+  previewSources: vi.fn(),
+  addSources: vi.fn(),
+  startIndex: vi.fn(),
+  getStageView: vi.fn(),
+  newInvestigationDraft: vi.fn(),
+  runSearch: vi.fn(),
+}));
+
+vi.mock("../api", () => ({
+  api: {
+    bootstrap: mocks.bootstrap,
+    previewSources: mocks.previewSources,
+    addSources: mocks.addSources,
+    startIndex: mocks.startIndex,
+    getStageView: mocks.getStageView,
+    newInvestigationDraft: mocks.newInvestigationDraft,
+    runSearch: mocks.runSearch,
+    renameLibrary: vi.fn(),
+    deleteLibrary: vi.fn(),
+    activateLibrary: vi.fn(),
+    removeSource: vi.fn(),
+    relinkSource: vi.fn(),
+    listNonSearchable: vi.fn().mockResolvedValue([]),
+    pauseIndex: vi.fn(),
+    cancelIndex: vi.fn(),
+    getIndexStatus: vi.fn(),
+    openInvestigation: vi.fn(),
+    getInvestigation: vi.fn(),
+    setActiveStage: vi.fn(),
+    renameInvestigation: vi.fn(),
+    deleteInvestigation: vi.fn(),
+    undoLastAction: vi.fn(),
+    getBlockPreview: vi.fn(),
+    openOriginal: vi.fn(),
+    openPdfPage: vi.fn(),
+    copyStageDocuments: vi.fn(),
+    exportStage: vi.fn(),
+    citationsForStage: vi.fn(),
+  },
+  isTauriRuntime: () => false,
+  pickFolder: vi.fn(),
+  pickFiles: vi.fn(),
+  pickFolderForRelink: vi.fn(),
+  pickFileForRelink: vi.fn(),
+  pickCopyDestination: vi.fn(),
+  pickSaveDestination: vi.fn(),
+  copyToClipboard: vi.fn(),
+}));
+
+import App from "../App";
+import { pickFolder } from "../api";
+
+const coverage = {
+  searchable: 9,
+  noText: 0,
+  encrypted: 0,
+  corrupt: 0,
+  unsupported: 0,
+  excluded: 0,
+  unavailable: 0,
+  pending: 0,
+  changed: 0,
+  missing: 0,
+  totalDocuments: 9,
+  totalLocations: 12,
+  totalBytes: 1024,
+};
+
+const library = {
+  id: "lib-1",
+  name: "First Research",
+  createdAt: "2026-12-27T00:00:00.000Z",
+  updatedAt: "2026-12-27T00:00:00.000Z",
+  indexRevision: 0,
+  sourceCount: 1,
+  lastIndexedAt: null,
+  coverage: { ...coverage, searchable: 0, pending: 3, totalDocuments: 3, totalLocations: 0 },
+};
+
+const libraryDetail: LibraryDetail = {
+  library,
+  sources: [],
+  coverage: library.coverage,
+};
+
+function emptyBootstrap(): Bootstrap {
+  return {
+    appVersion: "0.1.1",
+    dataDir: "C:\\Temp\\ClueDocs",
+    pdfiumAvailable: true,
+    pdfiumMessage: "",
+    libraries: [],
+    investigations: [],
+    activeLibrary: null,
+    activeInvestigation: null,
+    indexStatus: { running: false, libraryId: null, lastProgress: null },
+  };
+}
+
+function addResult(): AddSourcesResponse {
+  return {
+    library: { ...library, indexRevision: 0 },
+    addedSources: [
+      {
+        id: "source-1",
+        libraryId: "lib-1",
+        kind: "folder",
+        path: "C:\\Docs\\First Research",
+        displayName: "First Research",
+        includeSubfolders: true,
+        isNetwork: false,
+        lastStatus: "available",
+        lastCheckedAt: null,
+        lastError: null,
+        createdAt: "2026-12-27T00:00:00.000Z",
+      },
+    ],
+    skipped: [],
+    totalAddedDocuments: 3,
+    needsIndexing: true,
+  };
+}
+
+const stageRecord = (
+  id: string,
+  position: number,
+  query: string,
+  matched: number,
+  parentStageId: string | null,
+) => ({
+  id,
+  investigationId: "inv-1",
+  position,
+  query,
+  mode: "exact" as const,
+  matchCase: false,
+  scopeKind: parentStageId ? ("documents" as const) : ("library" as const),
+  parentStageId,
+  scopeDocumentCount: parentStageId ? 2 : 9,
+  timestamp: "2026-12-27T00:00:00.000Z",
+  matchedDocumentCount: matched,
+  matchedLocationCount: matched,
+  totalOccurrences: matched,
+  removedDocumentCount: 0,
+  formatBreakdown: [],
+  libraryIndexRevision: 1,
+});
+
+function treeInvestigation(): InvestigationDetail {
+  return {
+    id: "inv-1",
+    libraryId: "lib-1",
+    libraryName: "First Research",
+    name: "Campaign wording",
+    stages: [
+      stageRecord("stage-speech", 1, "speech", 2, null),
+      stageRecord("stage-post", 2, "post", 1, "stage-speech"),
+    ],
+    activeStageId: "stage-post",
+    undoAvailable: false,
+    refreshNote: null,
+    createdAt: "2026-12-27T00:00:00.000Z",
+    updatedAt: "2026-12-27T00:00:00.000Z",
+  };
+}
+
+function stageResult(id: string, query: string): StageResult {
+  return {
+    stageId: id,
+    investigationId: "inv-1",
+    query,
+    mode: "exact",
+    matchCase: false,
+    scopeKind: "documents",
+    scopeDocumentCount: 2,
+    matchedDocumentCount: 1,
+    matchedLocationCount: 1,
+    totalOccurrences: 1,
+    removedDocumentCount: 1,
+    formatBreakdown: [],
+    groups: [],
+  };
+}
+
+describe("App flows", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("adds the first library straight from the native folder picker and starts indexing", async () => {
+    const first = emptyBootstrap();
+    const after: Bootstrap = {
+      ...emptyBootstrap(),
+      libraries: [library],
+      activeLibrary: libraryDetail,
+    };
+    mocks.bootstrap.mockResolvedValueOnce(first).mockResolvedValue(after);
+    vi.mocked(pickFolder).mockResolvedValue("C:\\Docs\\First Research");
+    mocks.addSources.mockResolvedValue(addResult());
+    mocks.startIndex.mockResolvedValue({ libraryId: "lib-1", started: true });
+
+    render(<App />);
+    expect(
+      await screen.findByRole("heading", { name: "Add your first sources" }),
+    ).toBeInTheDocument();
+
+    // Before opening the modal, exactly one inline AddSourcesCard is live.
+    expect(screen.getAllByLabelText(/Folder or document path/i)).toHaveLength(1);
+    const sidebar = screen.getByRole("complementary", { name: "ClueDocs navigation" });
+    fireEvent.click(within(sidebar).getByRole("button", { name: "Add Sources" }));
+
+    const dialog = await screen.findByRole("dialog");
+    // The inline editor unmounts while the modal owns the only live card.
+    expect(screen.getAllByLabelText(/Folder or document path/i)).toHaveLength(1);
+    expect(dialog.contains(screen.getByLabelText(/Folder or document path/i))).toBe(true);
+
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole("button", { name: /Choose folder/ }));
+    });
+
+    await waitFor(() => expect(mocks.addSources).toHaveBeenCalledTimes(1));
+    expect(mocks.addSources).toHaveBeenCalledWith({
+      libraryId: null,
+      libraryName: null,
+      paths: ["C:\\Docs\\First Research"],
+      includeSubfolders: true,
+    });
+    await waitFor(() => expect(mocks.bootstrap).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(mocks.startIndex).toHaveBeenCalledWith("lib-1"));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "First Research" }),
+    ).toBeInTheDocument();
+  });
+
+  it("New Search opens a fresh workspace while the previous tree remains in Saved searches", async () => {
+    const inv = treeInvestigation();
+    const bootstrap: Bootstrap = {
+      ...emptyBootstrap(),
+      libraries: [{ ...library, coverage }],
+      investigations: [
+        {
+          id: inv.id,
+          libraryId: inv.libraryId,
+          libraryName: inv.libraryName,
+          name: inv.name,
+          searchCount: inv.stages.length,
+          createdAt: inv.createdAt,
+          updatedAt: inv.updatedAt,
+        },
+      ],
+      activeLibrary: { ...libraryDetail, coverage },
+      activeInvestigation: inv,
+    };
+    mocks.bootstrap.mockResolvedValue(bootstrap);
+    mocks.getStageView.mockResolvedValue({
+      investigation: inv,
+      stageResult: stageResult("stage-post", "post"),
+      notice: null,
+    });
+    mocks.newInvestigationDraft.mockResolvedValue(undefined);
+
+    render(<App />);
+    expect(await screen.findByRole("button", { name: /speech/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /post/ })).toBeInTheDocument();
+
+    const sidebar = screen.getByRole("complementary", { name: "ClueDocs navigation" });
+    fireEvent.click(within(sidebar).getByRole("button", { name: "New Search" }));
+
+    await waitFor(() => expect(mocks.newInvestigationDraft).toHaveBeenCalledTimes(1));
+    // The old saved search is still listed and the fresh workspace is ready.
+    expect(
+      within(sidebar).getByRole("button", { name: /Campaign wording/ }),
+    ).toBeInTheDocument();
+    expect(
+      await screen.findByText("New search", { selector: ".library-home-intro .eyebrow" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /speech/ })).toBeNull();
+  });
+});

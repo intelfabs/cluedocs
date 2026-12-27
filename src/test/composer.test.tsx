@@ -40,7 +40,7 @@ describe("SearchComposer", () => {
         onSubmit={() => undefined}
         onGlobalSubmit={onGlobal}
         primaryLabel="Find within these 31 documents"
-        scopeEyebrow="Within step 1 results"
+        scopeEyebrow="Inside this search"
         scopeTitle="Inside 31 documents matched by “social media post”"
         inputRef={createRef<HTMLInputElement>()}
       />,
@@ -69,5 +69,39 @@ describe("SearchComposer", () => {
       />,
     );
     expect(screen.getByRole("button", { name: "Find in all indexed documents" })).toBeDisabled();
+  });
+
+  it("uses the plain-language placeholders with no example phrase", () => {
+    const renderComposer = (mode: "exact" | "prefix") =>
+      render(
+        <SearchComposer
+          query=""
+          onQueryChange={() => undefined}
+          mode={mode}
+          onModeChange={() => undefined}
+          matchCase={false}
+          onMatchCaseChange={() => undefined}
+          onSubmit={() => undefined}
+          primaryLabel="Find in all indexed documents"
+          scopeEyebrow="First search"
+          scopeTitle="All 9 searchable documents in Research"
+          inputRef={createRef<HTMLInputElement>()}
+        />,
+      );
+
+    const exact = renderComposer("exact");
+    const exactInput = screen.getByPlaceholderText("Type a word or phrase");
+    expect(exactInput).toHaveAttribute("placeholder", "Type a word or phrase");
+    expect(exactInput.getAttribute("placeholder")).not.toMatch(/e\.g\.|social media post/i);
+    expect(screen.getByText(/Whole words, in order/i)).toBeInTheDocument();
+    exact.unmount();
+
+    const prefix = renderComposer("prefix");
+    const prefixInput = screen.getByPlaceholderText("Type a word or word start");
+    expect(prefixInput).toHaveAttribute("placeholder", "Type a word or word start");
+    expect(prefixInput.getAttribute("placeholder")).not.toMatch(/e\.g\.|invit|social media post/i);
+    expect(screen.getByText(/Matches words starting with/i)).toBeInTheDocument();
+    expect(prefix.unmount).toBeTypeOf("function");
+    prefix.unmount();
   });
 });

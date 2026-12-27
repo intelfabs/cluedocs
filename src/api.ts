@@ -56,6 +56,8 @@ export const api = {
   getInvestigation: (investigationId: string) =>
     invoke<InvestigationDetail>("get_investigation", { investigationId }),
   getStageView: (stageId: string) => invoke<StageViewResponse>("get_stage_view", { stageId }),
+  setActiveStage: (investigationId: string, stageId: string | null) =>
+    invoke<InvestigationDetail>("set_active_stage", { investigationId, stageId }),
   renameInvestigation: (investigationId: string, name: string) =>
     invoke<InvestigationDetail>("rename_investigation", { investigationId, name }),
   deleteInvestigation: (investigationId: string) =>

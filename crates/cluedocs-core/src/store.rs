@@ -173,6 +173,26 @@ fn migrate(conn: &Connection) -> Result<()> {
             "#,
         )?;
     }
+    if version < 2 {
+        // The saved-search tree is stored through durable parent links, and the
+        // selected node is remembered explicitly by id. Existing linear searches
+        // already have parent links, so only the active selection needs a column.
+        conn.execute_batch(
+            r#"
+            BEGIN IMMEDIATE;
+            ALTER TABLE investigations ADD COLUMN active_stage_id TEXT;
+            UPDATE investigations
+               SET active_stage_id = (
+                   SELECT s.id FROM stages s
+                    WHERE s.investigation_id = investigations.id
+                    ORDER BY s.position DESC LIMIT 1
+               )
+             WHERE active_stage_id IS NULL;
+            PRAGMA user_version = 2;
+            COMMIT;
+            "#,
+        )?;
+    }
     Ok(())
 }
 
@@ -207,7 +227,7 @@ pub struct StageRow {
     pub mode: SearchMode,
     pub match_case: bool,
     pub scope_kind: ScopeKind,
-    pub scope_previous_stage_id: Option<String>,
+    pub parent_stage_id: Option<String>,
     pub scope_document_ids: Vec<String>,
     pub scope_document_count: u32,
     pub timestamp: String,
@@ -230,7 +250,8 @@ impl StageRow {
             mode: self.mode,
             match_case: self.match_case,
             scope_kind: self.scope_kind,
-            scope_previous_stage_id: self.scope_previous_stage_id.clone(),
+            parent_stage_id: self.parent_stage_id.clone(),
+            scope_previous_stage_id: self.parent_stage_id.clone(),
             scope_document_count: self.scope_document_count,
             timestamp: self.timestamp.clone(),
             matched_document_count: self.matched_document_count,
@@ -252,7 +273,8 @@ pub struct StageUndoSnapshot {
     pub mode: SearchMode,
     pub match_case: bool,
     pub scope_kind: ScopeKind,
-    pub scope_previous_stage_id: Option<String>,
+    #[serde(alias = "scope_previous_stage_id")]
+    pub parent_stage_id: Option<String>,
     pub scope_document_ids_json: String,
     pub scope_document_count: u32,
     pub timestamp: String,
@@ -279,7 +301,7 @@ fn stage_row_from_db(row: &rusqlite::Row<'_>) -> rusqlite::Result<StageRow> {
         mode: SearchMode::from_db(&mode),
         match_case: row.get::<_, i64>(7)? != 0,
         scope_kind: ScopeKind::from_db(&scope_kind),
-        scope_previous_stage_id: row.get(8)?,
+        parent_stage_id: row.get(8)?,
         scope_document_ids: serde_json::from_str(&scope_json).unwrap_or_default(),
         scope_document_count: row.get(10)?,
         timestamp: row.get(11)?,
@@ -335,7 +357,7 @@ pub fn insert_stage(conn: &Connection, stage: &StageRow) -> Result<()> {
             stage.mode.as_str(),
             if stage.match_case { 1 } else { 0 },
             stage.scope_kind.as_str(),
-            stage.scope_previous_stage_id,
+            stage.parent_stage_id,
             serde_json::to_string(&stage.scope_document_ids)?,
             stage.scope_document_count,
             stage.timestamp,
@@ -360,7 +382,7 @@ fn snapshot_to_row(snapshot: &StageUndoSnapshot) -> Result<StageRow> {
         mode: snapshot.mode,
         match_case: snapshot.match_case,
         scope_kind: snapshot.scope_kind,
-        scope_previous_stage_id: snapshot.scope_previous_stage_id.clone(),
+        parent_stage_id: snapshot.parent_stage_id.clone(),
         scope_document_ids: serde_json::from_str(&snapshot.scope_document_ids_json)?,
         scope_document_count: snapshot.scope_document_count,
         timestamp: snapshot.timestamp.clone(),
@@ -383,7 +405,7 @@ fn row_to_snapshot(stage: &StageRow) -> Result<StageUndoSnapshot> {
         mode: stage.mode,
         match_case: stage.match_case,
         scope_kind: stage.scope_kind,
-        scope_previous_stage_id: stage.scope_previous_stage_id.clone(),
+        parent_stage_id: stage.parent_stage_id.clone(),
         scope_document_ids_json: serde_json::to_string(&stage.scope_document_ids)?,
         scope_document_count: stage.scope_document_count,
         timestamp: stage.timestamp.clone(),
@@ -444,7 +466,7 @@ pub fn pop_undo_snapshot(
         .optional()?;
     let Some((undo_id, json)) = row else {
         return Err(ClueDocsError::message(
-            "There's no earlier search to undo in this investigation.",
+            "There's no earlier search edit to undo in this saved search.",
         ));
     };
     let snapshots: Vec<StageUndoSnapshot> = serde_json::from_str(&json)?;
@@ -540,8 +562,6 @@ pub fn list_investigation_summaries(conn: &Connection) -> Result<Vec<Investigati
     let mut statement = conn.prepare(
         "SELECT i.id, i.library_id, COALESCE(l.name, 'Deleted library'), i.name,
                 (SELECT COUNT(*) FROM stages s WHERE s.investigation_id = i.id),
-                COALESCE((SELECT s.matched_document_count FROM stages s
-                          WHERE s.investigation_id = i.id ORDER BY s.position DESC LIMIT 1), 0),
                 i.created_at, i.updated_at
          FROM investigations i
          LEFT JOIN libraries l ON l.id = i.library_id
@@ -555,10 +575,9 @@ pub fn list_investigation_summaries(conn: &Connection) -> Result<Vec<Investigati
                 library_id: row.get(1)?,
                 library_name: row.get(2)?,
                 name: row.get(3)?,
-                stage_count: row.get(4)?,
-                final_document_count: row.get(5)?,
-                created_at: row.get(6)?,
-                updated_at: row.get(7)?,
+                search_count: row.get(4)?,
+                created_at: row.get(5)?,
+                updated_at: row.get(6)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -587,7 +606,7 @@ pub fn get_investigation_detail(conn: &Connection, id: &str) -> Result<Investiga
     let row = conn
         .query_row(
             "SELECT i.id, i.library_id, COALESCE(l.name, 'Deleted library'), i.name,
-                    i.created_at, i.updated_at, i.refresh_note
+                    i.created_at, i.updated_at, i.refresh_note, i.active_stage_id
              FROM investigations i LEFT JOIN libraries l ON l.id = i.library_id
              WHERE i.id = ?1",
             [id],
@@ -600,6 +619,7 @@ pub fn get_investigation_detail(conn: &Connection, id: &str) -> Result<Investiga
                     row.get::<_, String>(4)?,
                     row.get::<_, String>(5)?,
                     row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
                 ))
             },
         )
@@ -607,7 +627,9 @@ pub fn get_investigation_detail(conn: &Connection, id: &str) -> Result<Investiga
         .ok_or(ClueDocsError::NotFound)?;
     let stages = list_stages(conn, id)?;
     let records: Vec<StageRecord> = stages.iter().map(StageRow::record).collect();
-    let active_stage_id = records.last().map(|stage| stage.id.clone());
+    let active_stage_id = row
+        .7
+        .filter(|active| records.iter().any(|stage| &stage.id == active));
     Ok(InvestigationDetail {
         id: row.0,
         library_id: row.1,
@@ -620,6 +642,30 @@ pub fn get_investigation_detail(conn: &Connection, id: &str) -> Result<Investiga
         created_at: row.4,
         updated_at: row.5,
     })
+}
+
+/// Remember which search node (or the root, when `stage_id` is None) is selected.
+/// Selection is view state and deliberately does not reorder saved searches by
+/// bumping `updated_at`.
+pub fn set_investigation_active_stage(
+    conn: &Connection,
+    investigation_id: &str,
+    stage_id: Option<&str>,
+) -> Result<()> {
+    if let Some(stage_id) = stage_id {
+        let stage = get_stage(conn, stage_id)?;
+        if stage.investigation_id != investigation_id {
+            return Err(ClueDocsError::NotFound);
+        }
+    }
+    let changed = conn.execute(
+        "UPDATE investigations SET active_stage_id = ?1 WHERE id = ?2",
+        params![stage_id, investigation_id],
+    )?;
+    if changed == 0 {
+        return Err(ClueDocsError::NotFound);
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]

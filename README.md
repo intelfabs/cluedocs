@@ -4,7 +4,7 @@
 
 ClueDocs is a private, local-first Windows desktop workspace for investigating wording across PDFs, Word documents, plain text, and Markdown. It is built for researchers, analysts, teachers, students, lawyers, and anyone who needs to follow a clue through confidential documents without sending them to a cloud service.
 
-The defining idea is **successive narrowing**:
+The defining idea is **branching successive narrowing**:
 
 ```text
 all indexed documents
@@ -13,11 +13,11 @@ all indexed documents
   → search only those documents for the word family invit* → smaller set
 ```
 
-Every later search reads the **full extracted content** of the documents kept by the previous step, not just the snippets or pages that matched before. Every step stays in a visible trail and can be reopened, edited, undone, or restored.
+Every search inside a result set reads the **full extracted content** of the documents matched by its parent search, not just the snippets or pages that matched before. A saved search is one persistent tree: searching from **All documents** adds a new root-level branch, searching inside a selected node adds a child, and existing branches are never replaced. Every search node can be reopened, edited, recomputed with its descendants, or undone.
 
-> **Status: v0.1.1, open-source preview.** Prebuilt Windows x64 downloads are available from [GitHub Releases](https://github.com/intelfabs/cluedocs/releases): an unsigned installer `.exe` and a portable `.zip`.
+> **Status: v0.1.2, local update (not yet released).** Prebuilt Windows x64 downloads for v0.1.1 remain available from [GitHub Releases](https://github.com/intelfabs/cluedocs/releases): an unsigned installer `.exe` and a portable `.zip`.
 
-![ClueDocs after three successive narrowing steps, using synthetic documents](docs/screenshots/04-narrowed-trail.png)
+![ClueDocs after three successive narrowing searches, using synthetic documents](docs/screenshots/04-narrowed-trail.png)
 
 Every screenshot and fixture in this repository is synthetic. No private documents are included.
 
@@ -45,7 +45,7 @@ npm run tauri build           # release exe + Windows installer
 Local build outputs:
 
 - `target/release/cluedocs.exe`
-- `target/release/bundle/nsis/ClueDocs_0.1.1_x64-setup.exe`
+- `target/release/bundle/nsis/ClueDocs_0.1.2_x64-setup.exe`
 - `target/release/cluedocs-cli.exe`
 
 The installer is not code-signed yet. Windows SmartScreen may warn when running a locally built installer. Publishing under a trusted certificate is a future distribution task.
@@ -76,12 +76,12 @@ $env:CLUEDOCS_PDFIUM_PATH = ".\src-tauri\resources\pdfium\pdfium.dll"
 ClueDocs does not create a sample library, scan Desktop/Documents/home/drives, or read any folder until the user explicitly adds it. A fresh data directory shows a welcoming empty state with:
 
 - a labelled **Folder or document path** field (placeholder example `C:\Users\Name\Documents\Research`);
-- **Choose folder…** and **Choose files…** native Windows pickers;
+- **Choose folder…** and **Choose files…** native Windows pickers; choosing a folder adds it immediately with the current **Include subfolders** setting (including when creating the first library);
 - an explicit **Include subfolders** checkbox;
 - drag-and-drop for folders and supported documents;
-- an **Add sources** action that validates the entered path first.
+- an **Add sources** action that validates typed or pasted paths, chosen files, and dropped items first.
 
-Adding the first source creates a library automatically. A library is a named, persisted collection of chosen sources. Rename it from the library header or the Sources & coverage dialog.
+The sidebar's **New Search** action opens a fresh saved-search workspace; **Add Sources** is available directly below it. Adding the first source creates a library automatically. A library is a named, persisted collection of chosen sources. Rename it from the library header or the Sources & coverage dialog.
 
 ## Quick start with synthetic fixtures
 
@@ -92,7 +92,7 @@ A self-contained synthetic library is included for evaluation:
 3. Search for `social media post` using **Exact phrase**, then choose **Find in all indexed documents**.
 4. Enter `letter to the editor`, then choose **Find within these 5 documents**.
 5. Switch to **Word family**, enter `invit*`, then choose **Find within these 3 documents**.
-6. Select a passage to read it in context; return to any trail crumb; edit a step; undo a narrowing; export a report or CSV; or copy the matched documents.
+6. Select a passage to read it in context; select any search node or **All documents**; search the entire library from a deep node to add another root-level branch; edit a search (its descendants recompute and Undo restores the previous branch); export a report or CSV; or copy the matched documents.
 
 The synthetic library contains 16 discovered files: 9 searchable, 2 with no extractable text (an empty-page PDF and an image-only DOCX), 2 unsupported (`.xlsx`, `.pptx`), 1 excluded temporary Office lock file, 1 damaged PDF, and 1 password-protected PDF.
 
@@ -160,17 +160,17 @@ Anything else is listed as unsupported and never described as searched. RTF, ODT
 
 ### Candidate scoping and counts
 
-- Stage 1 searches every indexed block in the library.
-- After a stage, the primary action is **Find within these N documents**; **Search entire library** remains a secondary action.
-- Stage n searches every indexed block of the documents returned by stage n−1, regardless of format or where earlier hits occurred. Excluded documents can never re-enter a narrowed stage.
-- Clicking an earlier trail crumb restores that stage’s candidates and becomes the scope for continuing. Running another query from there replaces later steps only after saving an explicit Undo snapshot.
-- **Edit this step** recomputes that step in its original scope and also replaces later steps with Undo available.
-- **Undo narrowing** or Ctrl+Z (when focus is not editable) restores the last search change, including replaced steps.
-- **Start over** opens a fresh draft while the previous trail remains in Recent until deleted.
+- From **All documents**, a search adds a new root-level branch and never replaces earlier searches.
+- After selecting a search node, the primary action is **Find within these N documents**; it adds a child search inside that node's matched documents while existing children and siblings remain untouched.
+- **Search entire library** from any node (including a deep one) adds a new root-level branch to the same tree.
+- A child searches every indexed block of the documents matched by its parent, regardless of format or where the parent's hits occurred. Excluded documents can never re-enter a narrowed scope. A descendant can legitimately end with zero matches and stays visible as an empty branch.
+- Selecting any node displays its results. Selecting **All documents** shows the root while every existing branch remains visible.
+- **Edit this search** recomputes that node in its original scope, keeps its node id and all descendants, recomputes descendants in parent-before-child order against their parent's updated matches, and leaves sibling branches alone. **Undo** or Ctrl+Z (when focus is not editable) restores the previous structure and results after an edit; normal branch creation is non-destructive and needs no undo.
+- **New Search** opens a fresh saved-search workspace while the previous tree stays available under **Saved searches**. **Start over** in the tree controls opens the same fresh workspace.
 - Counts are deterministic: matched documents, matched locations (blocks), and literal occurrences. Repeated hits in one page/paragraph/line count separately.
 - Mixed-format results say “documents” and “locations”. PDF-only results also say “pages”.
 
-## Results, evidence, and investigations
+## Results, evidence, and saved searches
 
 - Results are grouped by document with a textual format badge, filename, relative path, size, modified time, status, and occurrence/location counts.
 - Documents expand to show matching locations, per-location counts, normalized surrounding context, and highlighted source wording.
@@ -181,14 +181,15 @@ Anything else is listed as unsupported and never described as searched. RTF, ODT
 - **Copy citations** copies one line per matched location, e.g. `Harborlight Research/briefings/report.pdf — PDF p.14`.
 - The MVP uses a clear extracted-text preview with highlights and an “open original” action; it does not include a full PDF page renderer.
 
-### Saved trails and refresh
+### Saved search trees and refresh
 
-- Investigations autosave locally. Each stage stores its query, mode, Match case setting, original scope IDs, timestamp, counts, format breakdown, matched document IDs, and index revision.
-- Scoped Undo snapshots are retained (up to 20 per investigation).
-- The last active library and investigation reopen on later launches. New investigation, rename, delete with confirmation, resume, trail crumbs, Undo, Start over, and Ctrl+Z are supported.
-- Default investigation names use the first query and date, e.g. `social media post · Dec 26`, and can be renamed.
+- Saved searches autosave locally as one tree per saved search. Each search node stores its durable parent link (`parentStageId`, stored in the existing `scope_previous_stage_id` column), a stable creation-order `position`, its query, mode, Match case setting, scope IDs, timestamp, counts, format breakdown, matched document IDs, and index revision. Roots have no parent; multiple roots and multiple children per parent are valid.
+- The selected node is remembered explicitly by id (`activeStageId`) and survives restarts and reopening another saved search; `null` means **All documents** is selected.
+- Edit Undo snapshots are retained (up to 20 per saved search); adding branches clears older edit snapshots so Undo can never erase a branch created afterwards.
+- The last active library and saved search reopen on later launches. New Search, rename to Search/Rename search, delete with confirmation, reopen, node selection, edit, Undo, and Start over are supported.
+- Default saved-search names use the first query and date, e.g. `social media post · Dec 27`, and can be renamed. Recent cards and sidebar metadata show the number of searches and the date rather than a single "final" branch count.
 - Refresh skips unchanged files, extracts new/changed files, and removes blocks for changed or missing files before re-indexing.
-- After an index change, saved investigations are reconciled in order when next opened: every stage is recomputed against the current index and a note explains changed counts and how many previously matched documents are no longer searchable. Stale undo snapshots are cleared.
+- After an index change, saved search trees are reconciled in parent-before-child order when next opened: every node keeps its id and parent link, is recomputed against the current index, and a note explains how many searches changed and the aggregate matched-document/match counts. Stale undo snapshots are cleared.
 - Missing, unplugged, renamed, or inaccessible sources stay listed with Relink… and Remove actions. Relinking and removing affect only the library, never original files.
 - Online-only/offline files with Windows cloud-recall attributes are reported as **Unavailable** without opening them. Reparse-point folders are not followed; linked, hidden, and system files are skipped with plain reasons.
 
@@ -200,13 +201,13 @@ Stored metadata includes canonical path, format, extension, byte size, modified 
 
 ## Copy and export
 
-- **Copy documents** copies only the documents matched at the current step to a chosen folder. Originals are read-only and never moved, renamed, or deleted.
+- **Copy documents** copies only the documents matched by the selected search to a chosen folder. Originals are read-only and never moved, renamed, or deleted.
 - Existing destination files are never overwritten: collisions become `name (1).ext`, `name (2).ext`, etc.
 - Copying computes SHA-256 while reading the original, creates a brand-new destination file, verifies the source did not change mid-copy, then hashes the destination and compares size and SHA-256. Mismatches remove the bad copy and report an error.
 - Reports separate copied, skipped, and error entries.
 - **Occurrences CSV:** one row per literal occurrence with investigation/stage identifiers, query/mode/case, scope, document metadata, locator type/label/index/JSON, occurrence numbers, matched wording, context, and raw offsets.
-- **Shortlist CSV:** one row per matched document with format-aware locators and per-stage columns (query, mode, matched, occurrences, locations, locator type, locators).
-- **Evidence report:** a self-contained offline HTML document with title, library, timestamp, full trail, stage counts, format breakdown, grouped documents, locator labels, and highlighted snippets. All text is HTML-escaped; there are no scripts, remote fonts, images, or network requests.
+- **Shortlist CSV:** one row per matched document with format-aware locators and per-search columns along the exported branch (query, mode, matched, occurrences, locations, locator type, locators).
+- **Evidence report:** a self-contained offline HTML document for the selected node's branch (root to selected search) with title, library, timestamp, search path, counts, format breakdown, grouped documents, locator labels, and highlighted snippets. All text is HTML-escaped; there are no scripts, remote fonts, images, or network requests.
 - Native Save dialogs choose destinations; copying, hashing, CSV, and HTML generation run in Rust.
 - Copied documents, exports, and indexes contain sensitive text. Treat them as carefully as the originals.
 
@@ -214,7 +215,7 @@ Stored metadata includes canonical path, format, extension, byte size, modified 
 
 - Runtime is fully local and offline: no accounts, telemetry, analytics, crash uploads, ads, remote scripts, update checks, LLMs, embeddings, or semantic ranking.
 - Installed app data lives under `%LOCALAPPDATA%\ClueDocs\`; the portable build uses `ClueDocsData\` beside `ClueDocs.exe` (detected by the bundled `ClueDocs.portable` marker):
-  - `cluedocs.sqlite3` — libraries, sources, metadata, raw/normalized block text, investigations, undo stack, settings;
+  - `cluedocs.sqlite3` — libraries, sources, metadata, raw/normalized block text, saved searches, search tree nodes, undo stack, settings;
   - `webview\` — WebView2 profile for the interface;
   - `logs\cluedocs.log` — bounded local operational log, rotated at 512 KiB. Logs contain timestamps, phases, and counts only: no document text, filenames, queries, or paths.
 - Development overrides: `CLUEDOCS_DATA_DIR` redirects app data; `CLUEDOCS_PDFIUM_PATH` chooses a PDFium DLL; `CLUEDOCS_INDEX_THREADS` bounds the non-PDF worker pool (1–8).
@@ -225,10 +226,10 @@ Stored metadata includes canonical path, format, extension, byte size, modified 
 ## Keyboard and accessibility
 
 - **Ctrl+K** or **Ctrl+F** focuses and selects search; **Enter** runs the primary search.
-- **Ctrl+Z** undoes the last narrowing when focus is not in an editable control.
+- **Ctrl+Z** undoes the last search edit when focus is not in an editable control.
 - **Esc** closes an open dialog, the export menu, or the narrow-layout search-tree drawer.
 - Dialogs use `role="dialog"`, `aria-modal`, labelled titles, focus entry, Tab trapping, and focus restoration.
-- Mode controls are a labelled radio group; checkboxes are real labels; icon buttons have accessible names; search-tree steps, filtered document leaves, and sidebar selections use `aria-current`; expandable branches use `aria-expanded`.
+- Mode controls are a labelled radio group; checkboxes are real labels; icon buttons have accessible names; search-tree nodes, filtered document leaves, and sidebar selections use `aria-current`; expandable branches use `aria-expanded`.
 - Format and status meanings never rely on colour alone; focus rings are visible.
 - `prefers-reduced-motion: reduce` collapses decorative transitions/animations and turns the indeterminate progress ring and activity bar static without hiding content or textual progress feedback.
 
@@ -239,7 +240,7 @@ All captures use synthetic fixtures only.
 | | |
 |---|---|
 | ![Empty state](docs/screenshots/01-empty-state.png) Fresh install — welcoming empty state | ![Library ready](docs/screenshots/02-library-ready.png) Library after first index |
-| ![First search](docs/screenshots/03-first-search.png) First exact-phrase search | ![Narrowed trail](docs/screenshots/04-narrowed-trail.png) Three narrowing steps in the search tree |
+| ![First search](docs/screenshots/03-first-search.png) First exact-phrase search | ![Nested tree](docs/screenshots/04-narrowed-trail.png) Three nested narrowing searches in the tree |
 | ![Evidence preview](docs/screenshots/05-evidence-preview.png) Evidence embedded in the right pane at 1280×800 | ![Wide evidence pane](docs/screenshots/06-wide-evidence-pane.png) Evidence stays in the right pane on a wide window |
 | ![Coverage dialog](docs/screenshots/07-sources-and-coverage.png) Sources & coverage | ![Export menu](docs/screenshots/08-export-menu.png) Export options |
 | ![Laptop width](docs/screenshots/09-laptop-width.png) 1024×700 three-pane layout | ![Document view filter](docs/screenshots/10-tree-document-filter.png) Selecting a tree document filters only the result pane |
@@ -255,8 +256,8 @@ crates/
     normalize.rs        Whitespace/case normalization with raw offset mapping
     search.rs           Exact/prefix compiler + literal block matcher
     pathing.rs          Path validation, env expansion, safe scanning
-    store.rs            rusqlite schema, queries, undo snapshots
-    engine.rs           Libraries, indexing, scoped search, reconciliation
+    store.rs            rusqlite schema, queries, parent links, undo snapshots
+    engine.rs           Libraries, indexing, branching scoped search, tree reconciliation
     copy.rs             Collision-safe SHA-256-verified copying
     export.rs           Occurrence CSV, shortlist CSV, self-contained HTML
   cluedocs-cli/         Headless benchmark harness
@@ -272,12 +273,12 @@ docs/                   Screenshots + dependency inventory
 
 - `cluedocs-core` owns extraction, SQLite, search, copy, and export. Tauri commands are thin adapters and the core test suite runs without a UI.
 - Every format implements `FormatExtractor::extract(path)`, returning ordered blocks, structural `Locator` values, optional PDF page counts, and classified failures. Search, storage, preview, copy, and export stay format-independent.
-- SQLite uses bundled SQLite via `rusqlite` in WAL mode with foreign keys and a busy timeout. Tables: `libraries`, `sources`, `documents`, `blocks`, `investigations`, `stages`, `undo_stack`, `settings`.
+- SQLite uses bundled SQLite via `rusqlite` in WAL mode with foreign keys and a busy timeout. Tables: `libraries`, `sources`, `documents`, `blocks`, `investigations`, `stages`, `undo_stack`, `settings`. Migration v2 adds `investigations.active_stage_id` and backfills existing saved searches with their last created node; existing parent links are preserved and nothing is flattened.
 - Whole-library and narrowed searches stream stored blocks restricted to a per-connection candidate scope table and match literally in Rust. No re-extraction occurs during search. A token/FTS index is a possible future optimization behind the same scope interface.
 - PDFium's global engine guard is initialized once, so PDF extraction runs sequentially on the coordinator thread while a bounded worker pool (at most 8) extracts DOCX/TXT/Markdown in parallel.
 - Incremental refresh compares size, modified time, format, and extractor version. Terminal files (`indexed`, `no_text`, `encrypted`, `corrupt`) are skipped when unchanged.
 - Indexing runs in a background thread with progress events. Pause applies between documents; Cancel stops dispatching, commits completed work, marks waiting files pending/changed, increments the index revision if anything changed, and emits a distinct cancelled state—not a false success.
-- When a library’s index revision differs from saved stages, opening/rendering the investigation recomputes each stage in order with a refresh note. Copy/export/citation commands reconcile first.
+- When a library’s index revision differs from saved search nodes, opening/rendering the saved search recomputes the tree in parent-before-child order (keeping every branch and node id) with a refresh note. Copy/export/citation commands reconcile first, and exports follow only the selected node's ancestor branch.
 - Tauri’s production CSP restricts assets and connections to the bundled app and IPC; no remote origins are permitted.
 
 ## Tests and measured performance
@@ -285,9 +286,9 @@ docs/                   Screenshots + dependency inventory
 | Suite | Command | Coverage |
 |---|---|---|
 | Rust unit tests (18) | `cargo test -p cluedocs-core --lib` | normalization/raw offsets, exact/prefix matching and boundaries, invalid input, encodings, Markdown headings, copy hash/collision behavior, path validation |
-| Rust integration tests (7) | `cargo test -p cluedocs-core --test integration -- --test-threads=1` | fresh empty data, synthetic mixed-format indexing, special PDF/DOCX cases, successive narrowing, exact/prefix variants, path scope, incremental refresh/reconciliation, undo, copy, CSV/HTML exports, cancellation |
-| Frontend unit/component tests (30) | `npm test` | result terminology, highlight range handling, helper copy, scope actions, disabled states; honest ETA estimator; index ring/count/pause/cancel/error states; search-tree selection, large-stage disclosure and scope isolation |
-| Desktop E2E | `node tests/e2e/run-e2e.mjs target/release/cluedocs.exe` | launches the real app with isolated data/WebView2 profile; empty state, typed path add, indexing, search tree navigation, document view filter and scope isolation, embedded evidence and scroll return, 1024/1280/1440 layouts, slide-over drawer, keyboard, reduced motion, long/non-Latin labels, large-stage bounded disclosure, undo/start over, rename, no-results fallback, runtime copy/export commands, restart/resume, Ctrl+K, Ctrl+Z, fresh-data reset |
+| Rust integration tests (8) | `cargo test -p cluedocs-core --test integration -- --test-threads=1` | fresh empty data, synthetic mixed-format indexing, special PDF/DOCX cases, successive narrowing, persistent branching tree (multiple roots/children, deep-node global search, restart, reconciliation, edit-recompute-undo, New Search separation), exact/prefix variants, path scope, incremental refresh, copy, CSV/HTML branch exports, cancellation |
+| Frontend unit/component tests (43) | `npm test` | result terminology, highlight range handling, helper copy, plain placeholders, scope actions, disabled states; honest ETA estimator; index ring/count/pause/cancel/error states; recursive search-tree rendering/collapse/auto-expand/large-stage disclosure; folder-picker auto-add with guarded submission, cancellation, errors, and first-library flow; Sidebar actions and saved-search metadata |
+| Desktop E2E | `node tests/e2e/run-e2e.mjs target/release/cluedocs.exe` | launches the real app with isolated data/WebView2 profile; empty state, sidebar actions, typed path add, indexing, nested search tree navigation, root-level branching from deep nodes and All documents, document view filter and scope isolation, embedded evidence and scroll return, 1024/1280/1440 layouts, slide-over drawer, keyboard, reduced motion, long/non-Latin labels, large-stage bounded disclosure, edit/undo, Start over, rename, no-results branch recovery, runtime copy/export commands, restart/resume, Ctrl+K, Ctrl+Z, fresh-data reset |
 
 The release executable passed the desktop E2E suite on Windows 11 x64. The E2E harness uses an isolated `CLUEDOCS_DATA_DIR` and communicates with WebView2 via CDP.
 
@@ -306,7 +307,7 @@ Timings are single-run measurements on synthetic data and include scope resoluti
 
 ## Known limitations
 
-- **Early preview:** v0.1.1 releases are unsigned; Windows SmartScreen may warn on first launch.
+- **Early preview:** preview releases are unsigned; Windows SmartScreen may warn on first launch.
 - **No OCR:** scanned PDFs and images inside DOCX are never searched. PDFs with partial text layers show only pages containing extractable text.
 - **DOCX:** paragraph/table positions only; no fixed page mapping. Headers, footers, comments, footnotes, tracked deletions, drawing/text-box content, and field instructions are excluded. Nested tables are flattened into the enclosing cell. Password-protected and legacy `.doc` files are not decrypted.
 - **Other formats:** unsupported files are listed, never searched.

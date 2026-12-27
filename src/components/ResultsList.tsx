@@ -21,6 +21,7 @@ import {
   formatBytes,
   formatDate,
   modeLabel,
+  parentStageIdOf,
   plural,
   resultHeadline,
 } from "../utils";
@@ -61,8 +62,12 @@ export function ResultsList({
   documentFilter = null,
   onClearDocumentFilter,
 }: ResultsListProps) {
-  const stageIndex = stages.findIndex((stage) => stage.id === result.stageId);
-  const stage = stageIndex >= 0 ? stages[stageIndex] : null;
+  const stage = stages.find((item) => item.id === result.stageId) ?? null;
+  const parentStageId = parentStageIdOf(stage);
+  const parentStage =
+    parentStageId != null
+      ? (stages.find((item) => item.id === parentStageId) ?? null)
+      : null;
   const filteredGroup = documentFilter
     ? (result.groups.find((group) => group.document.id === documentFilter.document.id) ?? null)
     : null;
@@ -149,8 +154,6 @@ export function ResultsList({
   const reductionPercent =
     scopeCount > 0 ? Math.round((result.removedDocumentCount / scopeCount) * 100) : 0;
   const remainingPercent = scopeCount > 0 ? (result.matchedDocumentCount / scopeCount) * 100 : 0;
-  const stagePosition = stage?.position ?? stageIndex + 1;
-
   return (
     <section
       className={`results-shell ${result.groups.length > 0 ? "has-results" : "no-results-shell"}`}
@@ -159,7 +162,7 @@ export function ResultsList({
       <div className="stage-summary">
         <div className="stage-summary-main">
           <div className="stage-kicker">
-            Step {stagePosition} <span className="dot-separator">·</span>{" "}
+            Search result <span className="dot-separator">·</span>{" "}
             {modeLabel(result.mode, result.matchCase)}
           </div>
           <h2 className="result-headline">{resultHeadline(result)}</h2>
@@ -172,7 +175,14 @@ export function ResultsList({
             ) : (
               <>
                 Searched every indexed location in the{" "}
-                <strong>{plural(scopeCount, "document")}</strong> kept from the previous step
+                <strong>{plural(scopeCount, "document")}</strong>{" "}
+                {parentStage ? (
+                  <>
+                    matched by <strong>“{parentStage.query}”</strong>
+                  </>
+                ) : (
+                  "inside the parent search"
+                )}
               </>
             )}
             <span className="dot-separator"> · </span>
@@ -184,8 +194,8 @@ export function ResultsList({
               <div className="narrow-meter-fill" style={{ width: `${remainingPercent}%` }} />
             </div>
             <div className="narrow-meter-labels">
-              <span>{scopeCount} candidates before this step</span>
-              <span>{result.matchedDocumentCount} remain</span>
+              <span>{scopeCount} candidate documents in scope</span>
+              <span>{result.matchedDocumentCount} matched this search</span>
             </div>
           </div>
           {result.formatBreakdown.length > 0 && (
@@ -210,7 +220,7 @@ export function ResultsList({
             onClick={onEditStep}
             disabled={controlsDisabled}
           >
-            <Pencil size={14} /> Edit this step
+            <Pencil size={14} /> Edit this search
           </button>
         </div>
       </div>
@@ -228,7 +238,7 @@ export function ResultsList({
             <span className="document-filter-facts">
               {plural(filteredGroup.occurrenceCount, "match", "matches")} ·{" "}
               {plural(filteredGroup.locationCount, "location")} · Copy and export still cover the
-              whole step
+              whole search
             </span>
           </span>
           <button
@@ -236,7 +246,7 @@ export function ResultsList({
             className="button button-secondary button-small"
             onClick={() => onClearDocumentFilter?.()}
           >
-            Show all results for this step
+            Show all results for this search
           </button>
         </div>
       )}
@@ -291,8 +301,8 @@ export function ResultsList({
           </div>
           {!scopeIsLibrary && (
             <p className="no-results-footnote">
-              Searching the entire library starts a fresh trail from all documents. Undo can bring
-              this narrowed trail back.
+              Searching the entire library adds a new branch from All documents. This branch stays
+              in the tree.
             </p>
           )}
         </div>

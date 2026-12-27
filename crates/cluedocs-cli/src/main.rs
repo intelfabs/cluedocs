@@ -14,8 +14,8 @@ fn usage() -> &'static str {
      USAGE:\n\
        cluedocs-cli --data-dir <ISOLATED_DATA_DIR> [--pdfium <PDFIUM_DLL>] index <FOLDER_OR_FILE> [--name <NAME>] [--no-subfolders] [--quiet]\n\
        cluedocs-cli --data-dir <ISOLATED_DATA_DIR> [--pdfium <PDFIUM_DLL>] search <QUERY> [--mode exact|prefix] [--case-sensitive] [--narrow] [--investigation <ID>] [--quiet]\n\n\
-     `search` without --narrow starts a new investigation. `--narrow` continues the last step\n\
-     of --investigation, or of the most recently active saved investigation in this data dir.\n"
+     `search` without --narrow starts a new saved search. `--narrow` continues the selected search\n\
+     node of --investigation, or of the most recently active saved search in this data dir.\n"
 }
 
 struct Options {
@@ -207,11 +207,16 @@ fn run() -> Result<(), String> {
                     None => bootstrap.active_investigation.clone(),
                 }
                 .ok_or_else(|| {
-                    "No investigation is available to narrow. Run a first search first.".to_string()
+                    "No saved search is available to narrow. Run a first search first.".to_string()
                 })?;
-                let last_stage = active.stages.last().ok_or_else(|| {
-                    "The investigation has no stage to narrow.".to_string()
-                })?;
+                let last_stage = active
+                    .active_stage_id
+                    .as_ref()
+                    .and_then(|id| active.stages.iter().find(|stage| &stage.id == id))
+                    .or_else(|| active.stages.iter().max_by_key(|stage| stage.position))
+                    .ok_or_else(|| {
+                        "The saved search has no node to search inside.".to_string()
+                    })?;
                 (
                     active.id.clone(),
                     active.library_id.clone(),
@@ -268,11 +273,18 @@ fn run() -> Result<(), String> {
                     })
                 })
                 .collect();
+            let stage_position = response
+                .investigation
+                .stages
+                .iter()
+                .find(|stage| stage.id == response.active_stage_id)
+                .map(|stage| stage.position)
+                .unwrap_or(0);
             let output = json!({
                 "investigationId": response.investigation.id,
                 "investigationName": response.investigation.name,
                 "stageId": response.active_stage_id,
-                "stagePosition": response.investigation.stages.len(),
+                "stagePosition": stage_position,
                 "query": result.query,
                 "mode": format_mode(result.mode),
                 "matchCase": result.match_case,

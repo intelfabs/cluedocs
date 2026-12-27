@@ -15,6 +15,9 @@ function stage(
   matched: number,
   options: Partial<StageRecord> = {},
 ): StageRecord {
+  const parentStageId = options.parentStageId ?? null;
+  const { parentStageId: _ignoredParent, ...rest } = options;
+  void _ignoredParent;
   return {
     id,
     investigationId: "inv-1",
@@ -22,9 +25,8 @@ function stage(
     query,
     mode: "exact",
     matchCase: false,
-    scopeKind: position === 1 ? "library" : "documents",
-    scopePreviousStageId: position === 1 ? null : `stage-${position - 1}`,
-    scopeDocumentCount: position === 1 ? 9 : 5,
+    scopeKind: parentStageId ? "documents" : "library",
+    scopeDocumentCount: parentStageId ? 5 : 9,
     timestamp: "2026-12-26T12:00:00Z",
     matchedDocumentCount: matched,
     matchedLocationCount: matched,
@@ -32,7 +34,8 @@ function stage(
     removedDocumentCount: 0,
     formatBreakdown: [],
     libraryIndexRevision: 1,
-    ...options,
+    ...rest,
+    parentStageId,
   };
 }
 
@@ -69,7 +72,11 @@ function group(
   };
 }
 
-function result(stageId: string, groups: DocumentHitGroup[], totalDocs = groups.length): StageResult {
+function result(
+  stageId: string,
+  groups: DocumentHitGroup[],
+  options: Partial<StageResult> = {},
+): StageResult {
   return {
     stageId,
     investigationId: "inv-1",
@@ -78,39 +85,42 @@ function result(stageId: string, groups: DocumentHitGroup[], totalDocs = groups.
     matchCase: false,
     scopeKind: "documents",
     scopeDocumentCount: 5,
-    matchedDocumentCount: totalDocs,
+    matchedDocumentCount: groups.length,
     matchedLocationCount: groups.reduce((sum, item) => sum + item.locationCount, 0),
     totalOccurrences: groups.reduce((sum, item) => sum + item.occurrenceCount, 0),
     removedDocumentCount: 3,
     formatBreakdown: [],
     groups,
+    ...options,
   };
 }
 
-describe("SearchTree", () => {
-  const stages = [
-    stage("stage-1", 1, "social media post", 5),
-    stage("stage-2", 2, "letter to the editor", 3),
-    stage("stage-3", 3, "invit*", 2, { mode: "prefix" }),
-  ];
-  const northstar = group("doc-1", "northstar-engagement.pdf", "briefings/northstar-engagement.pdf", {
-    occurrences: 5,
-    locations: 2,
-  });
-  const editorial = group(
-    "doc-2",
-    "editorial-planning.docx",
-    "notes/editorial-planning.docx",
-    { format: "docx", occurrences: 3, locations: 3 },
-  );
+const northstar = group("doc-1", "northstar-engagement.pdf", "briefings/northstar-engagement.pdf", {
+  occurrences: 5,
+  locations: 2,
+});
+const editorial = group(
+  "doc-2",
+  "editorial-planning.docx",
+  "notes/editorial-planning.docx",
+  { format: "docx", occurrences: 3, locations: 3 },
+);
 
-  it("renders the investigation path, real counts, and active step document leaves", () => {
+// All documents -> speech -> post, with a second root-level branch "script".
+const branchedStages = [
+  stage("stage-speech", 1, "speech", 5),
+  stage("stage-post", 2, "post", 2, { parentStageId: "stage-speech" }),
+  stage("stage-script", 3, "script", 3),
+];
+
+describe("SearchTree", () => {
+  it("renders nested children from parent ids, with root branches aligned as siblings", () => {
     render(
       <SearchTree
-        stages={stages}
+        stages={branchedStages}
         allCount={9}
-        activeIndex={2}
-        activeResult={result("stage-3", [northstar, editorial])}
+        activeStageId="stage-post"
+        activeResult={result("stage-post", [northstar, editorial])}
         onSelectRoot={vi.fn()}
         onSelectStage={vi.fn()}
         onSelectDocument={vi.fn()}
@@ -123,33 +133,85 @@ describe("SearchTree", () => {
 
     const stepButtons = screen.getAllByTestId("tree-step");
     expect(stepButtons).toHaveLength(3);
-    expect(stepButtons[0]).toHaveAccessibleName(/social media post/);
-    expect(stepButtons[0]).toHaveAccessibleName(/5 docs/);
-    expect(stepButtons[1]).toHaveAccessibleName(/letter to the editor/);
-    expect(stepButtons[1]).toHaveAccessibleName(/3 docs/);
-    expect(stepButtons[2]).toHaveAccessibleName(/invit\*/);
-    expect(stepButtons[2]).toHaveAccessibleName(/Word family/);
-    expect(stepButtons[2]).toHaveAccessibleName(/2 docs/);
-    expect(stepButtons[2]).toHaveAttribute("aria-current", "true");
-    expect(stepButtons[2]).toHaveAttribute("aria-expanded", "true");
-    expect(stepButtons[0].closest(".tree-step")).toHaveClass("is-on-path");
+    const speech = screen.getByRole("button", { name: /speech/ });
+    const post = screen.getByRole("button", { name: /post/ });
+    const script = screen.getByRole("button", { name: /script/ });
+    expect(speech).toHaveAccessibleName(/5 docs/);
+    expect(post).toHaveAccessibleName(/2 docs/);
+    expect(script).toHaveAccessibleName(/3 docs/);
+    expect(post).toHaveAttribute("aria-current", "true");
+    expect(post).toHaveAttribute("aria-expanded", "true");
+    expect(speech).not.toHaveAttribute("aria-current");
+    expect(speech).toHaveAttribute("aria-expanded", "true");
+    expect(script).toHaveAttribute("aria-expanded", "true");
+    expect(speech.closest(".tree-step")).toHaveClass("is-on-path");
+    expect(script.closest(".tree-step")).not.toHaveClass("is-on-path");
 
+    // Root-level searches (speech and script) are direct siblings in the root list.
+    const speechItem = speech.closest(".tree-step")!;
+    const postItem = post.closest(".tree-step")!;
+    const scriptItem = script.closest(".tree-step")!;
+    expect(speechItem.parentElement).toBe(scriptItem.parentElement);
+    expect(speechItem.parentElement).toHaveClass("tree-roots");
+    // post is nested under speech, not aligned as another root.
+    expect(postItem.parentElement).toHaveClass("tree-children");
+    expect(postItem.parentElement?.parentElement).toBe(speechItem);
+
+    // Document leaves appear only for the selected search (post).
     const docButtons = screen.getAllByTestId("tree-document");
     expect(docButtons).toHaveLength(2);
-    expect(screen.getByRole("button", { name: /northstar-engagement\.pdf/ })).toHaveAccessibleName(/5 matches/);
-    expect(screen.getByRole("button", { name: /editorial-planning\.docx/ })).toHaveAccessibleName(/DOCX/);
+    for (const button of docButtons) {
+      expect(button.closest(".tree-step")).toBe(postItem);
+    }
+    expect(screen.getByRole("button", { name: /northstar-engagement\.pdf/ })).toHaveAccessibleName(
+      /5 matches/,
+    );
+    expect(screen.getByRole("button", { name: /editorial-planning\.docx/ })).toHaveAccessibleName(
+      /DOCX/,
+    );
+
+    // No linear "Step N" labels remain anywhere in the tree.
+    expect(screen.getByRole("navigation", { name: "Search tree" }).textContent).not.toMatch(
+      /Step\s+\d/i,
+    );
   });
 
-  it("selects a document as a view filter only, and never re-selects or mutates the stage", () => {
+  it("selects nodes and the root by id without removing other branches", () => {
+    const onSelectRoot = vi.fn();
+    const onSelectStage = vi.fn();
+    render(
+      <SearchTree
+        stages={branchedStages}
+        allCount={9}
+        activeStageId="stage-post"
+        activeResult={result("stage-post", [northstar, editorial])}
+        onSelectRoot={onSelectRoot}
+        onSelectStage={onSelectStage}
+        onSelectDocument={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /script/ }));
+    expect(onSelectStage).toHaveBeenCalledTimes(1);
+    expect(onSelectStage).toHaveBeenCalledWith("stage-script");
+    expect(onSelectRoot).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: /All documents/ }));
+    expect(onSelectRoot).toHaveBeenCalledTimes(1);
+    expect(onSelectStage).toHaveBeenCalledTimes(1);
+    expect(screen.getAllByTestId("tree-step")).toHaveLength(3);
+  });
+
+  it("selects a document as a view filter only, and never re-selects or mutates the search", () => {
     const onSelectRoot = vi.fn();
     const onSelectStage = vi.fn();
     const onSelectDocument = vi.fn();
     const { rerender } = render(
       <SearchTree
-        stages={stages}
+        stages={branchedStages}
         allCount={9}
-        activeIndex={2}
-        activeResult={result("stage-3", [northstar, editorial])}
+        activeStageId="stage-post"
+        activeResult={result("stage-post", [northstar, editorial])}
         onSelectRoot={onSelectRoot}
         onSelectStage={onSelectStage}
         onSelectDocument={onSelectDocument}
@@ -166,10 +228,10 @@ describe("SearchTree", () => {
 
     rerender(
       <SearchTree
-        stages={stages}
+        stages={branchedStages}
         allCount={9}
-        activeIndex={2}
-        activeResult={result("stage-3", [northstar, editorial])}
+        activeStageId="stage-post"
+        activeResult={result("stage-post", [northstar, editorial])}
         selectedDocumentId="doc-1"
         onSelectRoot={onSelectRoot}
         onSelectStage={onSelectStage}
@@ -179,69 +241,150 @@ describe("SearchTree", () => {
     const selected = screen.getByRole("button", { name: /northstar-engagement\.pdf/ });
     expect(selected).toHaveAttribute("aria-current", "true");
     expect(selected.closest(".tree-doc")).toHaveClass("is-selected");
-    expect(screen.getByRole("button", { name: /editorial-planning\.docx/ })).not.toHaveAttribute("aria-current");
+    expect(screen.getByRole("button", { name: /editorial-planning\.docx/ })).not.toHaveAttribute(
+      "aria-current",
+    );
   });
 
-  it("keeps earlier and later steps visible and delegates earlier-step selection to the trail handler", () => {
+  it("collapses a node as a view-only action, hiding descendants and documents until expanded", () => {
     const onSelectStage = vi.fn();
     render(
       <SearchTree
-        stages={stages}
+        stages={branchedStages}
         allCount={9}
-        activeIndex={2}
-        activeResult={result("stage-3", [northstar, editorial])}
+        activeStageId="stage-speech"
+        activeResult={result("stage-speech", [northstar])}
         onSelectRoot={vi.fn()}
         onSelectStage={onSelectStage}
         onSelectDocument={vi.fn()}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: /letter to the editor/ }));
-    expect(onSelectStage).toHaveBeenCalledWith(1);
-    expect(screen.getAllByTestId("tree-step")).toHaveLength(3);
-    expect(screen.getByRole("button", { name: /invit\*/ })).toBeInTheDocument();
+
+    const speech = screen.getByRole("button", { name: /speech/ });
+    expect(speech).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("button", { name: /post/ })).toBeInTheDocument();
+    expect(screen.getAllByTestId("tree-document")).toHaveLength(1);
+
+    fireEvent.click(speech);
+    expect(onSelectStage).not.toHaveBeenCalled();
+    expect(speech).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("button", { name: /post/ })).toBeNull();
+    expect(screen.queryByTestId("tree-document")).toBeNull();
+    // Unrelated root branch remains visible and untouched.
+    expect(screen.getByRole("button", { name: /script/ })).toBeInTheDocument();
+
+    fireEvent.click(speech);
+    expect(speech).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("button", { name: /post/ })).toBeInTheDocument();
+    expect(screen.getAllByTestId("tree-document")).toHaveLength(1);
   });
 
-  it("expands the new active step automatically and toggle-collapses it locally without re-selecting", () => {
-    const onSelectStage = vi.fn();
+  it("auto-expands necessary ancestors when selecting a node or adding a child", () => {
+    const { rerender } = render(
+      <SearchTree
+        stages={branchedStages}
+        allCount={9}
+        activeStageId="stage-speech"
+        activeResult={result("stage-speech", [northstar])}
+        onSelectRoot={vi.fn()}
+        onSelectStage={vi.fn()}
+        onSelectDocument={vi.fn()}
+      />,
+    );
+    const speech = screen.getByRole("button", { name: /speech/ });
+    fireEvent.click(speech);
+    expect(speech).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("button", { name: /post/ })).toBeNull();
+
+    // Selecting the nested child expands its ancestor and shows its documents.
+    rerender(
+      <SearchTree
+        stages={branchedStages}
+        allCount={9}
+        activeStageId="stage-post"
+        activeResult={result("stage-post", [northstar, editorial])}
+        newStepId="stage-post"
+        newStepNonce={1}
+        onSelectRoot={vi.fn()}
+        onSelectStage={vi.fn()}
+        onSelectDocument={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole("button", { name: /speech/ })).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
+    const post = screen.getByRole("button", { name: /post/ });
+    expect(post).toHaveAttribute("aria-current", "true");
+    expect(post).toHaveAttribute("aria-expanded", "true");
+    expect(post.closest(".tree-step")).toHaveClass("is-new-step");
+    expect(screen.getByRole("button", { name: /speech/ }).closest(".tree-step")).not.toHaveClass(
+      "is-new-step",
+    );
+    expect(screen.getAllByTestId("tree-document")).toHaveLength(2);
+
+    rerender(
+      <SearchTree
+        stages={branchedStages}
+        allCount={9}
+        activeStageId="stage-post"
+        activeResult={result("stage-post", [northstar, editorial])}
+        onSelectRoot={vi.fn()}
+        onSelectStage={vi.fn()}
+        onSelectDocument={vi.fn()}
+      />,
+    );
+    expect(document.querySelector(".is-new-step")).toBeNull();
+  });
+
+  it("keeps zero-match branches visible and shows an empty branch message for the selected search", () => {
+    const stages = [
+      stage("stage-a", 1, "speech", 3),
+      stage("stage-empty", 2, "missing phrase", 0, { parentStageId: "stage-a" }),
+      stage("stage-sibling", 3, "script", 2),
+    ];
     const { rerender } = render(
       <SearchTree
         stages={stages}
         allCount={9}
-        activeIndex={2}
-        activeResult={result("stage-3", [northstar, editorial])}
+        activeStageId="stage-empty"
+        activeResult={result("stage-empty", [], {
+          query: "missing phrase",
+          mode: "exact",
+          matchedDocumentCount: 0,
+          matchedLocationCount: 0,
+          totalOccurrences: 0,
+          scopeDocumentCount: 3,
+          removedDocumentCount: 3,
+        })}
         onSelectRoot={vi.fn()}
-        onSelectStage={onSelectStage}
+        onSelectStage={vi.fn()}
         onSelectDocument={vi.fn()}
       />,
     );
-    const active = screen.getByRole("button", { name: /invit\*/ });
-    fireEvent.click(active);
-    expect(active).toHaveAttribute("aria-expanded", "false");
-    expect(screen.queryByTestId("tree-document")).toBeNull();
-    expect(onSelectStage).not.toHaveBeenCalled();
-    fireEvent.click(active);
-    expect(active).toHaveAttribute("aria-expanded", "true");
-    expect(screen.getAllByTestId("tree-document")).toHaveLength(2);
+    const empty = screen.getByRole("button", { name: /missing phrase/ });
+    expect(empty).toHaveAccessibleName(/0 docs/);
+    expect(empty).toHaveAttribute("aria-current", "true");
+    expect(screen.getByText("No matching documents")).toBeInTheDocument();
+    expect(screen.getAllByTestId("tree-step")).toHaveLength(3);
 
-    // Moving to step 1 loads its documents and expands it automatically.
     rerender(
       <SearchTree
         stages={stages}
         allCount={9}
-        activeIndex={0}
-        activeResult={result("stage-1", [northstar])}
+        activeStageId="stage-a"
+        activeResult={result("stage-a", [northstar])}
         onSelectRoot={vi.fn()}
-        onSelectStage={onSelectStage}
+        onSelectStage={vi.fn()}
         onSelectDocument={vi.fn()}
       />,
     );
-    const first = screen.getByRole("button", { name: /social media post/ });
-    expect(first).toHaveAttribute("aria-expanded", "true");
-    expect(first).toHaveAttribute("aria-current", "true");
-    expect(screen.getAllByTestId("tree-step")).toHaveLength(3);
+    // The empty descendant remains visible while an ancestor is selected.
+    expect(screen.getByRole("button", { name: /missing phrase/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /missing phrase/ })).toHaveAccessibleName(/0 docs/);
   });
 
-  it("discloses large stages behind a collapsed branch and renders bounded batches only", () => {
+  it("discloses large result sets behind a collapsed branch and renders bounded batches only", () => {
     const many = Array.from({ length: 1_205 }, (_, index) =>
       group(`doc-${index}`, `record-${index}.txt`, `bulk/record-${index}.txt`, {
         format: "txt",
@@ -254,8 +397,12 @@ describe("SearchTree", () => {
       <SearchTree
         stages={[stage("stage-big", 1, "common phrase", many.length)]}
         allCount={many.length}
-        activeIndex={0}
-        activeResult={result("stage-big", many)}
+        activeStageId="stage-big"
+        activeResult={result("stage-big", many, {
+          scopeKind: "library",
+          scopeDocumentCount: many.length,
+          removedDocumentCount: 0,
+        })}
         onSelectRoot={vi.fn()}
         onSelectStage={vi.fn()}
         onSelectDocument={vi.fn()}
@@ -277,7 +424,8 @@ describe("SearchTree", () => {
   });
 
   it("exposes full long and non-Latin labels through focusable buttons and titles", () => {
-    const longQuery = "証拠 検索 — café e\u0301 très long phrase that will certainly be truncated visually";
+    const longQuery =
+      "証拠 検索 — café e\u0301 très long phrase that will certainly be truncated visually";
     const longName = "長いファイル名_資料_検証レポート_2026_最終版.pdf";
     const longPath = "資料/調査/長いフォルダー名/長いファイル名_資料_検証レポート_2026_最終版.pdf";
     const longDoc = group("doc-long", longName, longPath);
@@ -285,8 +433,15 @@ describe("SearchTree", () => {
       <SearchTree
         stages={[stage("stage-long", 1, longQuery, 1, { matchCase: true })]}
         allCount={1}
-        activeIndex={0}
-        activeResult={result("stage-long", [longDoc])}
+        activeStageId="stage-long"
+        activeResult={result("stage-long", [longDoc], {
+          query: longQuery,
+          mode: "exact",
+          matchCase: true,
+          scopeKind: "library",
+          scopeDocumentCount: 1,
+          removedDocumentCount: 0,
+        })}
         onSelectRoot={vi.fn()}
         onSelectStage={vi.fn()}
         onSelectDocument={vi.fn()}
@@ -310,67 +465,25 @@ describe("SearchTree", () => {
     }
   });
 
-  it("marks only a newly arrived step for the signature branch transition", () => {
-    const { container, rerender } = render(
-      <SearchTree
-        stages={stages}
-        allCount={9}
-        activeIndex={2}
-        activeResult={result("stage-3", [northstar, editorial])}
-        newStepId="stage-3"
-        newStepNonce={1}
-        onSelectRoot={vi.fn()}
-        onSelectStage={vi.fn()}
-        onSelectDocument={vi.fn()}
-      />,
-    );
-    const steps = container.querySelectorAll(".tree-step");
-    expect(steps[2]).toHaveClass("is-new-step");
-    expect(steps[0]).not.toHaveClass("is-new-step");
-    expect(steps[1]).not.toHaveClass("is-new-step");
-
-    rerender(
-      <SearchTree
-        stages={stages}
-        allCount={9}
-        activeIndex={2}
-        activeResult={result("stage-3", [northstar, editorial])}
-        onSelectRoot={vi.fn()}
-        onSelectStage={vi.fn()}
-        onSelectDocument={vi.fn()}
-      />,
-    );
-    expect(container.querySelector(".is-new-step")).toBeNull();
-  });
-
-  it("supports root selection and marks the root current", () => {
+  it("marks the root current on All documents while keeping every branch visible", () => {
     const onSelectRoot = vi.fn();
-    const { rerender } = render(
+    render(
       <SearchTree
-        stages={stages}
+        stages={branchedStages}
         allCount={9}
-        activeIndex={2}
-        activeResult={result("stage-3", [northstar, editorial])}
-        onSelectRoot={onSelectRoot}
-        onSelectStage={vi.fn()}
-        onSelectDocument={vi.fn()}
-      />,
-    );
-    fireEvent.click(screen.getByRole("button", { name: /All documents/ }));
-    expect(onSelectRoot).toHaveBeenCalledTimes(1);
-
-    rerender(
-      <SearchTree
-        stages={stages}
-        allCount={9}
-        activeIndex={-1}
+        activeStageId={null}
         activeResult={null}
         onSelectRoot={onSelectRoot}
         onSelectStage={vi.fn()}
         onSelectDocument={vi.fn()}
       />,
     );
-    expect(screen.getByRole("button", { name: /All documents/ })).toHaveAttribute("aria-current", "true");
+    const root = screen.getByRole("button", { name: /All documents/ });
+    expect(root).toHaveAttribute("aria-current", "true");
+    expect(root.closest(".tree-root")).toHaveClass("is-current");
     expect(screen.getAllByTestId("tree-step")).toHaveLength(3);
+    expect(screen.queryByTestId("tree-document")).toBeNull();
+    fireEvent.click(root);
+    expect(onSelectRoot).toHaveBeenCalledTimes(1);
   });
 });

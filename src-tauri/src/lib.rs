@@ -394,6 +394,16 @@ async fn get_stage_view(
 }
 
 #[tauri::command]
+async fn set_active_stage(
+    state: State<'_, AppState>,
+    investigation_id: String,
+    stage_id: Option<String>,
+) -> Result<cluedocs_core::InvestigationDetail, String> {
+    let engine = state.engine.clone();
+    run_blocking(move || engine.set_active_stage(&investigation_id, stage_id.as_deref())).await
+}
+
+#[tauri::command]
 async fn rename_investigation(
     state: State<'_, AppState>,
     investigation_id: String,
@@ -589,9 +599,10 @@ pub fn run() {
             run_search,
             open_investigation,
             new_investigation_draft,
-            get_investigation,
-            get_stage_view,
-            rename_investigation,
+    get_investigation,
+    get_stage_view,
+    set_active_stage,
+    rename_investigation,
             delete_investigation,
             undo_last_action,
             get_block_preview,

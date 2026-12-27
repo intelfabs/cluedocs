@@ -1,4 +1,4 @@
-import type { DocumentStatus, Format, SearchMode } from "./types";
+import type { DocumentStatus, Format, SearchMode, StageRecord } from "./types";
 
 export const FORMAT_LABEL: Record<Format, string> = {
   pdf: "PDF",
@@ -88,6 +88,12 @@ export function modeLabel(mode: SearchMode, matchCase: boolean): string {
   return `${MODE_LABEL[mode]}${matchCase ? " · Match case" : ""}`;
 }
 
+export function parentStageIdOf(
+  stage: Pick<StageRecord, "parentStageId" | "scopePreviousStageId"> | null | undefined,
+): string | null {
+  return stage?.parentStageId ?? stage?.scopePreviousStageId ?? null;
+}
+
 export function errorMessage(error: unknown): string {
   if (typeof error === "string") return error;
   if (error && typeof error === "object" && "message" in error) {
@@ -107,7 +113,7 @@ export function slugify(value: string): string {
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, 40);
-  return slug || "investigation";
+  return slug || "search";
 }
 
 export function dateStamp(): string {
