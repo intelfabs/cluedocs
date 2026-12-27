@@ -82,6 +82,17 @@ type RenameTarget =
 
 const EMPTY_INDEX_STATUS: IndexStatus = { running: false, libraryId: null, lastProgress: null };
 
+/** Successful confirmations and completed index runs leave after three seconds. */
+export const SUCCESS_DISMISS_MS = 3000;
+const INFO_TOAST_MS = 4800;
+const ERROR_TOAST_MS = 9000;
+
+function toastTimeoutMs(tone: ToastMessage["tone"]): number {
+  if (tone === "success") return SUCCESS_DISMISS_MS;
+  if (tone === "error") return ERROR_TOAST_MS;
+  return INFO_TOAST_MS;
+}
+
 function progressInitial(libraryId: string): IndexProgress {
   return {
     libraryId,
@@ -137,7 +148,7 @@ function prefersReducedMotion(): boolean {
 export default function App() {
   const [booting, setBooting] = useState(true);
   const [bootError, setBootError] = useState<string | null>(null);
-  const [appVersion, setAppVersion] = useState("0.2.0");
+  const [appVersion, setAppVersion] = useState("0.2.1");
   const [pdfiumAvailable, setPdfiumAvailable] = useState(true);
   const [pdfiumMessage, setPdfiumMessage] = useState("");
   const [libraries, setLibraries] = useState<LibrarySummary[]>([]);
@@ -193,6 +204,7 @@ export default function App() {
   const evidenceOpenerRef = useRef<HTMLElement | null>(null);
   const newStepNonceRef = useRef(0);
   const toastIdRef = useRef(0);
+  const toastTimersRef = useRef(new Map<number, number>());
   const lastFinishRef = useRef<{ libraryId: string; at: number }>({ libraryId: "", at: 0 });
   const isNarrow = useMediaQuery("(max-width: 980px)");
 
@@ -226,6 +238,10 @@ export default function App() {
       if (evidenceCloseTimerRef.current !== null) {
         window.clearTimeout(evidenceCloseTimerRef.current);
       }
+      for (const handle of toastTimersRef.current.values()) {
+        window.clearTimeout(handle);
+      }
+      toastTimersRef.current.clear();
     },
     [],
   );
@@ -241,16 +257,43 @@ export default function App() {
     return () => window.clearTimeout(handle);
   }, [newStepArrival]);
 
+  const clearToastTimer = useCallback((id: number) => {
+    const handle = toastTimersRef.current.get(id);
+    if (handle !== undefined) {
+      window.clearTimeout(handle);
+      toastTimersRef.current.delete(id);
+    }
+  }, []);
+
+  const dismissToast = useCallback(
+    (id: number) => {
+      clearToastTimer(id);
+      setToasts((previous) => previous.filter((toast) => toast.id !== id));
+    },
+    [clearToastTimer],
+  );
+
   const addToast = useCallback(
     (message: string, tone: ToastMessage["tone"] = "info") => {
       const id = ++toastIdRef.current;
-      setToasts((previous) => [...previous.slice(-3), { id, message, tone }]);
-      window.setTimeout(
-        () => setToasts((previous) => previous.filter((toast) => toast.id !== id)),
-        tone === "error" ? 9000 : 4800,
-      );
+      const toast: ToastMessage = { id, message, tone };
+      setToasts((previous) => {
+        const next = [...previous.slice(-3), toast];
+        // The visible queue is capped at four; clear timers for evicted toasts.
+        for (const removed of previous) {
+          if (!next.some((item) => item.id === removed.id)) {
+            clearToastTimer(removed.id);
+          }
+        }
+        return next;
+      });
+      const handle = window.setTimeout(() => {
+        toastTimersRef.current.delete(id);
+        setToasts((previous) => previous.filter((item) => item.id !== id));
+      }, toastTimeoutMs(tone));
+      toastTimersRef.current.set(id, handle);
     },
-    [],
+    [clearToastTimer],
   );
 
   const refreshAll = useCallback(async (preserveDraft: boolean) => {
@@ -481,20 +524,11 @@ export default function App() {
 
   const handleSelectLibrary = useCallback(
     async (libraryId: string) => {
-      if (!activeLibrary || activeLibrary.library.id !== libraryId) {
-        try {
-          await api.activateLibrary(libraryId);
-        } catch (error) {
-          addToast(errorMessage(error), "error");
-          return;
-        }
-      } else {
-        try {
-          await api.newInvestigationDraft();
-        } catch (error) {
-          addToast(errorMessage(error), "error");
-          return;
-        }
+      try {
+        await api.activateLibrary(libraryId);
+      } catch (error) {
+        addToast(errorMessage(error), "error");
+        return;
       }
       setActiveInv(null);
       setStageResult(null);
@@ -512,7 +546,7 @@ export default function App() {
         addToast(errorMessage(error), "error");
       }
     },
-    [activeLibrary, refreshAll, addToast, clearEvidence],
+    [refreshAll, addToast, clearEvidence],
   );
 
   const handleSelectInvestigation = useCallback(
@@ -1232,6 +1266,30 @@ export default function App() {
       progress.libraryId === activeLibrary.library.id &&
       progressVisible,
   );
+  const displayedProgressRunning = Boolean(
+    progress &&
+      (progress.libraryId === startingIndex ||
+        (indexStatus.running && indexStatus.libraryId === progress.libraryId)),
+  );
+
+  // A completed run is dismissed three seconds after it becomes the displayed,
+  // stopped card. Only its stable completion state is tracked here, so a
+  // bootstrap refresh with a fresh progress object neither re-shows the card nor
+  // restarts its timer. Any new run changes the phase and cancels this timeout.
+  useEffect(() => {
+    if (
+      !showProgressCard ||
+      !progress ||
+      progress.phase !== "complete" ||
+      displayedProgressRunning
+    ) {
+      return;
+    }
+    const handle = window.setTimeout(() => {
+      setProgressVisible(false);
+    }, SUCCESS_DISMISS_MS);
+    return () => window.clearTimeout(handle);
+  }, [showProgressCard, progress?.phase, progress?.libraryId, displayedProgressRunning]);
   const stageIdForActions = stageResult?.stageId ?? null;
   const hasMatches = Boolean(stageResult && stageResult.matchedDocumentCount > 0);
   const recentInvestigations = useMemo(
@@ -1327,10 +1385,7 @@ export default function App() {
               {showProgressCard && progress && (
                 <IndexProgressCard
                   progress={progress}
-                  running={
-                    progress.libraryId === startingIndex ||
-                    (indexStatus.running && indexStatus.libraryId === progress.libraryId)
-                  }
+                  running={displayedProgressRunning}
                   onPause={(paused) => void handleToggleIndexPause(paused)}
                   onCancel={() => void handleCancelIndex()}
                   onDismiss={() => {
@@ -1569,7 +1624,7 @@ export default function App() {
                           type="button"
                           className="button button-quiet button-small"
                           onClick={() => void handleNewInvestigation()}
-                          title="Start a new saved search. This search tree stays in Saved searches."
+                          title="Start a new saved search. This search tree stays under its library in the sidebar."
                         >
                           <RotateCcw size={14} /> Start over
                         </button>
@@ -1807,9 +1862,7 @@ export default function App() {
 
       <ToastStack
         toasts={toasts}
-        onDismiss={(id) =>
-          setToasts((previous) => previous.filter((toast) => toast.id !== id))
-        }
+        onDismiss={dismissToast}
       />
     </div>
   );

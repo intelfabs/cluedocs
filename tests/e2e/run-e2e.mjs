@@ -233,17 +233,18 @@ try {
   assert((await page.locator("body").innerText()).includes("Search. Narrow."), "tagline is present");
   const emptySidebar = normalize(await page.locator(".sidebar").innerText());
   assert(
-    emptySidebar.includes("New Search") &&
-      emptySidebar.includes("Add Sources") &&
-      emptySidebar.includes("Saved searches") &&
+    emptySidebar.includes("Add source") &&
+      emptySidebar.indexOf("Add source") < emptySidebar.indexOf("New search") &&
+      emptySidebar.includes("Libraries") &&
+      !emptySidebar.includes("Saved searches") &&
       !/investigation/i.test(emptySidebar),
-    "sidebar uses New Search, Add Sources, and Saved searches",
+    "sidebar uses compact Add source, New search, and Libraries without a global Saved searches section",
   );
-  // The sidebar's Add Sources action still works before any library exists,
+  // The sidebar's Add source action still works before any library exists,
   // and only one AddSourcesCard is mounted while the modal is open.
-  await page.getByRole("button", { name: "Add Sources", exact: true }).click();
+  await page.getByRole("button", { name: "Add source", exact: true }).click();
   await page.waitForSelector(".modal-panel", { timeout: 5000 });
-  assert((await page.locator("#source-path").count()) === 1, "first-time Add Sources opens a modal with one live card");
+  assert((await page.locator("#source-path").count()) === 1, "first-time Add source opens a modal with one live card");
   assert(
     await page.locator(".modal-panel #source-path").isVisible(),
     "the modal's folder and path controls are usable before a library exists",
@@ -662,7 +663,7 @@ try {
   await page.waitForFunction(() => document.querySelector(".investigation-name-wrap h1")?.textContent === "Campaign wording tree");
   assert((await page.locator(".investigation-name-wrap h1").innerText()) === "Campaign wording tree", "search rename is reflected immediately");
   const renamedSidebar = normalize(await page.locator(".sidebar").innerText());
-  assert(renamedSidebar.includes("Campaign wording tree") && !/investigation/i.test(renamedSidebar), "renamed search appears in Saved searches with plain language");
+  assert(renamedSidebar.includes("Campaign wording tree") && !/investigation/i.test(renamedSidebar), "renamed search appears nested under its library with plain language");
 
   await page.locator(".composer-mode-trigger").click();
   const exactModeMenu = page.getByRole("dialog", { name: "Search mode and options" });
@@ -846,7 +847,7 @@ try {
   const savedInvestigationId = restored.activeInvestigation.id;
   await page.getByRole("button", { name: "Start over" }).click();
   await page.waitForSelector(".library-home", { timeout: 8000 });
-  assert((await page.locator(".sidebar").innerText()).includes("Campaign wording tree"), "Start over leaves the saved search available in Saved searches");
+  assert((await page.locator(".sidebar").innerText()).includes("Campaign wording tree"), "Start over leaves the saved search available under its library in the sidebar");
   const reopened = await invoke(page, "bootstrap");
   assert(reopened.activeInvestigation === null, "Start over opens a fresh draft instead of mutating the saved tree");
   // Reopen the saved search so restart/resume preserves it as active.

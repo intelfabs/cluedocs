@@ -15,7 +15,7 @@ all indexed documents
 
 Every search inside a result set reads the **full extracted content** of the documents matched by its parent search, not just the snippets or pages that matched before. A saved search is one persistent tree: searching from **All documents** adds a new root-level branch, searching inside a selected node adds a child, and existing branches are never replaced. Every search node can be reopened, edited, recomputed with its descendants, or undone.
 
-> **Status: v0.2.0 released.** Prebuilt Windows x64 downloads are available from [GitHub Releases](https://github.com/intelfabs/cluedocs/releases/tag/v0.2.0): an unsigned installer `.exe` and a portable `.zip`. Release builds are produced on GitHub Actions from the tagged commit.
+> **Status: v0.2.1 in development (not yet released).** The latest published Windows x64 downloads remain [v0.2.0](https://github.com/intelfabs/cluedocs/releases/tag/v0.2.0): an unsigned installer `.exe` and a portable `.zip`. Release builds are produced on GitHub Actions from the tagged commit and have not been published for v0.2.1.
 
 ![ClueDocs after three successive narrowing searches, using synthetic documents](docs/screenshots/04-narrowed-trail.png)
 
@@ -45,7 +45,7 @@ npm run tauri build           # release exe + Windows installer
 Local build outputs:
 
 - `target/release/cluedocs.exe`
-- `target/release/bundle/nsis/ClueDocs_0.2.0_x64-setup.exe`
+- `target/release/bundle/nsis/ClueDocs_0.2.1_x64-setup.exe`
 - `target/release/cluedocs-cli.exe`
 
 The installer is not code-signed yet. Windows SmartScreen may warn when running a locally built installer. Publishing under a trusted certificate is a future distribution task.
@@ -85,7 +85,7 @@ ClueDocs does not create a sample library, scan Desktop/Documents/home/drives, o
 - drag-and-drop for folders and supported documents;
 - an **Add sources** action that validates typed or pasted paths, chosen files, and dropped items first.
 
-The sidebar's **New Search** action opens a fresh saved-search workspace; **Add Sources** is available directly below it. Adding the first source creates a library automatically. A library is a named, persisted collection of chosen sources. Rename it from the library header or the Sources & coverage dialog.
+The sidebar leads with **Add source** and then **New search**. **New search** opens a fresh saved-search workspace; **Add source** opens the source picker or inline path entry. Clicking a library always opens that library's home, even when it is already active, and never drafts a new search. Saved searches nest beneath their library under a compact status line (`6,223 docs`, or a short waiting count when files need indexing). Each library with saved searches has its own chevron disclosure; the active library starts expanded, and switching libraries or opening a saved search elsewhere expands the newly active group automatically. Adding the first source creates a library automatically. A library is a named, persisted collection of chosen sources. Rename it from the library header or the Sources & coverage dialog.
 
 ## Quick start with synthetic fixtures
 
@@ -170,7 +170,7 @@ Anything else is listed as unsupported and never described as searched. RTF, ODT
 - A child searches every indexed block of the documents matched by its parent, regardless of format or where the parent's hits occurred. Excluded documents can never re-enter a narrowed scope. A descendant can legitimately end with zero matches and stays visible as an empty branch.
 - Selecting any node displays its results. Selecting **All documents** shows the root while every existing branch remains visible.
 - **Edit this search** recomputes that node in its original scope, keeps its node id and all descendants, recomputes descendants in parent-before-child order against their parent's updated matches, and leaves sibling branches alone. **Undo** or Ctrl+Z (when focus is not editable) restores the previous structure and results after an edit; normal branch creation is non-destructive and needs no undo.
-- **New Search** opens a fresh saved-search workspace while the previous tree stays available under **Saved searches**. **Start over** in the tree controls opens the same fresh workspace.
+- **New search** opens a fresh saved-search workspace while the previous tree stays available under its library in the sidebar. Clicking a library opens its home instead of drafting a new search. **Start over** in the tree controls opens the same fresh workspace as New search.
 - Counts are deterministic: matched documents, matched locations (blocks), and literal occurrences. Repeated hits in one page/paragraph/line count separately.
 - Mixed-format results say “documents” and “locations”. PDF-only results also say “pages”.
 
@@ -198,8 +198,8 @@ Anything else is listed as unsupported and never described as searched. RTF, ODT
 - Saved searches autosave locally as one tree per saved search. Each search node stores its durable parent link (`parentStageId`, stored in the existing `scope_previous_stage_id` column), a stable creation-order `position`, its query, mode, Match case setting, scope IDs, timestamp, counts, format breakdown, matched document IDs, and index revision. Roots have no parent; multiple roots and multiple children per parent are valid.
 - The selected node is remembered explicitly by id (`activeStageId`) and survives restarts and reopening another saved search; `null` means **All documents** is selected.
 - Edit Undo snapshots are retained (up to 20 per saved search); adding branches clears older edit snapshots so Undo can never erase a branch created afterwards.
-- The last active library and saved search reopen on later launches. New Search, rename to Search/Rename search, delete with confirmation, reopen, node selection, edit, Undo, and Start over are supported.
-- Default saved-search names use the first query and date, e.g. `social media post · Dec 27`, and can be renamed. Recent cards and sidebar metadata show the number of searches and the date rather than a single "final" branch count.
+- The last active library and saved search reopen on later launches. New search, rename to Search/Rename search, delete with confirmation, reopen, node selection, edit, Undo, and Start over are supported.
+- Default saved-search names use the first query and date, e.g. `social media post · Dec 27`, and can be renamed. Recent cards and sidebar metadata show the number of searches and the date rather than a single "final" branch count. In the sidebar, saved searches are nested directly beneath their library and grouped by durable library ID rather than display name. Child metadata shows only the search count and date; the library name is not repeated. Library and search names truncate with ellipses while retaining their full text in `title` attributes. Only the actual selected destination receives `aria-current="page"`; an open search selects its child row, while a library's home selects the library row. Its parent library may show a quieter active-context cue without selected-card styling.
 - Refresh skips unchanged files, extracts new/changed files, and removes blocks for changed or missing files before re-indexing.
 - After an index change, saved search trees are reconciled in parent-before-child order when next opened: every node keeps its id and parent link, is recomputed against the current index, and a note explains how many searches changed and the aggregate matched-document/match counts. Stale undo snapshots are cleared.
 - Missing, unplugged, renamed, or inaccessible sources stay listed with Relink… and Remove actions. Relinking and removing affect only the library, never original files.
@@ -241,9 +241,15 @@ Stored metadata includes canonical path, format, extension, byte size, modified 
 - **Ctrl+Z** undoes the last search edit when focus is not in an editable control.
 - **Esc** closes an open dialog, the export menu, or the narrow-layout search-tree drawer.
 - Dialogs use `role="dialog"`, `aria-modal`, labelled titles, focus entry, Tab trapping, and focus restoration.
-- Mode controls are a labelled radio group; checkboxes are real labels; icon buttons have accessible names; search-tree nodes, filtered document leaves, and sidebar selections use `aria-current`; expandable branches use `aria-expanded`.
+- Mode controls are a labelled radio group; checkboxes are real labels; icon buttons have accessible names; search-tree nodes, filtered document leaves, and sidebar selections use `aria-current`. Expandable branches use `aria-expanded`. Each sidebar library with saved searches has a separate disclosure button with `aria-expanded` and `aria-controls` pointing at its own list; toggling that button changes only expansion and never activates the library. Library and search selection remain separate semantic buttons, and only one destination is current at a time.
 - Format and status meanings never rely on colour alone; focus rings are visible.
 - `prefers-reduced-motion: reduce` collapses decorative transitions/animations and turns the indeterminate progress ring and activity bar static without hiding content or textual progress feedback.
+
+### Notifications
+
+- Successful confirmations auto-dismiss after 3 seconds. Informational notices remain visible for the existing 4.8 seconds, and errors remain for 9 seconds. Manual dismissal clears the associated timer; unmount clears all pending toast timers.
+- A displayed index progress card dismisses itself 3 seconds after the run reaches the stopped **complete** phase, with the **Index up to date** state shown even when some files were unreadable. Those failures remain available in Sources & coverage.
+- Preparing, scanning, indexing, finishing, paused, running, cancelled, and error states never auto-dismiss. Cancelled and error cards stay until manually dismissed. Starting another index run before the completion timeout cancels the old timer and keeps the new run's card visible. The bootstrap refresh that follows an index-finished event neither re-shows a dismissed completed card nor restarts its timer.
 
 ## Screenshots
 
@@ -299,7 +305,7 @@ docs/                   Screenshots + dependency inventory
 |---|---|---|
 | Rust unit tests (18) | `cargo test -p cluedocs-core --lib` | normalization/raw offsets, exact/prefix matching and boundaries, invalid input, encodings, Markdown headings, copy hash/collision behavior, path validation |
 | Rust integration tests (8) | `cargo test -p cluedocs-core --test integration -- --test-threads=1` | fresh empty data, synthetic mixed-format indexing, special PDF/DOCX cases, successive narrowing, persistent branching tree (multiple roots/children, deep-node global search, restart, reconciliation, edit-recompute-undo, New Search separation), exact/prefix variants, path scope, incremental refresh, copy, CSV/HTML branch exports, cancellation |
-| Frontend unit/component tests (51) | `npm test` | compact composer scope and mode popovers, global action, Match case indicator, Enter/clear, editing and cancel, busy and disabled feedback, scope accuracy, plain placeholders and helper copy; honest ETA estimator; index ring/count/pause/cancel/error states; recursive search-tree rendering/collapse/auto-expand/large-stage disclosure; folder-picker auto-add with guarded submission, cancellation, errors, and first-library flow; Sidebar actions and saved-search metadata |
+| Frontend unit/component tests (69) | `npm test` | compact composer scope and mode popovers, global action, Match case indicator, Enter/clear, editing and cancel, busy and disabled feedback, scope accuracy, plain placeholders and helper copy; honest ETA estimator; index ring/count/pause/cancel/error states; recursive search-tree rendering/collapse/auto-expand/large-stage disclosure; folder-picker auto-add with guarded submission, cancellation, errors, and first-library flow; sidebar action order, ID-based library grouping, nested search metadata, independent disclosure controls, auto-expansion, single current destination, refreshed rename/add/delete props, active-library home selection; fake-timer checks for 3-second success toasts and completed index cards, 4.8-second info and 9-second error toasts, no auto-dismiss for active/paused/cancelled/error cards, restart cancellation, manual dismissal, and unmount timer cleanup |
 | Desktop E2E | `node tests/e2e/run-e2e.mjs target/release/cluedocs.exe` | launches the real app with isolated data/WebView2 profile; empty state, sidebar actions, typed path add, indexing, nested search tree navigation, root-level branching from deep nodes and All documents, document view filter and scope isolation, embedded evidence and scroll return, 1024/1280/1440 layouts, slide-over drawer, keyboard, reduced motion, long/non-Latin labels, large-stage bounded disclosure, edit/undo, Start over, rename, no-results branch recovery, runtime copy/export commands, restart/resume, Ctrl+K, Ctrl+Z, fresh-data reset |
 | Release CI | GitHub Actions **Release Windows** workflow on `v*` tags | runs frontend and Rust core tests, builds the unsigned Windows x64 installer and portable ZIP on a clean runner, writes `SHA256SUMS.txt`, and publishes the assets to GitHub Releases |
 

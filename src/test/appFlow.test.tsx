@@ -16,6 +16,7 @@ const mocks = vi.hoisted(() => ({
   getStageView: vi.fn(),
   newInvestigationDraft: vi.fn(),
   runSearch: vi.fn(),
+  activateLibrary: vi.fn(),
 }));
 
 vi.mock("../api", () => ({
@@ -29,7 +30,7 @@ vi.mock("../api", () => ({
     runSearch: mocks.runSearch,
     renameLibrary: vi.fn(),
     deleteLibrary: vi.fn(),
-    activateLibrary: vi.fn(),
+    activateLibrary: mocks.activateLibrary,
     removeSource: vi.fn(),
     relinkSource: vi.fn(),
     listNonSearchable: vi.fn().mockResolvedValue([]),
@@ -219,7 +220,7 @@ describe("App flows", () => {
     // Before opening the modal, exactly one inline AddSourcesCard is live.
     expect(screen.getAllByLabelText(/Folder or document path/i)).toHaveLength(1);
     const sidebar = screen.getByRole("complementary", { name: "ClueDocs navigation" });
-    fireEvent.click(within(sidebar).getByRole("button", { name: "Add Sources" }));
+    fireEvent.click(within(sidebar).getByRole("button", { name: "Add source" }));
 
     const dialog = await screen.findByRole("dialog");
     // The inline editor unmounts while the modal owns the only live card.
@@ -245,7 +246,7 @@ describe("App flows", () => {
     ).toBeInTheDocument();
   });
 
-  it("New Search opens a fresh workspace while the previous tree remains in Saved searches", async () => {
+  it("New search opens a fresh workspace while the previous search stays nested in its library", async () => {
     const inv = treeInvestigation();
     const bootstrap: Bootstrap = {
       ...emptyBootstrap(),
@@ -277,7 +278,7 @@ describe("App flows", () => {
     expect(screen.getByRole("button", { name: /post/ })).toBeInTheDocument();
 
     const sidebar = screen.getByRole("complementary", { name: "ClueDocs navigation" });
-    fireEvent.click(within(sidebar).getByRole("button", { name: "New Search" }));
+    fireEvent.click(within(sidebar).getByRole("button", { name: "New search" }));
 
     await waitFor(() => expect(mocks.newInvestigationDraft).toHaveBeenCalledTimes(1));
     // The old saved search is still listed and the fresh workspace is ready.
@@ -288,6 +289,70 @@ describe("App flows", () => {
       await screen.findByText("New search", { selector: ".library-home-intro .eyebrow" }),
     ).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /speech/ })).toBeNull();
+  });
+
+  it("opens library home without drafting when the active library is clicked; only New search drafts", async () => {
+    const inv = treeInvestigation();
+    const summary = {
+      id: inv.id,
+      libraryId: inv.libraryId,
+      libraryName: inv.libraryName,
+      name: inv.name,
+      searchCount: inv.stages.length,
+      createdAt: inv.createdAt,
+      updatedAt: inv.updatedAt,
+    };
+    const withSearch: Bootstrap = {
+      ...emptyBootstrap(),
+      libraries: [{ ...library, coverage }],
+      investigations: [summary],
+      activeLibrary: { ...libraryDetail, coverage },
+      activeInvestigation: inv,
+    };
+    const libraryHome: Bootstrap = {
+      ...withSearch,
+      activeInvestigation: null,
+    };
+    mocks.bootstrap.mockResolvedValueOnce(withSearch).mockResolvedValue(libraryHome);
+    mocks.getStageView.mockResolvedValue({
+      investigation: inv,
+      stageResult: stageResult("stage-post", "post"),
+      notice: null,
+    });
+    mocks.activateLibrary.mockResolvedValue(undefined);
+    mocks.newInvestigationDraft.mockResolvedValue(undefined);
+
+    render(<App />);
+    expect(await screen.findByRole("button", { name: /speech/ })).toBeInTheDocument();
+    const sidebar = screen.getByRole("complementary", { name: "ClueDocs navigation" });
+    const activeLibraryRow = within(sidebar).getByRole("button", { name: /^First Research\b/ });
+    expect(activeLibraryRow).not.toHaveAttribute("aria-current");
+    expect(activeLibraryRow).toHaveClass("is-context");
+    expect(within(sidebar).getByRole("button", { name: /Campaign wording/ })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+
+    // Re-selecting the already-active library is still a library activation,
+    // never a request for a fresh draft.
+    fireEvent.click(activeLibraryRow);
+
+    await waitFor(() => expect(mocks.activateLibrary).toHaveBeenCalledTimes(1));
+    expect(mocks.activateLibrary).toHaveBeenCalledWith("lib-1");
+    expect(mocks.newInvestigationDraft).not.toHaveBeenCalled();
+    expect(
+      await screen.findByText("New search", { selector: ".library-home-intro .eyebrow" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /speech/ })).toBeNull();
+    expect(activeLibraryRow).toHaveAttribute("aria-current", "page");
+    // The old saved search remains listed in its library and is no longer the current page.
+    const savedSearchRow = within(sidebar).getByRole("button", { name: /^Campaign wording/ });
+    expect(savedSearchRow).toBeInTheDocument();
+    expect(savedSearchRow).not.toHaveAttribute("aria-current");
+
+    fireEvent.click(within(sidebar).getByRole("button", { name: "New search" }));
+    await waitFor(() => expect(mocks.newInvestigationDraft).toHaveBeenCalledTimes(1));
+    expect(mocks.activateLibrary).toHaveBeenCalledTimes(1);
   });
 
   it("wires the compact composer to the selected stage and runs Search entire library globally", async () => {

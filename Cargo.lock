@@ -400,7 +400,7 @@ dependencies = [
 
 [[package]]
 name = "cluedocs"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chrono",
  "cluedocs-core",
@@ -416,7 +416,7 @@ dependencies = [
 
 [[package]]
 name = "cluedocs-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "cluedocs-core",
  "serde_json",
@@ -424,7 +424,7 @@ dependencies = [
 
 [[package]]
 name = "cluedocs-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chardetng",
  "chrono",
