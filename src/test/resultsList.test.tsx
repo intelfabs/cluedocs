@@ -7,10 +7,11 @@ import {
   resultRowKey,
   type ResultRow,
 } from "../components/ResultsList";
-import type { SelectedHit } from "../components/EvidencePane";
+import { EvidencePane, type SelectedHit } from "../components/EvidencePane";
 import { projectExcerptGroups } from "../excerptGroups";
 import { RESULTS_VIEW_STORAGE_KEY } from "../resultsView";
 import type {
+  BlockPreview,
   DocumentHitGroup,
   DocumentSummary,
   Occurrence,
@@ -832,5 +833,135 @@ describe("result row models", () => {
     const allKeys = collisionRows.map(resultRowKey);
     expect(allKeys).toEqual(["group-doc-x", "location-1", "excerpt-0"]);
     expect(new Set(allKeys).size).toBe(allKeys.length);
+  });
+});
+
+describe("EvidencePane UTF-8 contract characterization", () => {
+  function evidenceFixture(rawText: string, rawStart: number, rawEnd: number) {
+    const document = makeDocument("utf8-doc", "utf8-notes.txt", {
+      format: "txt",
+      extension: "txt",
+      relativePath: "archive/utf8-notes.txt",
+    });
+    const occurrence = makeOccurrence({
+      excerptKey: 1,
+      rawStart,
+      rawEnd,
+      normalizedStart: rawStart,
+      normalizedEnd: rawEnd,
+      matchedText: "hit",
+      contextBefore: "",
+      contextAfter: "",
+    });
+    const locator = { kind: "text_lines" as const, start_line: 1, end_line: 1 };
+    const hit: SelectedHit = {
+      blockId: 88,
+      document,
+      locator,
+      locatorLabel: "Line 1",
+      heading: null,
+      occurrences: [occurrence],
+      focusStart: rawStart,
+      focusEnd: rawEnd,
+      stageId: "stage-utf8",
+      query: "hit",
+      mode: "exact",
+      matchCase: false,
+    };
+    const preview: BlockPreview = {
+      blockId: 88,
+      documentId: document.id,
+      ordinal: 1,
+      locator,
+      locatorLabel: "Line 1",
+      heading: null,
+      rawText,
+      document,
+    };
+    return { hit, preview };
+  }
+
+  function withScrollIntoView(run: () => void) {
+    const previous = HTMLElement.prototype.scrollIntoView;
+    const stub = vi.fn();
+    HTMLElement.prototype.scrollIntoView = stub;
+    try {
+      run();
+    } finally {
+      if (previous) HTMLElement.prototype.scrollIntoView = previous;
+      else delete (HTMLElement.prototype as unknown as Record<string, unknown>).scrollIntoView;
+    }
+  }
+
+  it("documents that Rust byte offsets can be dropped when they exceed JavaScript length", () => {
+    withScrollIntoView(() => {
+      // Rust emits "hit" at UTF-8 byte range [3, 6) in "é hit": "é" is two
+      // bytes, the space is byte 2, and h/i/t are bytes 3..6. JavaScript sees
+      // only five UTF-16 units, so the existing end <= raw.length filter drops
+      // the highlight even though the full raw text remains visible.
+      const raw = "é hit";
+      expect(Array.from(raw).length).toBe(5);
+      expect(new TextEncoder().encode(raw).length).toBe(6);
+      expect(new TextEncoder().encode(raw).slice(3, 6)).toEqual(
+        new TextEncoder().encode("hit"),
+      );
+      const { hit, preview } = evidenceFixture(raw, 3, 6);
+      const { container } = render(
+        <EvidencePane
+          hit={hit}
+          preview={preview}
+          loading={false}
+          error={null}
+          onClose={vi.fn()}
+          onRetry={vi.fn()}
+          onOpenOriginal={vi.fn()}
+          onOpenPdfPage={vi.fn()}
+          onCopyCitation={vi.fn()}
+        />,
+      );
+      const evidenceText = container.querySelector(".evidence-text")!;
+      expect(evidenceText.textContent).toBe(raw);
+      expect(evidenceText.querySelectorAll("mark")).toHaveLength(0);
+      expect(evidenceText.querySelector(".focus-mark")).toBeNull();
+      expect(evidenceText.querySelectorAll("span")).toHaveLength(1);
+    });
+  });
+
+  it("documents wrong-substring highlighting when a byte range fits the UTF-16 length check", () => {
+    withScrollIntoView(() => {
+      // In "é hit x" the Rust [3, 6) range still names raw bytes h/i/t, but
+      // JavaScript's length is seven, so the range passes validation and
+      // slices UTF-16 code units [3, 6), which are "it " (not "hit").
+      const raw = "é hit x";
+      expect(raw.slice(3, 6)).toBe("it ");
+      expect(new TextEncoder().encode(raw).slice(3, 6)).toEqual(
+        new TextEncoder().encode("hit"),
+      );
+      const { hit, preview } = evidenceFixture(raw, 3, 6);
+      const { container } = render(
+        <EvidencePane
+          hit={hit}
+          preview={preview}
+          loading={false}
+          error={null}
+          onClose={vi.fn()}
+          onRetry={vi.fn()}
+          onOpenOriginal={vi.fn()}
+          onOpenPdfPage={vi.fn()}
+          onCopyCitation={vi.fn()}
+        />,
+      );
+      const evidenceText = container.querySelector(".evidence-text")!;
+      expect(evidenceText.textContent).toBe(raw);
+      const mark = evidenceText.querySelector("mark.focus-mark");
+      expect(mark).not.toBeNull();
+      expect(mark?.textContent).toBe("it ");
+      expect(mark).not.toHaveTextContent("hit");
+      expect(Array.from(evidenceText.children).map((part) => part.textContent)).toEqual([
+        "é h",
+        "it ",
+        "x",
+      ]);
+    });
   });
 });

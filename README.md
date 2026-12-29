@@ -15,7 +15,7 @@ all indexed documents
 
 Every search inside a result set reads the **full extracted content** of the documents matched by its parent search, not just the snippets or pages that matched before. A saved search is one persistent tree: searching from **All documents** adds a new root-level branch, searching inside a selected node adds a child, and existing branches are never replaced. Every search node can be reopened, edited, recomputed with its descendants, or undone.
 
-> **Status: v0.2.4 in development (not yet released).** The latest published Windows x64 downloads remain [GitHub Releases v0.2.3](https://github.com/intelfabs/cluedocs/releases/tag/v0.2.3). This update adds scoped context menus, scoped branch deletion, and deterministic nearby fallback views without introducing a release or tag. Release builds are produced on GitHub Actions from a tagged commit and have not been published for v0.2.4.
+> **Status: v0.3.0 is the latest published Windows x64 release.** Download the unsigned installer `.exe` and portable `.zip` from [GitHub Releases v0.3.0](https://github.com/intelfabs/cluedocs/releases/tag/v0.3.0). This release includes the scoped workspace updates prepared for v0.2.4 and the first verified search, stage-view, indexing-context, and folder-preview performance work. Release builds are produced on GitHub Actions from the tagged commit.
 
 ![ClueDocs after three successive narrowing searches, using synthetic documents](docs/screenshots/04-narrowed-trail.png)
 
@@ -45,26 +45,26 @@ npm run tauri build           # release exe + Windows installer
 Local build outputs:
 
 - `target/release/cluedocs.exe`
-- `target/release/bundle/nsis/ClueDocs_0.2.4_x64-setup.exe`
+- `target/release/bundle/nsis/ClueDocs_0.3.0_x64-setup.exe`
 - `target/release/cluedocs-cli.exe`
 
 The installer is not code-signed yet. Windows SmartScreen may warn when running a locally built installer. Publishing under a trusted certificate is a future distribution task.
 
 ### Release packages
 
-GitHub Releases for v0.2.3 provide two Windows x64 downloads:
+GitHub Releases for v0.3.0 provide two Windows x64 downloads:
 
-- `ClueDocs_0.2.3_x64-setup.exe` — unsigned NSIS installer.
-- `ClueDocs_0.2.3_x64-portable.zip` — extract anywhere and run `ClueDocs.exe`; portable data is kept in `ClueDocsData` beside the executable, with PDFium and licence notices included.
+- `ClueDocs_0.3.0_x64-setup.exe` — unsigned NSIS installer.
+- `ClueDocs_0.3.0_x64-portable.zip` — extract anywhere and run `ClueDocs.exe`; portable data is kept in `ClueDocsData` beside the executable, with PDFium and licence notices included.
 
-Both require Windows 10/11 x64 and the Microsoft Edge WebView2 Runtime. Release notes are kept in [`docs/releases/v0.2.3.md`](docs/releases/v0.2.3.md).
+Both require Windows 10/11 x64 and the Microsoft Edge WebView2 Runtime. Release notes are kept in [`docs/releases/v0.3.0.md`](docs/releases/v0.3.0.md).
 
 Release builds are automated by the **Release Windows** GitHub Actions workflow ([`.github/workflows/release-windows.yml`](.github/workflows/release-windows.yml)). Pushing a `v*` tag runs the frontend and Rust core tests on a clean `windows-latest` runner, builds the Tauri app and NSIS installer, packages the portable ZIP and `SHA256SUMS.txt`, and publishes all three files to the GitHub Release for that tag.
 
 To reproduce the release assets locally after `npm run tauri build`:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-release.ps1 -Version 0.2.3
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-release.ps1 -Version 0.3.0
 ```
 
 For an isolated development run:
@@ -307,16 +307,16 @@ docs/                   Screenshots + dependency inventory
 
 | Suite | Command | Coverage |
 |---|---|---|
-| Rust unit tests (26) | `cargo test -p cluedocs-core --lib` | normalization/raw offsets, canonical excerpt identity and highlight ranges (including Unicode lowercase expansion), exact/prefix matching and boundaries, invalid input, encodings, Markdown headings, copy hash/collision behavior, path validation, and branch fallback selection (parent, preceding/following root, missing-parent roots, cyclic links) |
-| Rust integration tests (23) | `cargo test -p cluedocs-core --test integration -- --test-threads=1` | fresh empty data, synthetic mixed-format indexing, special PDF/DOCX cases, successive narrowing, persistent branching tree, exact/prefix variants, excerpt grouping, path scope, incremental refresh, copy, CSV/HTML exports, cancellation, branch-subtree deletion and fallback results, undo clearing, root-view last-branch removal, and same-library saved-search fallback |
-| Frontend unit/component tests (116) | `npm test` | existing composer, sidebar, search-tree, indexing, notifications, and utility coverage plus grouped-excerpt projection, scoped context-menu targeting/predicates/clamping/focus, tree descendant logic, branch and saved-search deletion dialogs, response transitions, and API-error resync |
+| Rust unit tests (41) | `cargo test -p cluedocs-core --lib` | normalization/raw offsets, canonical excerpt identity and highlight ranges (including Unicode lowercase expansion), Unicode whitespace and context-extraction boundaries, exact/prefix matching and boundaries, invalid input, encodings, Markdown headings, copy hash/collision behavior, path validation, stage-view cache accounting and stale-fill protection, and branch fallback selection (parent, preceding/following root, missing-parent roots, cyclic links) |
+| Rust integration tests (40) | `cargo test -p cluedocs-core --test integration -- --test-threads=1` | fresh empty data, synthetic mixed-format indexing, special PDF/DOCX cases, successive narrowing, persistent branching tree, exact/prefix variants, excerpt grouping, path scope, incremental refresh, copy, CSV/HTML exports, cancellation, branch-subtree deletion and fallback results, undo clearing, root-view last-branch removal, same-library saved-search fallback, fixed-ID excerpt-key order, snapshot clone identity, refresh/relink and export reference comparisons, scope-first narrowing, and warmed stage-view caching |
+| Frontend unit/component tests (122) | `npm test` | existing composer, sidebar, search-tree, indexing, notifications, and utility coverage plus grouped-excerpt projection, scoped context-menu targeting/predicates/clamping/focus, tree descendant logic, branch and saved-search deletion dialogs, response transitions, API-error resync, preview stale-reply/race handling, and evidence-pane UTF-8 baseline characterization |
 | Grouped-results desktop E2E | `node tests/e2e/run-grouped-results-e2e.mjs target/release/cluedocs.exe` | real WebView2 profile: grouped single-hit default, four-copy duplicate card with four independent evidence sources, punctuation near matches, scoped filtering, persisted **By document** choice across restart, and a 95-document mixed set with 1-, 5-, and 30-source cards |
 | Desktop E2E | `node tests/e2e/run-e2e.mjs target/release/cluedocs.exe` | launches the real app with isolated data/WebView2 profile; empty state, sidebar actions, typed path add, indexing, nested search tree navigation, root-level branching from deep nodes and All documents, document view filter and scope isolation, embedded evidence and scroll return, 1024/1280/1440 layouts, slide-over drawer, keyboard, reduced motion, long/non-Latin labels, large-stage bounded disclosure, edit/undo, Start over, rename, no-results branch recovery, runtime copy/export commands, restart/resume, Ctrl+K, Ctrl+Z, fresh-data reset |
 | Scoped deletion desktop E2E | `node tests/e2e/run-delete-e2e.mjs target/release/cluedocs.exe` | real Tauri/WebView2 run with isolated data: tree right-click targeting, leaf/subtree confirmation, active-branch parent replacement with real results, no home/loading flash, inactive sibling preservation, last-branch-to-library-home path, saved-search inactive/active fallback, header trash, narrow drawer and viewport-edge clamping, ancestor-scroll dismissal, keyboard opening/focus restoration |
 | Native WebView2 menu check | `node tests/e2e/run-native-menu-e2e.mjs target/release/cluedocs.exe` | real Windows pointer input and native popup window detection: native editing menu appears only in composer/path/rename inputs and its Paste item is invoked through UI Automation; branch, background, results, sidebar, document-leaf, toolbar, checkbox, and disabled surfaces show no native popup |
 | Release CI | GitHub Actions **Release Windows** workflow on `v*` tags | runs frontend and Rust core tests, builds the unsigned Windows x64 installer and portable ZIP on a clean runner, writes `SHA256SUMS.txt`, and publishes the assets to GitHub Releases |
 
-The v0.2.4 build passed 116 frontend tests, 26 Rust unit tests, 23 Rust integration tests, the existing desktop and grouped-results E2E suites, plus the scoped-deletion and native WebView2 checks against the real Tauri executable. The deletion browser pass verified right-click targeting, leaf/subtree confirmation, parent/root/saved-search fallback results without a home or loading flash, inactive-row preservation, last-branch-to-home only, narrow-drawer and viewport-edge menu clamping, ancestor-scroll dismissal, and keyboard focus restoration. The native WebView2 pass drove the real Windows pointer and a visible msedgewebview2 editing popup, invoked **Paste** through UI Automation only in composer/path/rename inputs, and confirmed no native popup appears on branches or other non-editable surfaces. The E2E harnesses use isolated `CLUEDOCS_DATA_DIR` profiles. The GitHub Actions release workflow covers the frontend tests, Rust core tests, production build, installer, portable ZIP, checksums, and GitHub Release publication when a `v*` tag is pushed.
+The v0.3.0 build passed 122 frontend tests across 15 files, 41 Rust unit tests, and 40 Rust integration tests, plus real-WebView2 desktop checks for typed-path preview, indexed search, exports, restart/resume, and concurrent status responsiveness. The release keeps four verified performance changes: scope-first narrowed SQL, bounded deterministic stage-view reuse, bounded context extraction, and off-thread folder preview scanning. Paired benchmarks on the Windows test host measured **+14.916%** for exact narrowed queries at 3,620 files, **+26.060%** for warm alternating stage views at 1,220 files, **+93.717%** on the 2,048-hit long-block stress case (**+43.185%** on dense queries at 3,620 files), and **+97.325%** for concurrent status round trips during folder preview (78.5 ms → 2.1 ms). These are per-row paired measurements against the immediately preceding accepted build, not a cumulative guarantee; other candidate optimizations that missed their thresholds or guardrails were reverted and are not shipped. The E2E harnesses use isolated `CLUEDOCS_DATA_DIR` profiles. The GitHub Actions release workflow covers the frontend tests, Rust core tests, production build, installer, portable ZIP, checksums, and GitHub Release publication when a `v*` tag is pushed.
 
 ### Synthetic benchmark
 

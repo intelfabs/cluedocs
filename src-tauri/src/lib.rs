@@ -156,12 +156,13 @@ async fn bootstrap(state: State<'_, AppState>) -> Result<Bootstrap, String> {
 }
 
 #[tauri::command]
-fn preview_sources(
+async fn preview_sources(
     state: State<'_, AppState>,
     paths: Vec<String>,
     include_subfolders: bool,
-) -> PreviewSourcesResponse {
-    state.engine.preview_sources(&paths, include_subfolders)
+) -> Result<PreviewSourcesResponse, String> {
+    let engine = state.engine.clone();
+    run_blocking(move || Ok(engine.preview_sources(&paths, include_subfolders))).await
 }
 
 #[tauri::command]

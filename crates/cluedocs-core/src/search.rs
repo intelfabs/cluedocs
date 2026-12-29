@@ -299,4 +299,357 @@ mod tests {
         let hits = cpp_query.find_in_block(raw, &normalize_for_search(raw));
         assert_eq!(hits.len(), 2);
     }
+
+    fn assert_block_contract(
+        query: &CompiledQuery,
+        raw: &str,
+        stored_normalized: &str,
+        hits: &[BlockMatch],
+    ) {
+        let normalized = if query.match_case {
+            normalize_cased(raw)
+        } else {
+            stored_normalized.to_string()
+        };
+        let mapped = normalize_with_map(raw, !query.match_case);
+        if !query.match_case {
+            assert_eq!(normalized, mapped.text);
+        }
+        let mut previous_end = 0;
+        for (index, hit) in hits.iter().enumerate() {
+            assert!(hit.raw_start < hit.raw_end);
+            assert!(hit.raw_end <= raw.len());
+            assert!(raw.is_char_boundary(hit.raw_start));
+            assert!(raw.is_char_boundary(hit.raw_end));
+            assert!(hit.raw_start >= previous_end, "raw hit {index} overlaps its predecessor");
+            previous_end = hit.raw_end;
+
+            assert!(hit.normalized_start < hit.normalized_end);
+            assert!(hit.normalized_end <= normalized.len());
+            assert!(normalized.is_char_boundary(hit.normalized_start));
+            assert!(normalized.is_char_boundary(hit.normalized_end));
+            assert_eq!(hit.normalized_start, hit.normalized_start.min(mapped.map.len()));
+            assert_eq!(mapped.map[hit.normalized_start].0, hit.raw_start);
+            assert_eq!(mapped.map[hit.normalized_end - 1].1, hit.raw_end);
+
+            let raw_slice = &raw[hit.raw_start..hit.raw_end];
+            assert_eq!(crate::normalize::collapse_ws(raw_slice), hit.matched_text);
+            let normalized_slice = &normalized[hit.normalized_start..hit.normalized_end];
+            match query.mode {
+                SearchMode::Exact => assert_eq!(normalized_slice, query.needle),
+                SearchMode::Prefix => {
+                    assert!(normalized_slice.starts_with(&query.needle));
+                    assert!(normalized_slice.chars().all(is_word_char));
+                }
+            }
+            let (before, matched, after) = build_context(raw, hit.raw_start, hit.raw_end, 72, 96);
+            assert_eq!(hit.context_before, before);
+            assert_eq!(hit.matched_text, matched);
+            assert_eq!(hit.context_after, after);
+        }
+    }
+
+    #[test]
+    fn exact_matching_handles_case_modes_unicode_whitespace_and_edge_punctuation() {
+        let raw = "A Social\tMedia\u{00A0}POST. Then social\n\u{2003}media\u{3000}post and social media posts. Social Media Post.";
+        let stored = normalize_for_search(raw);
+        let folded = q("social media post", SearchMode::Exact, false);
+        let hits = folded.find_in_block(raw, &stored);
+        assert_block_contract(&folded, raw, &stored, &hits);
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[0].matched_text, "Social Media POST");
+        assert_eq!(
+            &raw[hits[0].raw_start..hits[0].raw_end],
+            "Social\tMedia\u{00A0}POST"
+        );
+        assert_eq!(
+            &raw[hits[1].raw_start..hits[1].raw_end],
+            "social\n\u{2003}media\u{3000}post"
+        );
+        assert_eq!(hits[2].matched_text, "Social Media Post");
+
+        let cased = q("Social Media Post", SearchMode::Exact, true);
+        let cased_hits = cased.find_in_block(raw, &stored);
+        assert_block_contract(&cased, raw, &stored, &cased_hits);
+        assert_eq!(cased_hits.len(), 1);
+        assert_eq!(cased_hits[0].matched_text, "Social Media Post");
+        assert_eq!(
+            &raw[cased_hits[0].raw_start..cased_hits[0].raw_end],
+            "Social Media Post"
+        );
+        let wrong_case = q("SOCIAL MEDIA POST", SearchMode::Exact, true);
+        assert!(wrong_case.find_in_block(raw, &stored).is_empty());
+
+        let raw = "alpha alpha_beta beta_alpha _alpha alpha__ (alpha), alpha.";
+        let stored = normalize_for_search(raw);
+        let alpha = q("alpha", SearchMode::Exact, false);
+        let alpha_hits = alpha.find_in_block(raw, &stored);
+        assert_block_contract(&alpha, raw, &stored, &alpha_hits);
+        assert_eq!(alpha_hits.len(), 3);
+        let slices: Vec<_> = alpha_hits
+            .iter()
+            .map(|hit| &raw[hit.raw_start..hit.raw_end])
+            .collect();
+        assert_eq!(slices, ["alpha", "alpha", "alpha"]);
+        assert_eq!(alpha_hits[0].raw_start, 0);
+        assert_eq!(alpha_hits[1].raw_start, raw.find("(alpha)").unwrap() + 1);
+        assert_eq!(alpha_hits[2].raw_start, raw.rfind("alpha.").unwrap());
+
+        let underscore = q("_", SearchMode::Exact, false);
+        let underscore_hits = underscore.find_in_block(raw, &stored);
+        assert_block_contract(&underscore, raw, &stored, &underscore_hits);
+        assert!(underscore_hits.is_empty(), "underscore alone is embedded in word tokens");
+        let raw = "_ _alpha alpha_ __";
+        let stored = normalize_for_search(raw);
+        let hits = underscore.find_in_block(raw, &stored);
+        assert_block_contract(&underscore, raw, &stored, &hits);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(&raw[hits[0].raw_start..hits[0].raw_end], "_");
+
+        let raw = "See (draft), then (draft). Not (drafted). C++ and C+++ and AC++.";
+        let stored = normalize_for_search(raw);
+        let draft = q("(draft)", SearchMode::Exact, false);
+        let draft_hits = draft.find_in_block(raw, &stored);
+        assert_block_contract(&draft, raw, &stored, &draft_hits);
+        assert_eq!(draft_hits.len(), 2);
+        let cpp = q("C++", SearchMode::Exact, false);
+        let cpp_hits = cpp.find_in_block(raw, &stored);
+        assert_block_contract(&cpp, raw, &stored, &cpp_hits);
+        let cpp_slices: Vec<_> = cpp_hits
+            .iter()
+            .map(|hit| &raw[hit.raw_start..hit.raw_end])
+            .collect();
+        assert_eq!(cpp_slices, ["C++", "C++"]);
+        assert_eq!(cpp_hits[1].raw_start, raw.find("C+++").unwrap());
+    }
+
+    #[test]
+    fn prefix_matching_respects_whole_tokens_underscores_and_case() {
+        let raw = "invite invites invited invité invitation invitee reinvite invisible INVITE alpha_beta alpha _alpha";
+        let stored = normalize_for_search(raw);
+        let folded = q("invit*", SearchMode::Prefix, false);
+        let hits = folded.find_in_block(raw, &stored);
+        assert_block_contract(&folded, raw, &stored, &hits);
+        let words: Vec<_> = hits.iter().map(|hit| &raw[hit.raw_start..hit.raw_end]).collect();
+        assert_eq!(
+            words,
+            [
+                "invite",
+                "invites",
+                "invited",
+                "invité",
+                "invitation",
+                "invitee",
+                "INVITE"
+            ]
+        );
+        let cased = q("INVIT*", SearchMode::Prefix, true);
+        let cased_hits = cased.find_in_block(raw, &stored);
+        assert_block_contract(&cased, raw, &stored, &cased_hits);
+        assert_eq!(cased_hits.len(), 1);
+        assert_eq!(
+            &raw[cased_hits[0].raw_start..cased_hits[0].raw_end],
+            "INVITE"
+        );
+
+        let alpha = q("alpha*", SearchMode::Prefix, false);
+        let alpha_hits = alpha.find_in_block(raw, &stored);
+        assert_block_contract(&alpha, raw, &stored, &alpha_hits);
+        let alpha_words: Vec<_> = alpha_hits
+            .iter()
+            .map(|hit| &raw[hit.raw_start..hit.raw_end])
+            .collect();
+        assert_eq!(alpha_words, ["alpha_beta", "alpha"]);
+        let leading_underscore = q("_a*", SearchMode::Prefix, false);
+        let underscore_hits = leading_underscore.find_in_block(raw, &stored);
+        assert_block_contract(&leading_underscore, raw, &stored, &underscore_hits);
+        assert_eq!(underscore_hits.len(), 1);
+        assert_eq!(
+            &raw[underscore_hits[0].raw_start..underscore_hits[0].raw_end],
+            "_alpha"
+        );
+    }
+
+    #[test]
+    fn unicode_combining_marks_emoji_and_lowercase_expansion_keep_utf8_spans() {
+        let raw = "éhit é hit 😀hit hit_ hit. cafe\u{0301} café İSTANBUL i\u{0307}stanbul İ";
+        let stored = normalize_for_search(raw);
+        let hit = q("hit", SearchMode::Exact, false);
+        let hits = hit.find_in_block(raw, &stored);
+        assert_block_contract(&hit, raw, &stored, &hits);
+        let hit_slices: Vec<_> = hits
+            .iter()
+            .map(|item| &raw[item.raw_start..item.raw_end])
+            .collect();
+        assert_eq!(hit_slices, ["hit", "hit", "hit"]);
+        assert_eq!(&raw[..hits[0].raw_start], "éhit é ");
+        assert_eq!(&raw[..hits[1].raw_start], "éhit é hit 😀");
+        assert_eq!(&raw[..hits[2].raw_start], "éhit é hit 😀hit hit_ ");
+
+        let emoji_phrase = q("😀hit", SearchMode::Exact, false);
+        let emoji_hits = emoji_phrase.find_in_block(raw, &stored);
+        assert_block_contract(&emoji_phrase, raw, &stored, &emoji_hits);
+        assert_eq!(emoji_hits.len(), 1);
+        assert_eq!(
+            &raw[emoji_hits[0].raw_start..emoji_hits[0].raw_end],
+            "😀hit"
+        );
+
+        // Composed and decomposed spellings are distinct even though both have
+        // the same visible meaning. No normalization silently merges them.
+        let composed = q("café", SearchMode::Exact, false);
+        let composed_hits = composed.find_in_block(raw, &stored);
+        assert_block_contract(&composed, raw, &stored, &composed_hits);
+        assert_eq!(composed_hits.len(), 1);
+        assert_eq!(
+            &raw[composed_hits[0].raw_start..composed_hits[0].raw_end],
+            "café"
+        );
+        let decomposed = q("cafe\u{0301}", SearchMode::Exact, false);
+        let decomposed_hits = decomposed.find_in_block(raw, &stored);
+        assert_block_contract(&decomposed, raw, &stored, &decomposed_hits);
+        assert_eq!(decomposed_hits.len(), 1);
+        assert_eq!(
+            &raw[decomposed_hits[0].raw_start..decomposed_hits[0].raw_end],
+            "cafe\u{0301}"
+        );
+
+        // U+0130 expands to three normalized UTF-8 bytes. Every expanded byte
+        // maps back to the same raw character, and the raw slice stays intact.
+        let dotted = q("İ", SearchMode::Exact, false);
+        let dotted_hits = dotted.find_in_block(raw, &stored);
+        assert_block_contract(&dotted, raw, &stored, &dotted_hits);
+        assert_eq!(dotted_hits.len(), 3);
+        assert_eq!(dotted_hits[0].raw_end - dotted_hits[0].raw_start, 'İ'.len_utf8());
+        assert_eq!(dotted_hits[1].raw_end - dotted_hits[1].raw_start, "i\u{0307}".len());
+        assert_eq!(dotted_hits[2].raw_end - dotted_hits[2].raw_start, 'İ'.len_utf8());
+        for hit in &dotted_hits {
+            assert_eq!(hit.normalized_end - hit.normalized_start, "i\u{0307}".len());
+        }
+        assert_eq!(&raw[dotted_hits[0].raw_start..dotted_hits[0].raw_end], "İ");
+        assert_eq!(&raw[dotted_hits[1].raw_start..dotted_hits[1].raw_end], "i\u{0307}");
+        assert_eq!(&raw[dotted_hits[2].raw_start..dotted_hits[2].raw_end], "İ");
+
+        let cased_dotted = q("İ", SearchMode::Exact, true);
+        let cased_hits = cased_dotted.find_in_block(raw, &stored);
+        assert_block_contract(&cased_dotted, raw, &stored, &cased_hits);
+        assert_eq!(cased_hits.len(), 1, "Match case only matches the standalone raw İ");
+        assert_eq!(&raw[cased_hits[0].raw_start..cased_hits[0].raw_end], "İ");
+
+        // Adjacent expanded characters stay separate, non-overlapping hits.
+        let adjacent = "İİ";
+        let adjacent_stored = normalize_for_search(adjacent);
+        let adjacent_hits = dotted.find_in_block(adjacent, &adjacent_stored);
+        assert_block_contract(&dotted, adjacent, &adjacent_stored, &adjacent_hits);
+        assert_eq!(adjacent_hits.len(), 2);
+        assert_eq!(
+            (&adjacent_hits[0].raw_start, &adjacent_hits[0].raw_end),
+            (&0, &'İ'.len_utf8())
+        );
+        assert_eq!(
+            (&adjacent_hits[1].raw_start, &adjacent_hits[1].raw_end),
+            (&'İ'.len_utf8(), &adjacent.len())
+        );
+    }
+
+    #[test]
+    fn repeated_hits_are_non_overlapping_and_resume_after_rejected_candidates() {
+        let raw = "aaaa banana aa aa ana ana";
+        let stored = normalize_for_search(raw);
+        let aa = q("aa", SearchMode::Exact, false);
+        let aa_hits = aa.find_in_block(raw, &stored);
+        assert_block_contract(&aa, raw, &stored, &aa_hits);
+        assert_eq!(aa_hits.len(), 2);
+        assert_eq!(
+            aa_hits
+                .iter()
+                .map(|hit| &raw[hit.raw_start..hit.raw_end])
+                .collect::<Vec<_>>(),
+            ["aa", "aa"]
+        );
+        assert_eq!(
+            (aa_hits[0].raw_start, aa_hits[0].raw_end),
+            (raw.find(" aa aa").unwrap() + 1, raw.find(" aa aa").unwrap() + 3)
+        );
+        assert_eq!(
+            (aa_hits[1].raw_start, aa_hits[1].raw_end),
+            (raw.rfind("aa").unwrap(), raw.rfind("aa").unwrap() + 2)
+        );
+
+        let ana = q("ana", SearchMode::Exact, false);
+        let ana_hits = ana.find_in_block(raw, &stored);
+        assert_block_contract(&ana, raw, &stored, &ana_hits);
+        assert_eq!(
+            ana_hits.len(),
+            2,
+            "ana inside banana is rejected at word boundaries; standalone ana still matches"
+        );
+        assert_eq!(
+            ana_hits
+                .iter()
+                .map(|hit| &raw[hit.raw_start..hit.raw_end])
+                .collect::<Vec<_>>(),
+            ["ana", "ana"]
+        );
+
+        let raw = "+++";
+        let stored = normalize_for_search(raw);
+        let plus = q("++", SearchMode::Exact, false);
+        let hits = plus.find_in_block(raw, &stored);
+        assert_block_contract(&plus, raw, &stored, &hits);
+        assert_eq!(hits.len(), 1);
+        assert_eq!((hits[0].raw_start, hits[0].raw_end), (0, 2));
+    }
+
+    #[test]
+    fn query_validation_covers_length_boundaries_bad_prefixes_and_whitespace() {
+        for (query, mode, fragment) in [
+            ("", SearchMode::Exact, "Enter a word or phrase"),
+            (" \t\n\u{3000}", SearchMode::Exact, "Enter a word or phrase"),
+            ("two words", SearchMode::Prefix, "takes one word or prefix"),
+            ("*", SearchMode::Prefix, "after the word family"),
+            ("   **  ", SearchMode::Prefix, "after the word family"),
+            ("in*vit", SearchMode::Prefix, "only at the end"),
+            ("C++", SearchMode::Prefix, "letters and numbers only"),
+            ("(draft)", SearchMode::Prefix, "letters and numbers only"),
+        ] {
+            let error = CompiledQuery::compile(query, mode, false).unwrap_err();
+            assert!(
+                matches!(&error, ClueDocsError::InvalidQuery(message) if message.contains(fragment)),
+                "query {query:?} in {mode:?} produced {error}"
+            );
+        }
+
+        assert_eq!(
+            CompiledQuery::compile(&"a".repeat(512), SearchMode::Exact, false)
+                .unwrap()
+                .needle,
+            "a".repeat(512)
+        );
+        let too_long = "a".repeat(513);
+        assert!(
+            matches!(
+                CompiledQuery::compile(&too_long, SearchMode::Exact, false),
+                Err(ClueDocsError::InvalidQuery(message)) if message.contains("longer than 512")
+            )
+        );
+        // Surrounding whitespace does not count toward the exact-phrase cap.
+        let padded = format!("  {}  ", "a".repeat(512));
+        assert!(CompiledQuery::compile(&padded, SearchMode::Exact, true).is_ok());
+
+        assert!(CompiledQuery::compile(&"a".repeat(64), SearchMode::Prefix, false).is_ok());
+        let too_long_prefix = "a".repeat(65);
+        assert!(
+            matches!(
+                CompiledQuery::compile(&too_long_prefix, SearchMode::Prefix, false),
+                Err(ClueDocsError::InvalidQuery(message)) if message.contains("letters and numbers only")
+            )
+        );
+        // Valid prefix punctuation is limited to the trailing star: underscore
+        // and trailing stars are accepted, internal stars are not.
+        assert!(CompiledQuery::compile("_a***", SearchMode::Prefix, false).is_ok());
+        assert!(CompiledQuery::compile("two words", SearchMode::Prefix, false).is_err());
+        assert!(CompiledQuery::compile("(draft)", SearchMode::Exact, true).is_ok());
+        assert!(CompiledQuery::compile("C++", SearchMode::Exact, true).is_ok());
+    }
 }

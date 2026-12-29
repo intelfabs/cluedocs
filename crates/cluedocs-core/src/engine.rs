@@ -4,6 +4,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use chrono::Datelike;
@@ -30,6 +31,30 @@ use crate::store::{
 };
 
 const LOG_LIMIT_BYTES: u64 = 512 * 1024;
+const STAGE_VIEW_CACHE_MAX_ENTRIES: usize = 2;
+const STAGE_VIEW_CACHE_MAX_ENTRY_BYTES: usize = 600 * 1024;
+const STAGE_VIEW_CACHE_MAX_TOTAL_BYTES: usize = 720 * 1024;
+
+#[cfg(test)]
+static P2_STALE_FILL_HOOK: Mutex<Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>> =
+    Mutex::new(None);
+
+#[cfg(test)]
+fn p2_stale_fill_checkpoint() {
+    if let Some((entered, release)) = P2_STALE_FILL_HOOK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+    {
+        entered.send(()).expect("stale-fill entered signal");
+        release.recv().expect("stale-fill release signal");
+    }
+}
+
+fn stage_view_fill_checkpoint() {
+    #[cfg(test)]
+    p2_stale_fill_checkpoint();
+}
 
 fn default_pdfium_path() -> Option<PathBuf> {
     if let Ok(value) = std::env::var("CLUEDOCS_PDFIUM_PATH") {
@@ -108,6 +133,172 @@ pub struct Engine {
     data_dir: PathBuf,
     db: Db,
     extractors: ExtractorRegistry,
+    stage_view_cache: Mutex<StageViewCache>,
+}
+
+#[derive(PartialEq, Eq)]
+struct StageViewCacheKey {
+    library_id: String,
+    stage_id: String,
+    investigation_id: String,
+    query: String,
+    mode: SearchMode,
+    match_case: bool,
+    scope_kind: ScopeKind,
+    parent_stage_id: Option<String>,
+    scope_document_ids: Vec<String>,
+    scope_document_count: u32,
+    indexed_document_ids: Vec<String>,
+}
+
+impl StageViewCacheKey {
+    fn from_stage(
+        library_id: &str,
+        stage: &StageRow,
+        indexed_document_ids: Vec<String>,
+    ) -> Self {
+        Self {
+            library_id: library_id.to_string(),
+            stage_id: stage.id.clone(),
+            investigation_id: stage.investigation_id.clone(),
+            query: stage.query.clone(),
+            mode: stage.mode,
+            match_case: stage.match_case,
+            scope_kind: stage.scope_kind,
+            parent_stage_id: stage.parent_stage_id.clone(),
+            scope_document_ids: stage.scope_document_ids.clone(),
+            scope_document_count: stage.scope_document_count,
+            indexed_document_ids,
+        }
+    }
+}
+
+struct StageViewCacheEntry {
+    key: StageViewCacheKey,
+    result: StageResult,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct StageViewCache {
+    conn: Option<rusqlite::Connection>,
+    data_version: Option<i64>,
+    entries: Vec<StageViewCacheEntry>,
+    total_bytes: usize,
+}
+
+fn stage_view_data_version(conn: &rusqlite::Connection) -> Result<i64> {
+    Ok(conn.query_row("PRAGMA data_version", [], |row| row.get(0))?)
+}
+
+fn string_vec_retained_bytes(values: &Vec<String>) -> usize {
+    values.capacity() * std::mem::size_of::<String>()
+        + values
+            .iter()
+            .map(|value| value.capacity())
+            .sum::<usize>()
+}
+
+fn stage_view_cache_key_bytes(key: &StageViewCacheKey) -> usize {
+    std::mem::size_of::<StageViewCacheKey>()
+        + key.library_id.capacity()
+        + key.stage_id.capacity()
+        + key.investigation_id.capacity()
+        + key.query.capacity()
+        + key
+            .parent_stage_id
+            .as_ref()
+            .map_or(0, |value| value.capacity())
+        + string_vec_retained_bytes(&key.scope_document_ids)
+        + string_vec_retained_bytes(&key.indexed_document_ids)
+}
+
+fn stage_result_retained_bytes(result: &StageResult) -> usize {
+    let mut bytes = std::mem::size_of::<StageResult>()
+        + result.stage_id.capacity()
+        + result.investigation_id.capacity()
+        + result.query.capacity()
+        + result.format_breakdown.capacity() * std::mem::size_of::<FormatCount>()
+        + result.groups.capacity() * std::mem::size_of::<DocumentHitGroup>();
+    for group in &result.groups {
+        let document = &group.document;
+        bytes += document.id.capacity()
+            + document.library_id.capacity()
+            + document.source_id.capacity()
+            + document.path.capacity()
+            + document.relative_path.capacity()
+            + document.display_name.capacity()
+            + document.extension.capacity()
+            + document
+                .modified_iso
+                .as_ref()
+                .map_or(0, |value| value.capacity())
+            + document
+                .status_detail
+                .as_ref()
+                .map_or(0, |value| value.capacity())
+            + document
+                .extracted_at
+                .as_ref()
+                .map_or(0, |value| value.capacity())
+            + document
+                .indexed_at
+                .as_ref()
+                .map_or(0, |value| value.capacity());
+        bytes += group.locations.capacity() * std::mem::size_of::<LocationHitGroup>();
+        for location in &group.locations {
+            bytes += location.locator_label.capacity();
+            bytes += location
+                .heading
+                .as_ref()
+                .map_or(0, |value| value.capacity());
+            bytes += location.occurrences.capacity() * std::mem::size_of::<Occurrence>();
+            for occurrence in &location.occurrences {
+                bytes += occurrence.matched_text.capacity()
+                    + occurrence.context_before.capacity()
+                    + occurrence.context_after.capacity();
+            }
+        }
+    }
+    bytes
+}
+
+fn stage_view_cache_entry_bytes(key: &StageViewCacheKey, result: &StageResult) -> usize {
+    stage_view_cache_key_bytes(key) + stage_result_retained_bytes(result)
+}
+
+fn store_stage_view_cache_entry(
+    entries: &mut Vec<StageViewCacheEntry>,
+    total_bytes: &mut usize,
+    key: StageViewCacheKey,
+    result: StageResult,
+) {
+    let bytes = stage_view_cache_entry_bytes(&key, &result);
+    if bytes > STAGE_VIEW_CACHE_MAX_ENTRY_BYTES || bytes > STAGE_VIEW_CACHE_MAX_TOTAL_BYTES {
+        return;
+    }
+    let mut index = 0;
+    while index < entries.len() {
+        if entries[index].key == key {
+            let removed = entries.remove(index);
+            *total_bytes = total_bytes.saturating_sub(removed.bytes);
+        } else {
+            index += 1;
+        }
+    }
+    while entries.len() >= STAGE_VIEW_CACHE_MAX_ENTRIES {
+        let removed = entries.remove(0);
+        *total_bytes = total_bytes.saturating_sub(removed.bytes);
+    }
+    if total_bytes.saturating_add(bytes) > STAGE_VIEW_CACHE_MAX_TOTAL_BYTES {
+        return;
+    }
+    *total_bytes += bytes;
+    entries.push(StageViewCacheEntry {
+        key,
+        result,
+        bytes,
+    });
 }
 
 impl Engine {
@@ -124,6 +315,7 @@ impl Engine {
             data_dir,
             db,
             extractors,
+            stage_view_cache: Mutex::new(StageViewCache::default()),
         })
     }
 
@@ -2040,7 +2232,7 @@ impl Engine {
         stage.scope_document_count = scope_ids.len() as u32;
 
         conn.execute_batch(
-            "CREATE TEMP TABLE IF NOT EXISTS scope_ids (id TEXT PRIMARY KEY);
+            "CREATE TEMP TABLE IF NOT EXISTS scope_ids (id TEXT PRIMARY KEY) WITHOUT ROWID;
              DELETE FROM scope_ids;",
         )?;
         {
@@ -2068,9 +2260,9 @@ impl Engine {
             let mut statement = conn.prepare(
                 "SELECT b.id, b.document_id, b.ordinal, b.locator_json, b.locator_label,
                         b.heading, b.raw_text, b.normalized_text
-                 FROM blocks b
-                 INNER JOIN scope_ids s ON s.id = b.document_id
-                 ORDER BY b.document_id ASC, b.ordinal ASC",
+                 FROM scope_ids s
+                 CROSS JOIN blocks b ON b.document_id = s.id
+                 ORDER BY s.id COLLATE BINARY ASC, b.ordinal ASC",
             )?;
             let mut rows = statement.query([])?;
             while let Some(row) = rows.next()? {
@@ -2646,26 +2838,115 @@ impl Engine {
     }
 
     pub fn get_stage_view(&self, stage_id: &str) -> Result<StageViewResponse> {
-        let mut conn = self.db.conn()?;
-        let original = get_stage(&conn, stage_id)?;
-        let library_id = store::investigation_library_id(&conn, &original.investigation_id)?;
-        let reconcile_note = {
-            let (_, note) = self.reconcile_investigation_conn(&mut conn, &original.investigation_id)?;
-            note
-        };
-        let stage = get_stage(&conn, stage_id)?;
-        store::set_investigation_active_stage(
-            &conn,
-            &original.investigation_id,
-            Some(stage_id),
-        )?;
-        let investigation = get_investigation_detail(&conn, &original.investigation_id)?;
-        let (_, stage_result) = self.compute_stage(&mut conn, &library_id, stage.clone())?;
-        Ok(StageViewResponse {
-            investigation,
-            stage_result,
-            notice: reconcile_note,
-        })
+        let mut guard = self
+            .stage_view_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.conn.is_none() {
+            guard.conn = Some(self.db.conn()?);
+        }
+        let StageViewCache {
+            conn: conn_slot,
+            data_version,
+            entries,
+            total_bytes,
+        } = &mut *guard;
+        let conn = conn_slot
+            .as_mut()
+            .ok_or_else(|| ClueDocsError::message("Stage view cache connection is unavailable."))?;
+        let mut allow_hit = true;
+        loop {
+            let start_version = stage_view_data_version(conn)?;
+            if *data_version != Some(start_version) {
+                entries.clear();
+                *total_bytes = 0;
+                *data_version = Some(start_version);
+            }
+
+            let original = get_stage(conn, stage_id)?;
+            let library_id = store::investigation_library_id(conn, &original.investigation_id)?;
+            let reconcile_note = {
+                let (_, note) =
+                    self.reconcile_investigation_conn(conn, &original.investigation_id)?;
+                note
+            };
+            if reconcile_note.is_some() {
+                entries.clear();
+                *total_bytes = 0;
+            }
+            let current_version = stage_view_data_version(conn)?;
+            if current_version != start_version {
+                entries.clear();
+                *total_bytes = 0;
+                *data_version = Some(current_version);
+                allow_hit = false;
+            }
+
+            let stage = get_stage(conn, stage_id)?;
+            let indexed_document_ids = list_indexed_document_ids(conn, &library_id)?;
+            let key = StageViewCacheKey::from_stage(&library_id, &stage, indexed_document_ids);
+
+            if allow_hit && reconcile_note.is_none() {
+                if let Some(index) = entries.iter().position(|entry| entry.key == key) {
+                    store::set_investigation_active_stage(
+                        conn,
+                        &original.investigation_id,
+                        Some(stage_id),
+                    )?;
+                    let investigation =
+                        get_investigation_detail(conn, &original.investigation_id)?;
+                    let end_version = stage_view_data_version(conn)?;
+                    if end_version == current_version && *data_version == Some(current_version) {
+                        let stage_result = entries[index].result.clone();
+                        return Ok(StageViewResponse {
+                            investigation,
+                            stage_result,
+                            notice: reconcile_note,
+                        });
+                    }
+                    entries.clear();
+                    *total_bytes = 0;
+                    *data_version = Some(end_version);
+                    allow_hit = false;
+                    continue;
+                }
+            }
+
+            store::set_investigation_active_stage(
+                conn,
+                &original.investigation_id,
+                Some(stage_id),
+            )?;
+            let investigation = get_investigation_detail(conn, &original.investigation_id)?;
+            let (_, stage_result) = self.compute_stage(conn, &library_id, stage)?;
+            stage_view_fill_checkpoint();
+            let end_version = stage_view_data_version(conn)?;
+            if end_version != current_version {
+                entries.clear();
+                *total_bytes = 0;
+                *data_version = Some(end_version);
+                return Ok(StageViewResponse {
+                    investigation,
+                    stage_result,
+                    notice: reconcile_note,
+                });
+            }
+            *data_version = Some(current_version);
+            if allow_hit && reconcile_note.is_none() {
+                let bytes = stage_view_cache_entry_bytes(&key, &stage_result);
+                if bytes <= STAGE_VIEW_CACHE_MAX_ENTRY_BYTES
+                    && bytes <= STAGE_VIEW_CACHE_MAX_TOTAL_BYTES
+                {
+                    let cached_result = stage_result.clone();
+                    store_stage_view_cache_entry(entries, total_bytes, key, cached_result);
+                }
+            }
+            return Ok(StageViewResponse {
+                investigation,
+                stage_result,
+                notice: reconcile_note,
+            });
+        }
     }
 
     pub fn get_block_preview(&self, block_id: i64) -> Result<BlockPreview> {
@@ -2862,5 +3143,290 @@ mod tests {
 
         let self_parent = vec![stage("before", 1, None), stage("self", 2, Some("self"))];
         assert_eq!(fallback(&self_parent, "self").as_deref(), Some("before"));
+    }
+
+    fn p2_dummy_result(stage_id: &str, query_capacity: usize) -> StageResult {
+        StageResult {
+            stage_id: stage_id.to_string(),
+            investigation_id: "inv-1".to_string(),
+            query: String::with_capacity(query_capacity),
+            mode: SearchMode::Exact,
+            match_case: false,
+            scope_kind: ScopeKind::Library,
+            scope_document_count: 0,
+            matched_document_count: 0,
+            matched_location_count: 0,
+            total_occurrences: 0,
+            removed_document_count: 0,
+            format_breakdown: Vec::new(),
+            groups: Vec::new(),
+        }
+    }
+
+    fn p2_dummy_key(stage_id: &str) -> StageViewCacheKey {
+        StageViewCacheKey::from_stage(
+            "lib-1",
+            &stage(stage_id, 1, None),
+            vec!["doc-1".to_string()],
+        )
+    }
+
+    #[test]
+    fn stage_view_cache_accounts_bytes_and_bypasses_or_evicts_by_registered_limits() {
+        let mut entries = Vec::new();
+        let mut total_bytes = 0usize;
+
+        let oversized = p2_dummy_result("oversized", 700 * 1024);
+        let oversized_key = p2_dummy_key("oversized");
+        let oversized_bytes = stage_view_cache_entry_bytes(&oversized_key, &oversized);
+        assert!(oversized_bytes > STAGE_VIEW_CACHE_MAX_ENTRY_BYTES);
+        store_stage_view_cache_entry(
+            &mut entries,
+            &mut total_bytes,
+            oversized_key,
+            oversized,
+        );
+        assert!(entries.is_empty());
+        assert_eq!(total_bytes, 0);
+
+        let first = p2_dummy_result("first", 500 * 1024);
+        let first_key = p2_dummy_key("first");
+        let first_bytes = stage_view_cache_entry_bytes(&first_key, &first);
+        assert!(first_bytes > 500 * 1024);
+        assert!(first_bytes <= STAGE_VIEW_CACHE_MAX_ENTRY_BYTES);
+        store_stage_view_cache_entry(&mut entries, &mut total_bytes, first_key, first);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(total_bytes, first_bytes);
+        assert_eq!(entries[0].bytes, first_bytes);
+
+        let too_big_total = p2_dummy_result("too-big-total", 300 * 1024);
+        let too_big_total_key = p2_dummy_key("too-big-total");
+        let second_bytes = stage_view_cache_entry_bytes(&too_big_total_key, &too_big_total);
+        assert!(second_bytes <= STAGE_VIEW_CACHE_MAX_ENTRY_BYTES);
+        assert!(first_bytes + second_bytes > STAGE_VIEW_CACHE_MAX_TOTAL_BYTES);
+        store_stage_view_cache_entry(
+            &mut entries,
+            &mut total_bytes,
+            too_big_total_key,
+            too_big_total,
+        );
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].key.stage_id, "first");
+        assert_eq!(total_bytes, first_bytes);
+
+        let second = p2_dummy_result("second", 64);
+        let second_key = p2_dummy_key("second");
+        let second_bytes = stage_view_cache_entry_bytes(&second_key, &second);
+        store_stage_view_cache_entry(&mut entries, &mut total_bytes, second_key, second);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].key.stage_id, "first");
+        assert_eq!(entries[1].key.stage_id, "second");
+        assert_eq!(total_bytes, first_bytes + second_bytes);
+
+        let third = p2_dummy_result("third", 64);
+        let third_key = p2_dummy_key("third");
+        let third_bytes = stage_view_cache_entry_bytes(&third_key, &third);
+        assert!(second_bytes + third_bytes <= STAGE_VIEW_CACHE_MAX_TOTAL_BYTES);
+        store_stage_view_cache_entry(&mut entries, &mut total_bytes, third_key, third);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].key.stage_id, "second");
+        assert_eq!(entries[1].key.stage_id, "third");
+        assert_eq!(total_bytes, second_bytes + third_bytes);
+        assert_eq!(total_bytes, entries.iter().map(|entry| entry.bytes).sum::<usize>());
+    }
+
+    fn p2_unit_fixture() -> (tempfile::TempDir, tempfile::TempDir, Engine, String) {
+        let data = tempfile::TempDir::new().unwrap();
+        let corpus = tempfile::TempDir::new().unwrap();
+        let docs = corpus.path().join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::write(docs.join("a.txt"), "alpha beta gamma alpha\n").unwrap();
+        std::fs::write(docs.join("b.txt"), "alpha gamma\n").unwrap();
+        std::fs::write(docs.join("c.txt"), "beta gamma\n").unwrap();
+        let engine = Engine::open(
+            data.path(),
+            Some(Path::new("__p2_unit_intentionally_absent_pdfium__.dll")),
+        )
+        .unwrap();
+        let added = engine
+            .add_sources(
+                None,
+                Some("P2 Unit Fixture"),
+                &[docs.to_string_lossy().to_string()],
+                true,
+            )
+            .unwrap();
+        let library_id = added.library.id.clone();
+        let cancel = AtomicBool::new(false);
+        let pause = AtomicBool::new(false);
+        engine
+            .refresh_library(&library_id, &cancel, &pause, |_| {})
+            .unwrap();
+        (data, corpus, engine, library_id)
+    }
+
+    fn p2_search_stage(
+        engine: &Engine,
+        library_id: &str,
+        investigation_id: Option<&str>,
+        query: &str,
+    ) -> SearchRunResponse {
+        engine
+            .run_search(&SearchRequest {
+                investigation_id: investigation_id.map(str::to_string),
+                library_id: library_id.to_string(),
+                query: query.to_string(),
+                mode: SearchMode::Exact,
+                match_case: false,
+                target: SearchTarget::Global,
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn stage_view_cache_hits_survive_selection_writes_and_evict_oldest_entry() {
+        let (_data, _corpus, engine, library_id) = p2_unit_fixture();
+        let first = p2_search_stage(&engine, &library_id, None, "alpha");
+        let investigation_id = first.investigation.id.clone();
+        let stage1 = first.active_stage_id.clone();
+        let stage2 = p2_search_stage(&engine, &library_id, Some(&investigation_id), "beta")
+            .active_stage_id;
+        let stage3 = p2_search_stage(&engine, &library_id, Some(&investigation_id), "gamma")
+            .active_stage_id;
+
+        let view1 = engine.get_stage_view(&stage1).unwrap();
+        let real_total = view1.stage_result.total_occurrences;
+        assert_eq!(real_total, 3);
+        {
+            let mut cache = engine
+                .stage_view_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert_eq!(cache.entries.len(), 1);
+            assert_eq!(cache.entries[0].key.stage_id, stage1);
+            assert_eq!(cache.total_bytes, cache.entries[0].bytes);
+            assert!(cache.entries[0].bytes <= STAGE_VIEW_CACHE_MAX_ENTRY_BYTES);
+            assert!(cache.total_bytes <= STAGE_VIEW_CACHE_MAX_TOTAL_BYTES);
+            // Mutate only the test-owned cached copy to prove a later call uses the hit path.
+            cache.entries[0].result.total_occurrences = 999;
+        }
+        let before_hit_updated_at = view1.investigation.updated_at.clone();
+        let hit1 = engine.get_stage_view(&stage1).unwrap();
+        assert_eq!(hit1.stage_result.total_occurrences, 999);
+        assert_eq!(hit1.investigation.updated_at, before_hit_updated_at);
+        assert_eq!(hit1.investigation.active_stage_id.as_deref(), Some(stage1.as_str()));
+
+        let view2 = engine.get_stage_view(&stage2).unwrap();
+        assert_eq!(view2.stage_result.total_occurrences, 2);
+        assert_eq!(view2.investigation.active_stage_id.as_deref(), Some(stage2.as_str()));
+        {
+            let cache = engine
+                .stage_view_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert_eq!(cache.entries.len(), 2);
+            assert_eq!(cache.entries[0].key.stage_id, stage1);
+            assert_eq!(cache.entries[1].key.stage_id, stage2);
+        }
+        // The selection write for stage2 used the cache connection and must not invalidate stage1.
+        assert_eq!(engine.get_stage_view(&stage1).unwrap().stage_result.total_occurrences, 999);
+
+        let view3 = engine.get_stage_view(&stage3).unwrap();
+        assert_eq!(view3.stage_result.total_occurrences, 3);
+        {
+            let cache = engine
+                .stage_view_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let keys: Vec<&str> = cache.entries.iter().map(|entry| entry.key.stage_id.as_str()).collect();
+            assert_eq!(keys, vec![stage2.as_str(), stage3.as_str()]);
+            assert_eq!(cache.total_bytes, cache.entries.iter().map(|entry| entry.bytes).sum::<usize>());
+        }
+        let recomputed_stage1 = engine.get_stage_view(&stage1).unwrap();
+        assert_eq!(recomputed_stage1.stage_result.total_occurrences, real_total);
+    }
+
+    #[test]
+    fn stale_fill_is_not_repopulated_and_second_engine_commit_invalidates() {
+        let (data, _corpus, engine, library_id) = p2_unit_fixture();
+        let first = p2_search_stage(&engine, &library_id, None, "alpha");
+        let investigation_id = first.investigation.id.clone();
+        let stage_id = first.active_stage_id.clone();
+        let data_path = data.path().to_path_buf();
+
+        let (entered_tx, entered_rx) = mpsc::sync_channel(0);
+        let (release_tx, release_rx) = mpsc::sync_channel(0);
+        *P2_STALE_FILL_HOOK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((entered_tx, release_rx));
+        let thread_stage = stage_id.clone();
+        let handle = std::thread::spawn(move || {
+            let result = engine.get_stage_view(&thread_stage);
+            (engine, result)
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("fill reached post-compute checkpoint");
+
+        let second_engine = Engine::open(
+            &data_path,
+            Some(Path::new("__p2_unit_intentionally_absent_pdfium__.dll")),
+        )
+        .unwrap();
+        second_engine
+            .run_search(&SearchRequest {
+                investigation_id: Some(investigation_id.clone()),
+                library_id: library_id.clone(),
+                query: "gamma".to_string(),
+                mode: SearchMode::Exact,
+                match_case: false,
+                target: SearchTarget::Edit {
+                    stage_id: stage_id.clone(),
+                },
+            })
+            .unwrap();
+        release_tx.send(()).unwrap();
+        let (engine, stale_result) = handle.join().unwrap();
+        let stale_view = stale_result.unwrap();
+        assert_eq!(stale_view.stage_result.query, "alpha");
+        {
+            let cache = engine
+                .stage_view_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert!(cache.entries.is_empty(), "stale fill must not repopulate after invalidation");
+            assert_eq!(cache.total_bytes, 0);
+        }
+        let fresh_view = engine.get_stage_view(&stage_id).unwrap();
+        let control_view = second_engine.get_stage_view(&stage_id).unwrap();
+        assert_eq!(fresh_view.stage_result.query, "gamma");
+        assert_eq!(
+            serde_json::to_value(&fresh_view.stage_result).unwrap(),
+            serde_json::to_value(&control_view.stage_result).unwrap()
+        );
+        {
+            let mut cache = engine
+                .stage_view_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert_eq!(cache.entries.len(), 1);
+            cache.entries[0].result.query = "tampered".to_string();
+            cache.entries[0].result.total_occurrences = 777;
+        }
+        second_engine
+            .run_search(&SearchRequest {
+                investigation_id: Some(investigation_id),
+                library_id,
+                query: "beta".to_string(),
+                mode: SearchMode::Exact,
+                match_case: false,
+                target: SearchTarget::Edit {
+                    stage_id: stage_id.clone(),
+                },
+            })
+            .unwrap();
+        let after_second_write = engine.get_stage_view(&stage_id).unwrap();
+        assert_eq!(after_second_write.stage_result.query, "beta");
+        assert_eq!(after_second_write.stage_result.total_occurrences, 2);
     }
 }

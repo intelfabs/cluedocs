@@ -296,4 +296,129 @@ describe("AddSourcesCard folder picker auto-add", () => {
     expect(mocks.addSources).not.toHaveBeenCalled();
     expect(onAdded).not.toHaveBeenCalled();
   });
+
+  it("ignores a slower earlier preview and adds only from the current preview", async () => {
+    const slowOld = deferred<PreviewSourcesResponse>();
+    mocks.previewSources.mockImplementation((paths: string[]) =>
+      paths[0] === "C:\\Docs\\Old"
+        ? slowOld.promise
+        : Promise.resolve(previewResponse(paths, "folder")),
+    );
+    const onAdded = vi.fn();
+    render(<AddSourcesCard libraryId="lib-1" onAdded={onAdded} />);
+    const input = screen.getByLabelText(/Folder or document path/i);
+
+    fireEvent.change(input, { target: { value: "C:\\Docs\\Old" } });
+    await waitFor(() => expect(mocks.previewSources).toHaveBeenCalledTimes(1));
+    fireEvent.change(input, { target: { value: "C:\\Docs\\New" } });
+    await waitFor(() => expect(mocks.previewSources).toHaveBeenCalledTimes(2));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /Add sources/i })).toBeEnabled(),
+    );
+
+    await act(async () => {
+      slowOld.resolve(previewResponse(["C:\\Docs\\Old"], "folder"));
+      await slowOld.promise;
+    });
+
+    expect(screen.getByText("C:\\Docs\\New")).toBeTruthy();
+    expect(screen.queryByText("C:\\Docs\\Old")).toBeNull();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /Add sources/i }));
+    });
+    await waitFor(() => expect(mocks.addSources).toHaveBeenCalledTimes(1));
+    expect(mocks.addSources).toHaveBeenCalledWith({
+      libraryId: "lib-1",
+      libraryName: null,
+      paths: ["C:\\Docs\\New"],
+      includeSubfolders: true,
+    });
+  });
+
+  it("keeps the latest toggle request current when an older reply resolves", async () => {
+    const first = deferred<PreviewSourcesResponse>();
+    const second = deferred<PreviewSourcesResponse>();
+    const calls: Array<{ paths: string[]; includeSubfolders: boolean }> = [];
+    mocks.previewSources.mockImplementation(
+      (paths: string[], includeSubfolders: boolean) => {
+        calls.push({ paths, includeSubfolders });
+        return calls.length === 1 ? first.promise : second.promise;
+      },
+    );
+    render(<AddSourcesCard libraryId="lib-1" onAdded={vi.fn()} />);
+    const input = screen.getByLabelText(/Folder or document path/i);
+
+    fireEvent.change(input, { target: { value: "C:\\Docs\\Toggle" } });
+    await waitFor(() => expect(calls).toHaveLength(1));
+    expect(calls[0].includeSubfolders).toBe(true);
+
+    fireEvent.click(screen.getByRole("checkbox", { name: /Include subfolders/i }));
+    await waitFor(() => expect(calls).toHaveLength(2));
+    expect(calls[1].includeSubfolders).toBe(false);
+
+    await act(async () => {
+      first.resolve(previewResponse(["C:\\Docs\\Toggle"], "folder"));
+      await first.promise;
+    });
+    expect(screen.getByRole("button", { name: /Add sources/i })).toBeDisabled();
+    expect(screen.queryByText(/Top-level files only/)).toBeNull();
+
+    await act(async () => {
+      second.resolve(previewResponse(["C:\\Docs\\Toggle"], "folder"));
+      await second.promise;
+    });
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /Add sources/i })).toBeEnabled(),
+    );
+    expect(screen.getByText(/Top-level files only/)).toBeTruthy();
+  });
+
+  it("ignores an old reply after the path is cleared or the card unmounts", async () => {
+    const cleared = deferred<PreviewSourcesResponse>();
+    const unmounted = deferred<PreviewSourcesResponse>();
+    let call = 0;
+    mocks.previewSources.mockImplementation(() => {
+      call += 1;
+      return call === 1 ? cleared.promise : unmounted.promise;
+    });
+    const onAdded = vi.fn();
+    const { unmount } = render(<AddSourcesCard libraryId="lib-1" onAdded={onAdded} />);
+    const input = screen.getByLabelText(/Folder or document path/i);
+
+    fireEvent.change(input, { target: { value: "C:\\Docs\\Cleared" } });
+    await waitFor(() => expect(mocks.previewSources).toHaveBeenCalledTimes(1));
+    fireEvent.change(input, { target: { value: "" } });
+    await act(async () => {
+      cleared.resolve(previewResponse(["C:\\Docs\\Cleared"], "folder"));
+      await cleared.promise;
+    });
+    expect(screen.getByRole("button", { name: /Add sources/i })).toBeDisabled();
+    expect(screen.queryByText("C:\\Docs\\Cleared")).toBeNull();
+
+    fireEvent.change(input, { target: { value: "C:\\Docs\\Unmounted" } });
+    await waitFor(() => expect(mocks.previewSources).toHaveBeenCalledTimes(2));
+    unmount();
+    await act(async () => {
+      unmounted.resolve(previewResponse(["C:\\Docs\\Unmounted"], "folder"));
+      await unmounted.promise;
+    });
+    expect(mocks.addSources).not.toHaveBeenCalled();
+    expect(onAdded).not.toHaveBeenCalled();
+  });
+
+  it("coalesces a burst of typed paths into one preview for the latest path", async () => {
+    render(<AddSourcesCard libraryId="lib-1" onAdded={vi.fn()} />);
+    const input = screen.getByLabelText(/Folder or document path/i);
+
+    fireEvent.change(input, { target: { value: "C:\\Docs\\A" } });
+    fireEvent.change(input, { target: { value: "C:\\Docs\\AB" } });
+    fireEvent.change(input, { target: { value: "C:\\Docs\\ABC" } });
+
+    await waitFor(() => expect(mocks.previewSources).toHaveBeenCalledTimes(1));
+    expect(mocks.previewSources).toHaveBeenCalledWith(["C:\\Docs\\ABC"], true);
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /Add sources/i })).toBeEnabled(),
+    );
+    expect(screen.getByText("C:\\Docs\\ABC")).toBeTruthy();
+  });
 });
