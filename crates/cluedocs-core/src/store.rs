@@ -1291,6 +1291,135 @@ pub fn list_document_path_keys(conn: &Connection, library_id: &str) -> Result<Ve
     Ok(rows)
 }
 
+/// Library ids in the same order as [`list_libraries`], without computing each
+/// library's source count, coverage or last-indexed timestamp. Preview-only:
+/// the preview needs id membership only.
+pub fn list_library_ids(conn: &Connection) -> Result<Vec<String>> {
+    let mut statement =
+        conn.prepare("SELECT id FROM libraries ORDER BY updated_at DESC, name COLLATE NOCASE")?;
+    let ids = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(ids)
+}
+
+/// Existence check with the same `NotFound` contract as [`get_library_summary`],
+/// without its source-count, coverage and indexed-time aggregates. Preview-only.
+pub fn require_library_exists(conn: &Connection, library_id: &str) -> Result<()> {
+    let found: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM libraries WHERE id = ?1",
+            [library_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match found {
+        Some(_) => Ok(()),
+        None => Err(ClueDocsError::NotFound),
+    }
+}
+
+/// `path_key`s of the sources already registered in one library, derived from
+/// the stored source paths with the same `path_key` function used everywhere
+/// else. Preview-only: the preview needs only the keys, not full `Source` rows.
+pub fn list_source_path_keys(conn: &Connection, library_id: &str) -> Result<Vec<String>> {
+    let mut statement = conn.prepare("SELECT path FROM sources WHERE library_id = ?1")?;
+    let paths = statement
+        .query_map([library_id], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(paths
+        .iter()
+        .map(|path| crate::pathing::path_key(path))
+        .collect())
+}
+
+/// Preview-only membership probe: which of `keys` are already documents of
+/// `library_id`. Answers exactly the same membership question as intersecting
+/// [`list_document_path_keys`] with `keys`, but resolves each candidate through
+/// the existing `UNIQUE(library_id, path_key)` index in bounded chunks instead
+/// of loading every document key of the library. Read-only.
+pub fn list_document_path_keys_among(
+    conn: &Connection,
+    library_id: &str,
+    keys: &[String],
+) -> Result<Vec<String>> {
+    // Keep bound parameters well under the classic SQLite limit of 999.
+    const CHUNK: usize = 900;
+    let mut found: Vec<String> = Vec::new();
+    for chunk in keys.chunks(CHUNK) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT path_key FROM documents WHERE library_id = ?1 AND path_key IN ({placeholders})"
+        );
+        let mut statement = conn.prepare(&sql)?;
+        let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 1);
+        let library: &str = library_id;
+        params.push(&library);
+        for key in chunk {
+            params.push(key);
+        }
+        let rows = statement
+            .query_map(params.as_slice(), |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        found.extend(rows);
+    }
+    Ok(found)
+}
+
+/// Preview-only overlap probe: existing documents whose `path_key` is one of
+/// `keys`, in the existing libraries `library_ids` other than the excluded one.
+/// Returns exactly the rows [`list_document_overlap_rows`] would return for
+/// those keys (that function is filtered by the same keys and library set by
+/// the preview), in the same deterministic `(library_id, id)` order, but reads
+/// only the candidate keys through the existing `UNIQUE(library_id, path_key)`
+/// index instead of every document row in every other library. Read-only.
+pub fn list_document_overlap_rows_among(
+    conn: &Connection,
+    excluded_library_id: Option<&str>,
+    library_ids: &[String],
+    keys: &[String],
+) -> Result<Vec<DocumentOverlapRow>> {
+    const CHUNK: usize = 900;
+    let mut rows: Vec<DocumentOverlapRow> = Vec::new();
+    if keys.is_empty() {
+        return Ok(rows);
+    }
+    for library_id in library_ids {
+        if excluded_library_id == Some(library_id.as_str()) {
+            continue;
+        }
+        for chunk in keys.chunks(CHUNK) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT id, library_id, path_key, display_name, status
+                 FROM documents WHERE library_id = ?1 AND path_key IN ({placeholders})
+                 ORDER BY id ASC"
+            );
+            let mut statement = conn.prepare(&sql)?;
+            let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 1);
+            let library: &str = library_id.as_str();
+            params.push(&library);
+            for key in chunk {
+                params.push(key);
+            }
+            let found = statement
+                .query_map(params.as_slice(), overlap_row_from_db)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows.extend(found);
+        }
+    }
+    // Same global order as `list_document_overlap_rows`: `ORDER BY library_id
+    // ASC, id ASC`. Both columns are TEXT with the default BINARY collation,
+    // and Rust's `String` ordering is bytewise, so this merge is equivalent.
+    // (`id` is the primary key, so the order is total.)
+    rows.sort_by(|a, b| {
+        a.library_id
+            .cmp(&b.library_id)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    Ok(rows)
+}
+
 pub fn list_document_ids_by_status(conn: &Connection, library_id: &str, status: DocumentStatus) -> Result<Vec<String>> {
     let mut statement = conn.prepare(
         "SELECT id FROM documents WHERE library_id = ?1 AND status = ?2 ORDER BY relative_path COLLATE NOCASE",

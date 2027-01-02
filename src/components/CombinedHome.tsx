@@ -82,7 +82,7 @@ export function CombinedHome({
             <p>
               {waiting > 0
                 ? "Refresh All libraries to build the local index for their text. Nothing leaves this computer."
-                : "Add sources to a library, then refresh. Each library stays separate and searchable on its own."}
+                : "Add files or folders to a library, then refresh. Each library stays separate and searchable on its own."}
             </p>
           </div>
           {waiting > 0 ? (
@@ -98,11 +98,12 @@ export function CombinedHome({
           ) : (
             <button
               type="button"
-              className="button button-secondary"
+              className="button button-primary"
               onClick={onAddSources}
               disabled={busy}
+              title="Add files or folders to a library"
             >
-              Add sources
+              Add files or folders
             </button>
           )}
         </div>
@@ -111,7 +112,7 @@ export function CombinedHome({
       {waiting > 0 && searchable > 0 && (
         <div className="callout callout-soft">
           <span className="callout-icon" aria-hidden="true">
-            <Clock3 size={19} />
+            <Clock3 size={20} />
           </span>
           <div>
             <strong>
@@ -142,15 +143,6 @@ export function CombinedHome({
           <span className="eyebrow">At a glance</span>
           <h3>{plural(searchable, "document")} ready to search</h3>
         </div>
-        <button
-          type="button"
-          className="button button-secondary button-small"
-          onClick={onRefreshAll}
-          disabled={busy || refreshing}
-        >
-          <RefreshCw size={14} className={refreshing ? "spin" : undefined} aria-hidden="true" />
-          {refreshing ? "Refreshing…" : "Refresh All libraries"}
-        </button>
       </div>
 
       <div className="combined-glance-grid">
@@ -202,7 +194,7 @@ export function CombinedHome({
 
       {overview.pathFallbackDocuments > 0 && (
         <p className="combined-path-fallback" data-testid="combined-path-fallback">
-          <TriangleAlert size={14} aria-hidden="true" />{" "}
+          <TriangleAlert size={16} aria-hidden="true" />{" "}
           {plural(overview.pathFallbackDocuments, "document")} matched by resolved path only because
           a reliable file identity was unavailable. A hard link or filesystem alias may therefore
           appear as more than one document.
@@ -266,7 +258,7 @@ export function CombinedHome({
               <span className="eyebrow">Saved under All libraries</span>
               <h3>Continue a recent search</h3>
             </div>
-            <FolderClock size={18} aria-hidden="true" />
+            <FolderClock size={16} aria-hidden="true" />
           </div>
           <div className="recent-grid">
             {recent.map((item) => (
@@ -323,7 +315,7 @@ export function CombinedHome({
       )}
 
       <p className="combined-home-note">
-        <Layers3 size={14} aria-hidden="true" /> All libraries is a live scope over the current
+        <Layers3 size={16} aria-hidden="true" /> All libraries is a live scope over the current
         libraries, not a library of its own. Manage sources in each library; the combined scope
         follows membership, renames and removals automatically.
       </p>

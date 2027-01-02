@@ -707,6 +707,7 @@ fn make_scanned(
     relative_path: String,
     display_name: String,
     explicit_file: bool,
+    probe_physical_identity: bool,
 ) -> ScannedFile {
     let extension = extension_of(path);
     let format = Format::from_extension(&extension);
@@ -734,7 +735,14 @@ fn make_scanned(
 
     ScannedFile {
         path_key: path_key(&resolved),
-        physical_file_key: physical_file_key(path, metadata),
+        // Preview-only scans never read `physical_file_key`; they skip the
+        // per-file volume/file-id probe (which opens the file) and keep every
+        // other field identical. add_sources/refresh_library always pass true.
+        physical_file_key: if probe_physical_identity {
+            physical_file_key(path, metadata)
+        } else {
+            None
+        },
         path: resolved,
         relative_path,
         display_name,
@@ -764,12 +772,37 @@ fn join_relative(prefix: &str, relative: &Path) -> String {
 }
 
 /// Enumerates only the chosen folder (and its descendants when explicitly
-/// requested). It never follows reparse-point directories and never opens
-/// candidate files, so previews stay cheap and cloud placeholders stay cold.
+/// requested) and probes each file's physical identity. Reparse-point
+/// directories are never followed. `add_sources` and `refresh_library` use
+/// this full scan.
 pub fn scan_folder(
     folder: &Path,
     display_prefix: &str,
     include_subfolders: bool,
+) -> Result<ScanResult> {
+    scan_folder_inner(folder, display_prefix, include_subfolders, true)
+}
+
+/// Preview-only variant of [`scan_folder`]: identical discovery, ordering,
+/// metadata checks, warnings, supported/unsupported classification, path keys
+/// and sizes, but it does not probe the physical file identity of each entry.
+/// The preview response never reads `physical_file_key`, while `add_sources`
+/// and `refresh_library` keep using `scan_folder`, so stored identities and
+/// indexing semantics are unchanged. Skipping the probe also avoids opening
+/// each candidate file while the user is only previewing a folder.
+pub fn scan_folder_for_preview(
+    folder: &Path,
+    display_prefix: &str,
+    include_subfolders: bool,
+) -> Result<ScanResult> {
+    scan_folder_inner(folder, display_prefix, include_subfolders, false)
+}
+
+fn scan_folder_inner(
+    folder: &Path,
+    display_prefix: &str,
+    include_subfolders: bool,
+    probe_physical_identity: bool,
 ) -> Result<ScanResult> {
     let mut result = ScanResult::default();
     let mut stack: Vec<(PathBuf, usize)> = vec![(folder.to_path_buf(), 0)];
@@ -864,6 +897,7 @@ pub fn scan_folder(
                     relative_path,
                     file_name,
                     false,
+                    probe_physical_identity,
                 ));
             }
         }
@@ -885,6 +919,7 @@ pub fn scan_file(path: &Path, display_prefix: &str) -> Result<ScannedFile> {
         &metadata,
         format!("{display_prefix}/{display_name}"),
         display_name,
+        true,
         true,
     ))
 }

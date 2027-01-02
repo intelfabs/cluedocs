@@ -412,8 +412,7 @@ describe("App notification lifetimes", () => {
     mocks.addSources.mockResolvedValue(addResult(true));
 
     await renderApp();
-    const sidebar = screen.getByRole("complementary", { name: "ClueDocs navigation" });
-    fireEvent.click(within(sidebar).getByRole("button", { name: "Add source" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add files or folders" }));
     const dialog = screen.getByRole("dialog");
     await act(async () => {
       fireEvent.click(within(dialog).getByRole("button", { name: /Choose folder/ }));

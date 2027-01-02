@@ -341,6 +341,8 @@ async function renderBase(
   }));
   render(<App />);
   await screen.findAllByTestId("tree-step");
+  await waitFor(() => expect(mocks.getStageView).toHaveBeenCalled());
+  await screen.findByText("speech", { selector: ".tree-query" });
 }
 
 beforeEach(() => {
@@ -535,7 +537,7 @@ describe("App scoped context menus and branch deletion", () => {
     expectNoAppMenu();
     expect(screen.queryByRole("dialog")).toBeNull();
 
-    fireEvent.click(within(sidebar()).getByRole("button", { name: "Add source" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add files or folders" }));
     const dialog = await screen.findByRole("dialog");
     const pathInput = within(dialog).getByLabelText(/Folder or document path/i);
     const nativeEvent = rightClick(pathInput);

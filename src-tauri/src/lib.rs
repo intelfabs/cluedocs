@@ -14,6 +14,10 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use url::Url;
 
+mod reveal;
+#[cfg(test)]
+mod reveal_tests;
+
 struct IndexJob {
     library_id: String,
     cancel: Arc<AtomicBool>,
@@ -560,6 +564,37 @@ fn open_pdf_page(
     })
 }
 
+/// Resolves an indexed document ID with the same lookup and existence checks
+/// as `open_original`, then asks the Windows Shell to select the resolved file
+/// in its folder. The launcher is injected so tests can assert the resolved
+/// target and simulate launch failures without opening File Explorer.
+fn reveal_document_with<F>(engine: &Engine, document_id: &str, launch: F) -> Result<OpenOutcome, String>
+where
+    F: FnOnce(&Path) -> Result<(), String>,
+{
+    let (document, path) = document_file(engine, document_id)?;
+    launch(&path).map_err(|error| format!("Couldn't show this file in its folder: {error}"))?;
+    Ok(OpenOutcome {
+        method: reveal::REVEAL_METHOD.into(),
+        path: document.path,
+    })
+}
+
+/// Reveals the indexed original in File Explorer with the file selected.
+/// Takes only the indexed document ID: the webview never supplies a path.
+#[tauri::command]
+async fn reveal_in_folder(
+    state: State<'_, AppState>,
+    document_id: String,
+) -> Result<OpenOutcome, String> {
+    let engine = state.engine.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        reveal_document_with(&engine, &document_id, reveal::reveal_platform)
+    })
+    .await
+    .map_err(|error| format!("The operation couldn't finish: {error}"))?
+}
+
 #[tauri::command]
 async fn copy_stage_documents(
     state: State<'_, AppState>,
@@ -650,6 +685,7 @@ pub fn run() {
             get_block_preview,
             open_original,
             open_pdf_page,
+            reveal_in_folder,
             copy_stage_documents,
             export_stage,
             citations_for_stage

@@ -1,6 +1,6 @@
 # Dependency inventory
 
-Generated from `Cargo.lock` and `package-lock.json` for ClueDocs 0.4.0. This file is an audit aid, not a substitute for the licence texts shipped with dependencies.
+Generated from `Cargo.lock` and `package-lock.json` for ClueDocs 0.4.1. This file is an audit aid, not a substitute for the licence texts shipped with dependencies.
 
 ## Rust and native dependencies
 
@@ -49,9 +49,9 @@ Generated from `Cargo.lock` and `package-lock.json` for ClueDocs 0.4.0. This fil
 | chardetng | 0.1.17 | Apache-2.0 OR MIT |
 | chrono | 0.4.46 | MIT OR Apache-2.0 |
 | clipboard-win | 5.5.1 | BSL-1.0 |
-| cluedocs | 0.4.0 | MIT |
-| cluedocs-cli | 0.4.0 | MIT |
-| cluedocs-core | 0.4.0 | MIT |
+| cluedocs | 0.4.1 | MIT |
+| cluedocs-cli | 0.4.1 | MIT |
+| cluedocs-core | 0.4.1 | MIT |
 | combine | 4.6.10 | MIT |
 | concurrent-queue | 2.5.0 | Apache-2.0 OR MIT |
 | console_error_panic_hook | 0.1.7 | Apache-2.0/MIT |

@@ -88,6 +88,9 @@ export const api = {
     invoke<{ method: string; path: string }>("open_original", { documentId }),
   openPdfPage: (documentId: string, page: number) =>
     invoke<{ method: string; path: string }>("open_pdf_page", { documentId, page }),
+  /** Select the indexed original in Windows File Explorer; never launches it. */
+  revealInFolder: (documentId: string) =>
+    invoke<{ method: string; path: string }>("reveal_in_folder", { documentId }),
   copyStageDocuments: (stageId: string, destination: string) =>
     invoke<CopyReport>("copy_stage_documents", { stageId, destination }),
   exportStage: (stageId: string, kind: ExportKind, destination: string) =>

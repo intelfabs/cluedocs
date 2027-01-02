@@ -919,7 +919,7 @@ describe("AddSourcesCard stale replies, revalidation and duplicate submission", 
     expect(screen.queryByLabelText("New library name")).toBeNull();
   });
 
-  it("ignores a stale preview reply after the new-library name changes and keeps the typed name", async () => {
+  it("keeps a name-only edit local during an in-flight preview: no new request, late reply kept, typed name preserved", async () => {
     const slow = deferred<PreviewSourcesResponse>();
     let calls = 0;
     mocks.previewSources.mockImplementation((paths: string[]) => {
@@ -927,8 +927,8 @@ describe("AddSourcesCard stale replies, revalidation and duplicate submission", 
       if (calls === 1) return slow.promise;
       return Promise.resolve(
         previewOf(
-          [item(paths[0], { displayName: "Fresh Folder Name" })],
-          { addableCount: 2, newDocumentCount: 2 },
+          [item(paths[0], { displayName: "Stale Folder Name" })],
+          { addableCount: 7, newDocumentCount: 7 },
         ),
       );
     });
@@ -938,11 +938,18 @@ describe("AddSourcesCard stale replies, revalidation and duplicate submission", 
 
     const nameInput = screen.getByLabelText("New library name");
     fireEvent.change(nameInput, { target: { value: "Mine" } });
-    await waitFor(() => expect(calls).toBe(2));
-    await waitForButton("Create library Mine with 2 sources");
+    // Name validation is local: editing the name neither restarts nor adds a
+    // preview request while the first one is still in flight.
+    await act(async () => {
+      await new Promise((resolve) => window.setTimeout(resolve, 340));
+    });
+    expect(calls).toBe(1);
     expect(nameInput).toHaveValue("Mine");
+    expect(screen.getByRole("button", { name: "Create library Mine" })).toBeDisabled();
+    expect(screen.getByText("Checking folder and counting documents…")).toBeInTheDocument();
 
-    // The first reply arrives late with a different name/addable count: ignored.
+    // The pending reply belongs to the same request key (paths + subfolders +
+    // destination), so it fills the preview ...
     await act(async () => {
       slow.resolve(
         previewOf([item("C:\\Docs\\Folder", { displayName: "Stale Folder Name" })], {
@@ -952,9 +959,26 @@ describe("AddSourcesCard stale replies, revalidation and duplicate submission", 
       );
       await slow.promise;
     });
+    await waitForButton("Create library Mine with 7 sources");
+    // ... but its derived suggestion never replaces the typed name.
     expect(nameInput).toHaveValue("Mine");
-    expect(screen.getByRole("button", { name: "Create library Mine with 2 sources" })).toBeEnabled();
-    expect(screen.queryByRole("button", { name: /with 7 sources/ })).toBeNull();
+    expect(calls).toBe(1);
+
+    // A further name-only edit is still local and is what gets committed.
+    fireEvent.change(nameInput, { target: { value: "Final Name" } });
+    expect(calls).toBe(1);
+    const createButton = await waitForButton("Create library Final Name with 7 sources");
+    expect(calls).toBe(1);
+    await click(createButton);
+    await waitFor(() => expect(mocks.addSources).toHaveBeenCalledTimes(1));
+    expect(mocks.addSources).toHaveBeenCalledWith({
+      libraryId: null,
+      libraryName: "Final Name",
+      paths: ["C:\\Docs\\Folder"],
+      includeSubfolders: true,
+    });
+    // Only the fresh pre-commit validation asks the backend again.
+    expect(calls).toBe(2);
   });
 
   it("blocks a synchronous double submit and adds once", async () => {
@@ -1226,15 +1250,15 @@ describe("AddSourcesCard stale replies, revalidation and duplicate submission", 
 
     const chooseFolder = screen.getByRole("button", { name: /Choose folder/ });
     expect(chooseFolder).toBeDisabled();
-    expect(screen.getByRole("button", { name: /Adding…/ })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /Saving…/ })).toBeDisabled();
     expect(screen.getByRole("checkbox", { name: /Include subfolders/i })).toBeDisabled();
     expect(screen.getByRole("status")).toHaveTextContent(
-      /Creating the library and adding its sources/,
+      /Saving your first library and its sources/,
     );
 
     // Clicking/choosing again while in flight must not submit a second time.
     fireEvent.click(chooseFolder);
-    fireEvent.click(screen.getByRole("button", { name: /Adding…/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Saving…/ }));
     expect(mocks.pickFolder).toHaveBeenCalledTimes(1);
     expect(mocks.addSources).toHaveBeenCalledTimes(1);
 

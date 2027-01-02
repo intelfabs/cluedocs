@@ -215,6 +215,7 @@ function stageResult(id: string, query: string): StageResult {
 describe("App flows", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    window.localStorage.clear();
   });
 
   it("adds the first library straight from the native folder picker and starts indexing", async () => {
@@ -238,7 +239,7 @@ describe("App flows", () => {
     // Before opening the modal, exactly one inline AddSourcesCard is live.
     expect(screen.getAllByLabelText(/Folder or document path/i)).toHaveLength(1);
     const sidebar = screen.getByRole("complementary", { name: "ClueDocs navigation" });
-    fireEvent.click(within(sidebar).getByRole("button", { name: "Add source" }));
+    fireEvent.click(within(sidebar).getByRole("button", { name: "New library" }));
 
     const dialog = await screen.findByRole("dialog");
     // The inline editor unmounts while the modal owns the only live card.
@@ -629,6 +630,7 @@ describe("App flows", () => {
       });
 
       const { container } = render(<App />);
+      fireEvent.click(await screen.findByRole("button", { name: "Grouped excerpts" }));
       const card = await screen.findByTestId("result-excerpt");
       expect(screen.getAllByTestId("result-excerpt")).toHaveLength(1);
       // Approved grouped multi-document card (plan §4): one heading for the
@@ -652,6 +654,11 @@ describe("App flows", () => {
       ).toEqual(names);
       const fileItems = within(card).getAllByTestId("result-file-item");
       expect(fileItems.map((item) => item.getAttribute("data-document-name"))).toEqual(names);
+      // Matching locations sit behind each source file's disclosure in the
+      // folded grouped presentation.
+      for (const item of fileItems) {
+        fireEvent.click(within(item).getByTestId("result-excerpt-source-disclosure"));
+      }
       // Four selectable locators, one under each file row, keeping block ids.
       const locators = within(card).getAllByTestId("result-locator");
       expect(locators).toHaveLength(4);
@@ -861,7 +868,7 @@ describe("App flows", () => {
       });
 
       render(<App />);
-      await screen.findByTestId("result-excerpt");
+      await screen.findAllByTestId("result-document");
       await waitFor(() => expect(mocks.getStageView).toHaveBeenCalledTimes(1));
 
       // Every API method exposed by the mocked module is counted, so any extra
@@ -918,14 +925,14 @@ describe("App flows", () => {
       fireEvent.click(branchDisclosure("post"));
       expect(stepButton("record")).toBeInTheDocument();
       expect(stepButton("post")).toHaveAttribute("aria-current", "true");
-      expect(screen.getAllByTestId("result-excerpt")).toHaveLength(1);
+      expect(screen.getAllByTestId("result-document")).toHaveLength(2);
 
       // Closing an ancestor hides the active subtree while results, active id
       // and draft stay; reopening restores the previous branch disclosures.
       fireEvent.click(branchDisclosure("speech"));
       expect(() => stepButton("post")).toThrow();
       expect(() => stepButton("record")).toThrow();
-      expect(screen.getAllByTestId("result-excerpt")).toHaveLength(1);
+      expect(screen.getAllByTestId("result-document")).toHaveLength(2);
       expect(screen.getByLabelText("Search query")).toHaveValue("");
       fireEvent.click(branchDisclosure("speech"));
       expect(stepButton("post")).toHaveAttribute("aria-current", "true");
@@ -937,14 +944,14 @@ describe("App flows", () => {
       expect(docsDisclosure("post")).toHaveAttribute("aria-expanded", "false");
       expect(screen.queryAllByTestId("tree-document")).toHaveLength(0);
       expect(stepButton("record")).toBeInTheDocument();
-      expect(screen.getByTestId("result-excerpt")).toBeInTheDocument();
+      expect(screen.getAllByTestId("result-document")).toHaveLength(2);
       fireEvent.click(docsDisclosure("post"));
       expect(screen.getAllByTestId("tree-document")).toHaveLength(2);
 
       // Collapse all / Show active path are secondary view controls only.
-      fireEvent.click(screen.getByRole("button", { name: "Collapse all" }));
+      fireEvent.click(within(tree).getByRole("button", { name: "Collapse all" }));
       expect(tree.querySelectorAll('[data-testid="tree-step"]')).toHaveLength(0);
-      fireEvent.click(screen.getByRole("button", { name: "Show active path" }));
+      fireEvent.click(within(tree).getByRole("button", { name: "Show active path" }));
       expect(stepButton("post")).toHaveAttribute("aria-current", "true");
       expect(branchDisclosure("speech")).toHaveAttribute("aria-expanded", "true");
       expect(() => stepButton("record")).toThrow();
@@ -958,22 +965,27 @@ describe("App flows", () => {
       // Result presentation: only the explicit mode choice writes the local
       // preference; expanding/collapsing By document headers does not.
       const segmented = screen.getByRole("group", { name: "Result view" });
-      fireEvent.click(within(segmented).getByRole("button", { name: "By document" }));
-      expect(setItem).toHaveBeenCalledTimes(1);
-      expect(setItem).toHaveBeenLastCalledWith("cluedocs.results.view.v1", "by-document");
       const headers = () => screen.getAllByTestId("result-document");
       expect(headers()).toHaveLength(2);
+      // The new default is By document with no automatic expansion.
+      expect(headers()[0]).toHaveAttribute("aria-expanded", "false");
+      fireEvent.click(headers()[0]);
       expect(headers()[0]).toHaveAttribute("aria-expanded", "true");
+      expect(setItem).not.toHaveBeenCalled();
       fireEvent.click(headers()[0]);
       expect(headers()[0]).toHaveAttribute("aria-expanded", "false");
-      expect(setItem).toHaveBeenCalledTimes(1);
-      fireEvent.click(headers()[0]);
-      expect(headers()[0]).toHaveAttribute("aria-expanded", "true");
-      expect(setItem).toHaveBeenCalledTimes(1);
+      expect(setItem).not.toHaveBeenCalled();
       fireEvent.click(within(segmented).getByRole("button", { name: "Grouped excerpts" }));
-      expect(setItem).toHaveBeenCalledTimes(2);
+      expect(setItem).toHaveBeenCalledTimes(1);
       expect(setItem).toHaveBeenLastCalledWith("cluedocs.results.view.v1", "grouped");
       expect(screen.getByTestId("result-excerpt")).toBeInTheDocument();
+      fireEvent.click(within(segmented).getByRole("button", { name: "By document" }));
+      expect(setItem).toHaveBeenCalledTimes(2);
+      expect(setItem).toHaveBeenLastCalledWith("cluedocs.results.view.v1", "by-document");
+      expect(headers()).toHaveLength(2);
+      fireEvent.click(within(segmented).getByRole("button", { name: "Grouped excerpts" }));
+      expect(setItem).toHaveBeenCalledTimes(3);
+      expect(setItem).toHaveBeenLastCalledWith("cluedocs.results.view.v1", "grouped");
 
       // No search, stage-view, activation, bootstrap, indexing or saved-search
       // write was issued by any disclosure or presentation interaction.

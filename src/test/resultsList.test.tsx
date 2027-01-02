@@ -26,7 +26,7 @@ import {
   makeStageResult,
 } from "./resultFixtures";
 
-const ROW_GAP = 10;
+const ROW_GAP = 8;
 const originalClientHeight = Object.getOwnPropertyDescriptor(
   HTMLElement.prototype,
   "clientHeight",
@@ -42,35 +42,73 @@ const originalOffsetHeight = Object.getOwnPropertyDescriptor(
 
 let testViewportHeight = 4000;
 
-/**
- * Deterministic stand-in for layout: mirrors the new card structure and
- * includes the trailing virtual-row gap (10px, carried as bottom padding on
- * every row that is not joined to a following segment of the same card).
- */
+/** Deterministic layout stand-in for the v0.4.1 compact rows. */
 function measuredHeightOf(row: HTMLElement): number {
   const gap = row.classList.contains("is-joined") ? 0 : ROW_GAP;
   const excerpt = row.querySelector(".excerpt-card");
   if (excerpt) {
     const textLength = excerpt.querySelector(".excerpt-text")?.textContent?.length ?? 0;
-    const lines = Math.max(1, Math.ceil(textLength / 84));
-    const heading = excerpt.querySelector(".excerpt-heading") ? 18 : 0;
-    const fileRows = excerpt.querySelectorAll(".result-file-row").length;
+    const lines = Math.max(1, Math.ceil(textLength / 64));
+    if (excerpt.classList.contains("excerpt-multi")) {
+      const heading = excerpt.querySelector(".excerpt-heading") ? 22 : 0;
+      const fileRows = excerpt.querySelectorAll(".excerpt-file-line").length;
+      const locatorControls = excerpt.querySelectorAll(
+        ".result-locator, .result-occurrence",
+      ).length;
+      return gap + 20 + heading + lines * 20 + 10 + fileRows * 44 + locatorControls * 28 + 8;
+    }
     const locatorControls = excerpt.querySelectorAll(
       ".result-locator, .result-occurrence",
     ).length;
-    return gap + 20 + heading + lines * 24 + fileRows * 44 + locatorControls * 24;
+    return (
+      gap +
+      14 +
+      lines * 20 +
+      8 +
+      Math.max(1, Math.ceil(locatorControls / 4)) * 28 +
+      8
+    );
   }
-  if (row.querySelector(".doc-group")) return gap + 56;
-  if (row.querySelector(".location-card")) return gap + 110;
+  if (row.querySelector(".excerpt-file-card")) return gap + 70;
+  if (row.querySelector(".doc-group")) return gap + 70;
+  if (row.querySelector(".location-card")) {
+    const occurrences = row.querySelectorAll(".snippet-line").length;
+    return gap + 34 + occurrences * 26 + 8;
+  }
   return 0;
 }
 
-/** Mirrors measuredHeightOf for a grouped card with one occurrence per document. */
-function groupedCardHeight(documentCount: number, lines = 2): number {
-  const heading = documentCount > 1 ? 18 : 0;
+/** Expected heights under the deterministic model above. */
+function collapsedDocHeight(): number {
+  return 70 + ROW_GAP;
+}
+
+function joinedDocHeight(): number {
+  return 70;
+}
+
+function locationRowHeight(occurrences: number, last: boolean): number {
+  return 34 + occurrences * 26 + 8 + (last ? ROW_GAP : 0);
+}
+
+function inlineExcerptHeight(textLength: number, locatorControls: number, last: boolean): number {
+  const lines = Math.max(1, Math.ceil(textLength / 64));
   return (
-    ROW_GAP + 20 + heading + lines * 24 + documentCount * 44 + documentCount * 24
+    14 + lines * 20 + 8 + Math.max(1, Math.ceil(locatorControls / 4)) * 28 + 8 + (last ? ROW_GAP : 0)
   );
+}
+
+function multiExcerptHeight(
+  documentCount: number,
+  textLength: number,
+  openLocatorControls = 0,
+): number {
+  const lines = Math.max(1, Math.ceil(textLength / 64));
+  return ROW_GAP + 20 + 22 + lines * 20 + 10 + documentCount * 44 + openLocatorControls * 28 + 8;
+}
+
+function visibleTextLength(text: string): number {
+  return text.length;
 }
 
 beforeEach(() => {
@@ -131,6 +169,11 @@ function resultsProps(result: StageResult, overrides: RenderOverrides = {}) {
     onClearDocumentFilter: vi.fn(),
     ...overrides,
   };
+}
+
+/** Stores an explicit grouped preference for tests that exercise that view. */
+function useGroupedView(): void {
+  window.localStorage.setItem(RESULTS_VIEW_STORAGE_KEY, "grouped");
 }
 
 function duplicateFixture(sourceCount = 4) {
@@ -440,8 +483,22 @@ function normalizedText(element: HTMLElement): string {
   return (element.textContent ?? "").replace(/\s+/g, " ").trim();
 }
 
-describe("ResultsList grouped excerpts", () => {
-  it("uses the grouped layout by default for a single hit and never writes on read", () => {
+function virtualHeight(container: HTMLElement): string {
+  return container.querySelector<HTMLElement>(".results-virtual")!.style.height;
+}
+
+function expandEntry(entry: HTMLElement): void {
+  expect(entry.tagName).toBe("BUTTON");
+  expect(entry).toHaveAttribute("type", "button");
+  fireEvent.click(entry);
+}
+
+describe("ResultsList grouped excerpts (explicit preference)", () => {
+  beforeEach(() => {
+    useGroupedView();
+  });
+
+  it("folds a single-file excerpt into one collapsed file entry and discloses its card on click", () => {
     const document = makeDocument("solo", "solo-notes.txt", {
       format: "txt",
       extension: "txt",
@@ -459,6 +516,7 @@ describe("ResultsList grouped excerpts", () => {
       }),
     ]);
     const result = makeStageResult([group]);
+    const setItem = vi.spyOn(Storage.prototype, "setItem");
 
     render(<ResultsList {...resultsProps(result)} />);
 
@@ -467,80 +525,111 @@ describe("ResultsList grouped excerpts", () => {
     ).toBeInTheDocument();
     expect(screen.getByText("Select a passage to preview evidence")).toBeInTheDocument();
     const viewGroup = screen.getByRole("group", { name: "Result view" });
-    const groupedChoice = within(viewGroup).getByRole("button", { name: "Grouped excerpts" });
-    const documentChoice = within(viewGroup).getByRole("button", { name: "By document" });
-    expect(groupedChoice).toHaveAttribute("aria-pressed", "true");
-    expect(documentChoice).toHaveAttribute("aria-pressed", "false");
+    expect(
+      within(viewGroup).getByRole("button", { name: "Grouped excerpts" }),
+    ).toHaveAttribute("aria-pressed", "true");
     expect(screen.queryByRole("button", { name: "Expand all" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Collapse all" })).toBeNull();
     expect(screen.queryByTestId("result-document")).toBeNull();
 
-    const card = screen.getByTestId("result-excerpt");
-    expect(card).toHaveAttribute("data-document-count", "1");
-    expect(card).toHaveAttribute("data-card-layout", "one-document");
-    // The single-document card has no document/source counters any more.
-    expect(within(card).queryByText(/Found in/)).toBeNull();
-    expect(within(card).queryByText(/Sources \(/)).toBeNull();
-    expect(card.querySelectorAll("mark")).toHaveLength(1);
-    expect(card.querySelector("mark")).toHaveTextContent("evidence");
-
-    // File row above the passage, full display name including extension.
-    const fileRow = within(card).getByTestId("result-excerpt-source");
-    const passage = card.querySelector(".excerpt-passage")!;
-    expect(
-      fileRow.compareDocumentPosition(passage) & Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
-    expect(fileRow.querySelector(".result-file-name")?.textContent).toBe("solo-notes.txt");
-    expect(fileRow.querySelector(".result-file-folder")?.textContent).toBe("archive");
-    const tile = fileRow.querySelector(".result-format-tile");
+    // Collapsed by default: one folded file entry, no excerpt card yet.
+    expect(screen.queryByTestId("result-excerpt")).toBeNull();
+    const entry = screen.getByTestId("result-excerpt-file");
+    expect(entry.tagName).toBe("BUTTON");
+    expect(entry).toHaveAttribute("aria-expanded", "false");
+    expect(entry).toHaveAttribute("data-document-id", "solo");
+    expect(entry).toHaveAttribute("data-document-name", "solo-notes.txt");
+    expect(entry).toHaveAttribute("data-excerpt-count", "1");
+    expect(entry).toHaveAttribute("data-count-matches", "1");
+    expect(entry).toHaveAttribute("data-count-locations", "1");
+    expect(entry).toHaveTextContent("1 match");
+    expect(entry).toHaveTextContent("1 location");
+    // File identity: full name + extension, folder, neutral tile.
+    expect(entry.querySelector(".result-file-name")?.textContent).toBe("solo-notes.txt");
+    expect(entry.querySelector(".result-file-folder")?.textContent).toBe("archive");
+    const tile = entry.querySelector(".result-format-tile");
     expect(tile).toHaveTextContent("TXT");
     expect(tile).toHaveAttribute("data-format", "txt");
-    // No per-file colour scheme: a single neutral tile class, no format-* class.
-    expect(tile?.className).toBe("result-format-tile");
-    expect(fileRow.querySelector("[class*='format-txt']")).toBeNull();
-    expect(normalizedText(fileRow)).toContain("solo-notes.txt");
-    expect(normalizedText(fileRow)).toContain("archive");
+    expect(tile?.className).toBe("result-format-tile result-format-tag");
+    expect(entry.querySelector("[class*='format-txt']")).toBeNull();
+    // Collapsed peek: one highlighted match-centred line.
+    const peek = entry.querySelector(".doc-group-peek") as HTMLElement;
+    expect(peek).not.toBeNull();
+    expect(peek.querySelectorAll("mark")).toHaveLength(1);
+    expect(peek.querySelector("mark")).toHaveTextContent("evidence");
+    expect(peek.textContent).toBe("One evidence is enough.");
+    // Whole row is the disclosure button: no nested buttons, no selection yet.
+    expect(within(entry).queryAllByRole("button")).toHaveLength(0);
+    expect(entry).not.toHaveAttribute("aria-current");
 
+    expandEntry(entry);
+    expect(entry).toHaveAttribute("aria-expanded", "true");
+    const card = screen.getByTestId("result-excerpt");
+    expect(card).toHaveAttribute("data-excerpt-key", "12");
+    expect(card).toHaveAttribute("data-excerpt-placement", "inline");
+    expect(card).toHaveAttribute("data-card-layout", "one-document");
+    expect(card).toHaveAttribute("data-document-count", "1");
+    expect(card.querySelectorAll("mark")).toHaveLength(1);
+    expect(card.querySelector("mark")).toHaveTextContent("evidence");
+    expect(card.querySelector(".excerpt-passage")?.textContent).toContain(
+      "One evidence is enough.",
+    );
+    const passage = card.querySelector(".excerpt-passage") as HTMLElement;
+    expect(passage.tagName).toBe("BUTTON");
     const locator = within(card).getByTestId("result-locator");
     expect(locator).toHaveTextContent("Line 3");
     expect(locator).toHaveAttribute("data-locator-label", "Line 3");
+    expect(locator).toHaveAttribute("data-document-name", "solo-notes.txt");
     expect(within(card).queryAllByTestId("result-occurrence")).toHaveLength(0);
-    expect(window.localStorage.getItem(RESULTS_VIEW_STORAGE_KEY)).toBeNull();
+    // The expanded entry no longer shows the redundant peek line.
+    expect(entry.querySelector(".doc-group-peek")).toBeNull();
+    // Disclosure never writes the preference; the explicit stored grouped view stays.
+    expect(setItem).not.toHaveBeenCalled();
+    expect(window.localStorage.getItem(RESULTS_VIEW_STORAGE_KEY)).toBe("grouped");
+
+    // Collapse hides the card again.
+    fireEvent.click(entry);
+    expect(entry).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByTestId("result-excerpt")).toBeNull();
+    expect(entry.querySelector(".doc-group-peek")).not.toBeNull();
   });
 
-  it("shows one multi-document card: heading, passage, one full-width file row per distinct document", () => {
+  it("keeps a genuine multi-file group intact: heading, passage, each source file once, pages behind disclosure", () => {
     const { documents, result } = duplicateFixture(4);
     render(<ResultsList {...resultsProps(result)} />);
 
     expect(screen.getAllByTestId("result-excerpt")).toHaveLength(1);
+    expect(screen.queryAllByTestId("result-excerpt-file")).toHaveLength(0);
     expect(screen.queryAllByTestId("result-document")).toHaveLength(0);
     expect(screen.getByText("4 documents · 4 matches on 4 locations")).toBeInTheDocument();
 
     const card = screen.getByTestId("result-excerpt");
     expect(card).toHaveAttribute("data-excerpt-key", "77");
+    expect(card).toHaveAttribute("data-excerpt-placement", "group");
     expect(card).toHaveAttribute("data-document-count", "4");
     expect(card).toHaveAttribute("data-card-layout", "many-documents");
-    expect(card.querySelectorAll("mark")).toHaveLength(1);
+    expect(card).toHaveClass("excerpt-card", "excerpt-multi");
+    expect(card.querySelectorAll(".excerpt-text mark")).toHaveLength(1);
     expect(card.querySelector(".snippet-text.excerpt-text")?.textContent).toBe(
       "…we design experiments to find empirical answers. Human happiness is a major field of study…",
     );
-    // Removed presentation counters must not come back.
-    expect(within(card).queryByText("Found in 4 documents")).toBeNull();
-    expect(within(card).queryByText("Sources (4)")).toBeNull();
 
     const heading = within(card).getByTestId("result-excerpt-heading");
     expect(normalizedText(heading)).toBe("Same passage in 4 documents");
-    const passage = card.querySelector(".excerpt-passage")!;
+    const passage = card.querySelector(".excerpt-passage") as HTMLElement;
     expect(
       heading.compareDocumentPosition(passage) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
 
+    // Each source file appears exactly once, in first-appearance order.
+    const fileItems = within(card).getAllByTestId("result-file-item");
+    expect(fileItems).toHaveLength(4);
     const fileRows = within(card).getAllByTestId("result-excerpt-source");
     expect(fileRows).toHaveLength(4);
     expect(fileRows.map((row) => row.getAttribute("data-document-name"))).toEqual(
       documents.map((document) => document.displayName),
     );
-    expect(fileRows[0]).toHaveClass("result-file-row", "excerpt-source");
+    expect(new Set(fileRows.map((row) => row.getAttribute("data-document-id"))).size).toBe(4);
     expect(
       passage.compareDocumentPosition(fileRows[0]) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
@@ -561,15 +650,52 @@ describe("ResultsList grouped excerpts", () => {
       expect(row).toHaveAttribute("data-file-row", "grouped");
     }
 
-    // One selectable locator per document location; nothing lost or duplicated.
-    const locators = within(card).getAllByTestId("result-locator");
-    expect(locators.map((locator) => normalizedText(locator))).toEqual([
+    // Pages/locations are behind per-file disclosure, collapsed by default.
+    expect(within(card).queryAllByTestId("result-locator")).toHaveLength(0);
+    expect(within(card).queryAllByTestId("result-occurrence")).toHaveLength(0);
+    const disclosures = within(card).getAllByTestId("result-excerpt-source-disclosure");
+    expect(disclosures).toHaveLength(4);
+    for (const disclosure of disclosures) {
+      // Native buttons: Enter and Space activate them without custom key handling.
+      expect(disclosure.tagName).toBe("BUTTON");
+      expect(disclosure).toHaveAttribute("type", "button");
+      expect(disclosure).toHaveAttribute("aria-expanded", "false");
+      expect(disclosure).toHaveAccessibleName(/^Show matching locations in /);
+      expect(disclosure).toHaveAttribute("aria-controls");
+    }
+    // Per-file quiet counts (PDF rows count pages).
+    expect(within(fileItems[0]).getByTestId("result-file-counts")).toHaveTextContent(
+      "1 match · 1 location",
+    );
+    expect(within(fileItems[2]).getByTestId("result-file-counts")).toHaveTextContent(
+      "1 match · 1 page",
+    );
+
+    // Disclose only the first file: only its location appears, once.
+    fireEvent.click(disclosures[0]);
+    expect(disclosures[0]).toHaveAttribute("aria-expanded", "true");
+    expect(disclosures[0]).toHaveAccessibleName(/^Hide matching locations in /);
+    expect(within(card).getAllByTestId("result-locator")).toHaveLength(1);
+    expect(normalizedText(within(card).getByTestId("result-locator"))).toBe("Paragraph 38");
+    expect(within(fileItems[0]).getByTestId("result-file-locations")).toBeInTheDocument();
+    expect(within(fileItems[1]).queryByTestId("result-file-locations")).toBeNull();
+    expect(within(card).getByTestId("result-locator").closest("[data-testid='result-file-locations']"))
+      .toBe(within(fileItems[0]).getByTestId("result-file-locations"));
+
+    // Open all four: exactly one locator per source file, still once each.
+    for (const disclosure of disclosures.slice(1)) fireEvent.click(disclosure);
+    expect(within(card).getAllByTestId("result-locator").map(normalizedText)).toEqual([
       "Paragraph 38",
       "Paragraph 39",
       "Paragraph 40",
       "Paragraph 41",
     ]);
     expect(within(card).queryAllByTestId("result-occurrence")).toHaveLength(0);
+
+    // Disclose/collapse again: clean.
+    fireEvent.click(disclosures[0]);
+    expect(within(fileItems[0]).queryByTestId("result-locator")).toBeNull();
+    expect(within(card).getAllByTestId("result-locator")).toHaveLength(3);
 
     // Compact card text: identity only, no legacy metadata rows or per-file colour.
     const groupedText = normalizedText(card);
@@ -624,6 +750,10 @@ describe("ResultsList grouped excerpts", () => {
       "TermPaper60_Paper3_DF_TE.pdf",
       "TermPaper60_Paper3_DF_TE.docx",
     ]);
+    // Open both disclosures: PDF location and DOCX table cell stay distinct.
+    for (const disclosure of within(card).getAllByTestId("result-excerpt-source-disclosure")) {
+      fireEvent.click(disclosure);
+    }
     const locators = within(card).getAllByTestId("result-locator");
     expect(locators.map((locator) => normalizedText(locator))).toEqual([
       "PDF p.2",
@@ -631,176 +761,49 @@ describe("ResultsList grouped excerpts", () => {
     ]);
   });
 
-  it("keeps pass-through file rows as the source rows (four distinct documents)", () => {
-    // Same fixture shape as the legacy test: four documents, four locations.
-    const { documents, result } = duplicateFixture(4);
-    render(<ResultsList {...resultsProps(result)} />);
-    const card = screen.getByTestId("result-excerpt");
-    const rows = within(card).getAllByTestId("result-excerpt-source");
-    expect(rows).toHaveLength(4);
-    for (const [index, row] of rows.entries()) {
-      expect(row).toHaveAttribute("data-document-name", documents[index].displayName);
-      expect(row).toHaveAttribute("data-locator-label", `Paragraph ${38 + index}`);
-      expect(row.querySelector(".result-file-name")?.textContent).toBe(
-        documents[index].displayName,
-      );
-    }
-  });
-
-  it("builds exact SelectedHit objects and keys selection by block id and focused range", () => {
-    const fixture = selectionFixture();
-    const { result, alphaLocation, betaLocation } = fixture;
-    const onSelect = vi.fn();
-    render(<SelectionHarness result={result} onSelect={onSelect} />);
-
-    const cards = screen.getAllByTestId("result-excerpt");
-    expect(cards).toHaveLength(2);
-    expect(cards.map((card) => card.getAttribute("data-excerpt-key"))).toEqual(["10", "20"]);
-    // Key 10: two documents (alpha, beta); alpha's repeated occurrence is its
-    // own additional control instead of a second source row.
-    expect(within(cards[0]).getAllByTestId("result-excerpt-source")).toHaveLength(2);
-    expect(within(cards[0]).getAllByTestId("result-locator")).toHaveLength(2);
-    expect(within(cards[0]).getAllByTestId("result-occurrence")).toHaveLength(1);
-    // Key 20: one document, one locator.
-    expect(within(cards[1]).getAllByTestId("result-excerpt-source")).toHaveLength(1);
-    expect(within(cards[1]).getAllByTestId("result-locator")).toHaveLength(1);
-    expect(within(cards[1]).queryAllByTestId("result-occurrence")).toHaveLength(0);
-
-    const firstCardSources = () => within(cards[0]).getAllByTestId("result-excerpt-source");
-    const secondCardSources = () => within(cards[1]).getAllByTestId("result-excerpt-source");
-
-    // A file row in another document targets its own block and occurrence.
-    fireEvent.click(within(cards[0]).getByRole("button", { name: /beta-brief\.pdf/ }));
-    expect(onSelect).toHaveBeenLastCalledWith(
-      selectedHitFor(fixture.beta, betaLocation, fixture.betaOccurrence, result),
-    );
-    const betaHit = onSelect.mock.calls.at(-1)![0] as SelectedHit;
-    expect(betaHit.occurrences).toBe(betaLocation.occurrences);
-    expect(cards[0]).toHaveClass("is-selected");
-    expect(cards[1]).not.toHaveClass("is-selected");
-    expect(firstCardSources()[0]).not.toHaveClass("is-selected");
-    expect(firstCardSources()[1]).toHaveClass("is-selected");
-    expect(firstCardSources()[1]).toHaveAttribute("aria-current", "true");
-    expect(within(firstCardSources()[1]).getByText("Selected")).toBeInTheDocument();
-    expect(cards[0].querySelector(".excerpt-passage")).not.toHaveClass("is-focused");
-
-    // The same block id in the other card targets its own key/range.
-    fireEvent.click(secondCardSources()[0]);
-    expect(onSelect).toHaveBeenLastCalledWith(
-      selectedHitFor(fixture.alpha, alphaLocation, fixture.alphaOtherExcerpt, result),
-    );
-    const secondExcerptHit = onSelect.mock.calls.at(-1)![0] as SelectedHit;
-    expect(secondExcerptHit.blockId).toBe(alphaLocation.blockId);
-    expect(secondExcerptHit.focusStart).toBe(fixture.alphaOtherExcerpt.rawStart);
-    expect(secondExcerptHit.focusEnd).toBe(fixture.alphaOtherExcerpt.rawEnd);
-    expect(secondExcerptHit.occurrences).toEqual([
-      fixture.alphaFirst,
-      fixture.alphaOtherExcerpt,
-      fixture.alphaRepeated,
-    ]);
-    expect(cards[1]).toHaveClass("is-selected");
-    expect(cards[0]).not.toHaveClass("is-selected");
-    expect(cards[0].querySelectorAll(".excerpt-source.is-selected")).toHaveLength(0);
-    expect(cards[1].querySelector(".excerpt-passage")).toHaveClass("is-focused");
-
-    // The other excerpt at that block targets the first occurrence instead.
-    fireEvent.click(firstCardSources()[0]);
-    expect(onSelect).toHaveBeenLastCalledWith(
-      selectedHitFor(fixture.alpha, alphaLocation, fixture.alphaFirst, result),
-    );
-    expect(cards[0]).toHaveClass("is-selected");
-    expect(cards[1]).not.toHaveClass("is-selected");
-    expect(firstCardSources()[0]).toHaveClass("is-selected");
-    expect(firstCardSources()[1]).not.toHaveClass("is-selected");
-    expect(cards[0].querySelector(".excerpt-passage")).toHaveClass("is-focused");
-    expect(cards[0].querySelector(".excerpt-passage")).toHaveAttribute("aria-current", "true");
-    expect(cards[1].querySelector(".excerpt-passage")).not.toHaveClass("is-focused");
-
-    // Clicking the passage itself previews the representative first source.
-    fireEvent.click(cards[0].querySelector(".excerpt-passage")!);
-    expect(onSelect).toHaveBeenLastCalledWith(
-      selectedHitFor(fixture.alpha, alphaLocation, fixture.alphaFirst, result),
-    );
-  });
-
-  it("keeps the repeated occurrence at a location selectable with its own exact hit", () => {
-    const fixture = selectionFixture();
-    const { result, alphaLocation } = fixture;
-    const onSelect = vi.fn();
-    render(<SelectionHarness result={result} onSelect={onSelect} />);
-    const card = screen.getAllByTestId("result-excerpt")[0];
-
-    const repeated = within(card).getByRole("button", { name: "Paragraph 38, match 3" });
-    expect(repeated).toHaveAttribute("data-testid", "result-occurrence");
-    expect(repeated).toHaveAttribute("data-occurrence-index", "3");
-    expect(repeated).toHaveAttribute("data-block-id", String(alphaLocation.blockId));
-    fireEvent.click(repeated);
-
-    expect(onSelect).toHaveBeenLastCalledWith(
-      selectedHitFor(fixture.alpha, alphaLocation, fixture.alphaRepeated, result),
-    );
-    const hit = onSelect.mock.calls.at(-1)![0] as SelectedHit;
-    expect(hit.occurrences).toBe(alphaLocation.occurrences);
-    expect(hit.focusStart).toBe(fixture.alphaRepeated.rawStart);
-    expect(hit.focusEnd).toBe(fixture.alphaRepeated.rawEnd);
-    // Whole card and file row become selected; the representative passage is not.
-    expect(card).toHaveClass("is-selected");
-    expect(card.querySelector(".excerpt-passage")).not.toHaveClass("is-focused");
-    const alphaRow = within(card).getByRole("button", { name: /alpha-report\.docx/ });
-    expect(alphaRow).toHaveClass("is-selected");
-    expect(repeated).toHaveClass("is-focused");
-    expect(repeated).toHaveAttribute("aria-current", "true");
-
-    // The locator still opens the first occurrence at that location.
-    const locator = within(card).getAllByTestId("result-locator")[0];
-    expect(normalizedText(locator)).toBe("Paragraph 38");
-    fireEvent.click(locator);
-    expect(onSelect).toHaveBeenLastCalledWith(
-      selectedHitFor(fixture.alpha, alphaLocation, fixture.alphaFirst, result),
-    );
-  });
-
-  it("puts one file row above the passage and exposes every locator under one file heading", () => {
+  it("discloses repeated and multi-location hits for one single-file excerpt individually", () => {
     const fixture = oneDocumentMultiLocationFixture();
     const { result, document, firstLocation, secondLocation, first, repeat, secondLocationHit } =
       fixture;
     const onSelect = vi.fn();
     render(<SelectionHarness result={result} onSelect={onSelect} />);
 
+    const entry = screen.getByTestId("result-excerpt-file");
+    expect(entry).toHaveAttribute("data-excerpt-count", "1");
+    expect(entry).toHaveAttribute("data-count-matches", "3");
+    expect(entry).toHaveAttribute("data-count-locations", "2");
+    expect(entry).toHaveTextContent("3 matches");
+    expect(entry).toHaveTextContent("2 locations");
+    expect(entry.querySelector(".result-file-name")?.textContent).toBe("field-notes.md");
+    expect(entry.querySelector(".result-file-folder")?.textContent).toBe("notebooks/2026");
+    // Disclosing the file entry never selects a hit by itself.
+    expandEntry(entry);
+    expect(onSelect).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("result-excerpt-heading")).toBeNull();
+
     const card = screen.getByTestId("result-excerpt");
+    expect(card).toHaveAttribute("data-excerpt-key", "31");
     expect(card).toHaveAttribute("data-card-layout", "one-document");
-    expect(card).toHaveAttribute("data-document-count", "1");
-    expect(within(card).queryByTestId("result-excerpt-heading")).toBeNull();
-    expect(within(card).queryByText(/Found in/)).toBeNull();
-    expect(within(card).queryByText(/Sources \(/)).toBeNull();
-
-    // Exactly one file row for the single document.
-    const fileRows = within(card).getAllByTestId("result-excerpt-source");
-    expect(fileRows).toHaveLength(1);
-    expect(fileRows[0].querySelector(".result-file-name")?.textContent).toBe("field-notes.md");
-    expect(fileRows[0].querySelector(".result-file-folder")?.textContent).toBe(
-      "notebooks/2026",
+    expect(card.querySelector(".excerpt-passage")?.textContent).toBe(
+      "First notebook invites invite a closer reading.",
     );
-    const passage = card.querySelector(".excerpt-passage")!;
-    expect(
-      fileRows[0].compareDocumentPosition(passage) & Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
 
-    // Both locations are selectable under the one file heading.
+    // Both matching locations are listed once each, with the repeated hit separately selectable.
     const locators = within(card).getAllByTestId("result-locator");
-    expect(locators.map((locator) => normalizedText(locator))).toEqual(["Line 3", "Line 9"]);
+    expect(locators.map(normalizedText)).toEqual(["Line 3", "Line 9"]);
     const occurrences = within(card).getAllByTestId("result-occurrence");
     expect(occurrences).toHaveLength(1);
     expect(occurrences[0]).toHaveAccessibleName("Line 3, match 2");
 
-    // File row opens the first applicable hit.
-    fireEvent.click(fileRows[0]);
-    expect(onSelect).toHaveBeenLastCalledWith(
-      selectedHitFor(document, firstLocation, first, result),
-    );
-    expect(card.querySelector(".excerpt-passage")).toHaveClass("is-focused");
+    // Passage opens the representative (first) hit.
+    const passage = card.querySelector(".excerpt-passage") as HTMLElement;
+    fireEvent.click(passage);
+    expect(onSelect).toHaveBeenLastCalledWith(selectedHitFor(document, firstLocation, first, result));
+    expect(card).toHaveClass("is-selected");
+    expect(passage).toHaveClass("is-focused");
+    expect(entry).toHaveAttribute("aria-current", "true");
 
-    // Each locator and repeated occurrence opens exactly its own hit.
+    // Each locator opens the first occurrence at its own location.
     fireEvent.click(locators[1]);
     expect(onSelect).toHaveBeenLastCalledWith(
       selectedHitFor(document, secondLocation, secondLocationHit, result),
@@ -810,12 +813,12 @@ describe("ResultsList grouped excerpts", () => {
     );
     expect(card.querySelector(".excerpt-passage")).not.toHaveClass("is-focused");
     expect(locators[1]).toHaveClass("is-selected");
+    expect(card).toHaveClass("is-selected");
 
     fireEvent.click(locators[0]);
-    expect(onSelect).toHaveBeenLastCalledWith(
-      selectedHitFor(document, firstLocation, first, result),
-    );
+    expect(onSelect).toHaveBeenLastCalledWith(selectedHitFor(document, firstLocation, first, result));
 
+    // The repeated hit at Line 3 is its own selectable control with exact range.
     fireEvent.click(occurrences[0]);
     expect(onSelect).toHaveBeenLastCalledWith(
       selectedHitFor(document, firstLocation, repeat, result),
@@ -824,12 +827,123 @@ describe("ResultsList grouped excerpts", () => {
     expect(repeatHit.occurrences).toBe(firstLocation.occurrences);
     expect(repeatHit.focusStart).toBe(repeat.rawStart);
     expect(repeatHit.focusEnd).toBe(repeat.rawEnd);
-    expect(card).toHaveClass("is-selected");
     expect(occurrences[0]).toHaveClass("is-focused");
     expect(occurrences[0]).toHaveAttribute("aria-current", "true");
+    expect(card.querySelector(".excerpt-passage")).not.toHaveClass("is-focused");
   });
 
-  it("shows a shared passage as a heading, the passage, then 3 file rows covering 4 locations", () => {
+  it("keeps single-file excerpt cards separate from the shared passage in the same document", () => {
+    const fixture = selectionFixture();
+    const { result, alpha, beta, alphaLocation, betaLocation, alphaFirst, alphaOtherExcerpt, alphaRepeated, betaOccurrence } =
+      fixture;
+    const onSelect = vi.fn();
+    render(<SelectionHarness result={result} onSelect={onSelect} />);
+
+    // Key 10 is shared by alpha and beta (genuine multi-file card); key 20 is
+    // alpha-only and folds into alpha's file entry.
+    const card = screen.getByTestId("result-excerpt");
+    expect(card).toHaveAttribute("data-excerpt-key", "10");
+    expect(card).toHaveAttribute("data-card-layout", "many-documents");
+    expect(card.querySelectorAll(".excerpt-source")).not.toHaveLength(0);
+    const entry = screen.getByTestId("result-excerpt-file");
+    expect(entry).toHaveAttribute("data-document-id", "doc-a");
+    expect(entry).toHaveAttribute("data-excerpt-count", "1");
+
+    const fileRows = within(card).getAllByTestId("result-excerpt-source");
+    expect(fileRows.map((row) => row.getAttribute("data-document-name"))).toEqual([
+      "alpha-report.docx",
+      "beta-brief.pdf",
+    ]);
+    const alphaItem = within(card).getAllByTestId("result-file-item")[0];
+    const betaItem = within(card).getAllByTestId("result-file-item")[1];
+    expect(within(alphaItem).getByTestId("result-file-counts")).toHaveTextContent(
+      "2 matches · 1 location",
+    );
+    expect(within(betaItem).getByTestId("result-file-counts")).toHaveTextContent(
+      "1 match · 1 page",
+    );
+
+    // File rows navigate to each file's first hit; counts/pages start hidden.
+    expect(within(card).queryAllByTestId("result-locator")).toHaveLength(0);
+    fireEvent.click(fileRows[1]);
+    expect(onSelect).toHaveBeenLastCalledWith(
+      selectedHitFor(beta, betaLocation, betaOccurrence, result),
+    );
+    expect(card.querySelector(".excerpt-passage")).not.toHaveClass("is-focused");
+    expect(betaItem).toHaveClass("is-selected");
+    expect(fileRows[1]).toHaveClass("is-selected");
+    expect(alphaItem).not.toHaveClass("is-selected");
+    expect(entry).not.toHaveAttribute("aria-current");
+
+    // Alpha's shared-passage source: locator opens the first hit, the extra
+    // occurrence controls keep the repeated hit individually selectable.
+    fireEvent.click(within(alphaItem).getByTestId("result-excerpt-source-disclosure"));
+    const alphaLocators = within(alphaItem).getAllByTestId("result-locator");
+    expect(alphaLocators.map(normalizedText)).toEqual(["Paragraph 38"]);
+    const alphaOccurrence = within(alphaItem).getByTestId("result-occurrence");
+    expect(alphaOccurrence).toHaveAccessibleName("Paragraph 38, match 3");
+
+    fireEvent.click(alphaLocators[0]);
+    expect(onSelect).toHaveBeenLastCalledWith(
+      selectedHitFor(alpha, alphaLocation, alphaFirst, result),
+    );
+    expect(card.querySelector(".excerpt-passage")).toHaveClass("is-focused");
+    expect(card.querySelector(".excerpt-passage")).toHaveAttribute("aria-current", "true");
+    expect(alphaItem).toHaveClass("is-selected");
+    expect(betaItem).not.toHaveClass("is-selected");
+
+    fireEvent.click(alphaOccurrence);
+    expect(onSelect).toHaveBeenLastCalledWith(
+      selectedHitFor(alpha, alphaLocation, alphaRepeated, result),
+    );
+    const repeatHit = onSelect.mock.calls.at(-1)![0] as SelectedHit;
+    expect(repeatHit.occurrences).toBe(alphaLocation.occurrences);
+    expect(card).toHaveClass("is-selected");
+    expect(card.querySelector(".excerpt-passage")).not.toHaveClass("is-focused");
+    expect(alphaOccurrence).toHaveClass("is-focused");
+    expect(alphaOccurrence).toHaveAttribute("aria-current", "true");
+    expect(entry).not.toHaveAttribute("aria-current");
+
+    // The folded alpha-only excerpt key 20 stays behind alpha's file entry.
+    expect(screen.queryAllByTestId("result-excerpt")).toHaveLength(1);
+    expandEntry(entry);
+    const cards = screen.getAllByTestId("result-excerpt");
+    expect(cards).toHaveLength(2);
+    const inline = cards[1];
+    expect(inline).toHaveAttribute("data-excerpt-key", "20");
+    expect(inline).toHaveAttribute("data-excerpt-placement", "inline");
+    // The current hit is the repeated key-10 hit in the shared card, so the
+    // alpha-only key-20 card and its entry are not marked selected yet.
+    expect(inline).not.toHaveClass("is-selected");
+    expect(entry).not.toHaveAttribute("aria-current");
+    expect(card).toHaveClass("is-selected");
+
+    const inlineLocator = within(inline).getByTestId("result-locator");
+    expect(normalizedText(inlineLocator)).toBe("Paragraph 38");
+    fireEvent.click(inlineLocator);
+    expect(onSelect).toHaveBeenLastCalledWith(
+      selectedHitFor(alpha, alphaLocation, alphaOtherExcerpt, result),
+    );
+    const inlineHit = onSelect.mock.calls.at(-1)![0] as SelectedHit;
+    expect(inlineHit.occurrences).toEqual([
+      alphaFirst,
+      alphaOtherExcerpt,
+      alphaRepeated,
+    ]);
+    expect(inline.querySelector(".excerpt-passage")).toHaveClass("is-focused");
+    expect(inline.querySelector(".excerpt-passage")).toHaveAttribute("aria-current", "true");
+    expect(inline).toHaveClass("is-selected");
+    expect(entry).toHaveAttribute("aria-current", "true");
+    expect(card).not.toHaveClass("is-selected");
+
+    // Representative passage of the shared card opens its first source hit.
+    fireEvent.click(card.querySelector(".excerpt-passage") as HTMLElement);
+    expect(onSelect).toHaveBeenLastCalledWith(
+      selectedHitFor(alpha, alphaLocation, alphaFirst, result),
+    );
+  });
+
+  it("keeps a shared passage's three source files once each with four locations and five occurrences selectable", () => {
     const fixture = sharedPassageFixture();
     const {
       result,
@@ -851,6 +965,7 @@ describe("ResultsList grouped excerpts", () => {
 
     const cards = screen.getAllByTestId("result-excerpt");
     expect(cards).toHaveLength(1);
+    expect(screen.queryByTestId("result-excerpt-file")).toBeNull();
     const card = cards[0];
     expect(card).toHaveAttribute("data-excerpt-key", "55");
     expect(card).toHaveAttribute("data-document-count", "3");
@@ -858,40 +973,40 @@ describe("ResultsList grouped excerpts", () => {
 
     const heading = within(card).getByTestId("result-excerpt-heading");
     expect(normalizedText(heading)).toBe("Same passage in 3 documents");
-    const passage = card.querySelector(".excerpt-passage")!;
+    const passage = card.querySelector(".excerpt-passage") as HTMLElement;
     expect(
       heading.compareDocumentPosition(passage) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
 
-    // 3 distinct documents in first-appearance order, not 4 source rows.
+    const fileItems = within(card).getAllByTestId("result-file-item");
     const fileRows = within(card).getAllByTestId("result-excerpt-source");
-    expect(fileRows).toHaveLength(3);
+    expect(fileItems).toHaveLength(3);
     expect(fileRows.map((row) => row.getAttribute("data-document-name"))).toEqual([
       "alpha dossier.docx",
       "beta dossier.pdf",
       "gamma dossier.txt",
     ]);
-    expect(
-      passage.compareDocumentPosition(fileRows[0]) & Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
-    for (let index = 1; index < fileRows.length; index += 1) {
-      expect(
-        fileRows[index - 1].compareDocumentPosition(fileRows[index]) &
-          Node.DOCUMENT_POSITION_FOLLOWING,
-      ).toBeTruthy();
-    }
-    // Full names, including extensions, are visible DOM text with folder paths.
     expect(fileRows.map((row) => row.querySelector(".result-file-name")?.textContent)).toEqual([
       "alpha dossier.docx",
       "beta dossier.pdf",
       "gamma dossier.txt",
     ]);
-    expect(within(card).queryByText(/Found in/)).toBeNull();
-    expect(within(card).queryByText(/Sources \(/)).toBeNull();
+    // Nothing disclosed yet: no locator or extra-occurrence control is rendered.
+    expect(within(card).queryAllByTestId("result-locator")).toHaveLength(0);
+    expect(within(card).queryAllByTestId("result-occurrence")).toHaveLength(0);
+    const counts = fileItems.map((item) => normalizedText(within(item).getByTestId("result-file-counts")));
+    expect(counts).toEqual([
+      "3 matches · 2 locations",
+      "1 match · 1 page",
+      "1 match · 1 location",
+    ]);
 
-    // All 4 locations stay selectable and all 5 occurrences stay addressable.
+    // Open every source file: all 4 locations and the 5th repeated occurrence appear.
+    for (const item of fileItems) {
+      fireEvent.click(within(item).getByTestId("result-excerpt-source-disclosure"));
+    }
     const locators = within(card).getAllByTestId("result-locator");
-    expect(locators.map((locator) => normalizedText(locator))).toEqual([
+    expect(locators.map(normalizedText)).toEqual([
       "Paragraph 1",
       "Paragraph 4",
       "Page 2",
@@ -900,7 +1015,7 @@ describe("ResultsList grouped excerpts", () => {
     const occurrences = within(card).getAllByTestId("result-occurrence");
     expect(occurrences).toHaveLength(1);
     expect(occurrences[0]).toHaveAccessibleName("Paragraph 1, match 2");
-    expect(card.querySelectorAll("mark")).toHaveLength(1);
+    expect(card.querySelectorAll(".excerpt-text mark")).toHaveLength(1);
 
     // Each file row opens its own first applicable hit.
     fireEvent.click(fileRows[0]);
@@ -914,6 +1029,7 @@ describe("ResultsList grouped excerpts", () => {
     const betaHit = onSelect.mock.calls.at(-1)![0] as SelectedHit;
     expect(betaHit.occurrences).toBe(betaLocation.occurrences);
     expect(fileRows[1]).toHaveClass("is-selected");
+    expect(fileItems[1]).toHaveClass("is-selected");
     expect(fileRows[0]).not.toHaveClass("is-selected");
     expect(fileRows[2]).not.toHaveClass("is-selected");
 
@@ -921,26 +1037,30 @@ describe("ResultsList grouped excerpts", () => {
     expect(onSelect).toHaveBeenLastCalledWith(
       selectedHitFor(gamma, gammaLocation, gammaOccurrence, result),
     );
-    expect(fileRows[2]).toHaveClass("is-selected");
+    expect(fileItems[2]).toHaveClass("is-selected");
+    expect(fileItems[0]).not.toHaveClass("is-selected");
 
-    // A second location of the first file opens that exact hit, not the file's first.
-    fireEvent.click(locators[1]);
+    // A second location of the first file opens that exact hit.
+    const alphaLocators = within(fileItems[0]).getAllByTestId("result-locator");
+    fireEvent.click(alphaLocators[1]);
     expect(onSelect).toHaveBeenLastCalledWith(
       selectedHitFor(alpha, alphaLocationTwo, alphaSecondLocation, result),
     );
     expect(fileRows[0]).toHaveClass("is-selected");
-    expect(locators[1]).toHaveClass("is-selected");
-    expect(locators[0]).not.toHaveClass("is-selected");
+    expect(alphaLocators[1]).toHaveClass("is-selected");
+    expect(alphaLocators[0]).not.toHaveClass("is-selected");
+    expect(card).toHaveClass("is-selected");
 
     // The repeated occurrence at alpha's first location is individually selectable.
-    fireEvent.click(occurrences[0]);
+    const alphaOccurrence = within(fileItems[0]).getByTestId("result-occurrence");
+    fireEvent.click(alphaOccurrence);
     expect(onSelect).toHaveBeenLastCalledWith(
       selectedHitFor(alpha, alphaLocationOne, alphaRepeat, result),
     );
     const repeatHit = onSelect.mock.calls.at(-1)![0] as SelectedHit;
     expect(repeatHit.occurrences).toBe(alphaLocationOne.occurrences);
-    expect(fileRows[0]).toHaveClass("is-selected");
-    expect(occurrences[0]).toHaveClass("is-focused");
+    expect(alphaOccurrence).toHaveClass("is-focused");
+    expect(card.querySelector(".excerpt-passage")).not.toHaveClass("is-focused");
 
     // The representative passage action is still present and targets the first hit.
     fireEvent.click(passage);
@@ -948,6 +1068,7 @@ describe("ResultsList grouped excerpts", () => {
       selectedHitFor(alpha, alphaLocationOne, alphaFirst, result),
     );
     expect(passage).toHaveClass("is-focused");
+    expect(card.querySelector(".excerpt-passage")).toHaveAttribute("aria-current", "true");
   });
 
   it("wraps extreme file names with a meaningful stem+extension but keeps the full name in the DOM", () => {
@@ -986,17 +1107,23 @@ describe("ResultsList grouped excerpts", () => {
     expect(compact?.textContent?.endsWith("_Final.pdf")).toBe(true);
     expect(compact?.textContent?.length).toBeLessThan(extremeName.length);
     expect(compact).toHaveAttribute("aria-hidden", "true");
-    // The full display name is in DOM text (never title-only) and part of the
-    // file row button's accessible name for keyboard/AT users.
+    // The full display name is DOM text (never title-only) and part of the
+    // navigation row's accessible name for keyboard/AT users.
     expect(full?.textContent).toBe(extremeName);
     expect(extremeRow.textContent).toContain(extremeName);
     expect(extremeRow).toHaveAccessibleName(new RegExp(stem.slice(0, 20)));
     expect(extremeRow).toHaveAccessibleName(/\.pdf/);
-    expect(extremeRow).toHaveAccessibleName(new RegExp(extremeName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
-    // The full folder path is also plain, wrapping DOM text.
+    expect(extremeRow).toHaveAccessibleName(
+      new RegExp(extremeName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")),
+    );
+    // Full folder path is plain wrapping DOM text; full absolute path is a tooltip.
     const folderWithoutTrailingSlash = extremeFolder.slice(0, -1);
     expect(extremeRow.querySelector(".result-file-folder")?.textContent).toBe(
       folderWithoutTrailingSlash,
+    );
+    expect(extremeRow.querySelector(".result-file-folder")).toHaveAttribute(
+      "title",
+      extremeDocument.path,
     );
     expect(extremeRow).toHaveTextContent(folderWithoutTrailingSlash);
 
@@ -1071,15 +1198,14 @@ describe("ResultsList grouped excerpts", () => {
       ),
     });
     const view = render(<ResultsList {...props} />);
-    expect(screen.getAllByTestId("result-excerpt")[0]).toHaveClass("is-selected");
-    expect(
-      screen
-        .getAllByTestId("result-excerpt")[0]
-        .querySelectorAll(".excerpt-source.is-selected"),
-    ).toHaveLength(1);
+    const card = screen.getByTestId("result-excerpt");
+    expect(card).toHaveClass("is-selected");
+    expect(card.querySelectorAll(".excerpt-file-item.is-selected")).toHaveLength(1);
+    expect(card.querySelectorAll(".excerpt-source.is-selected")).toHaveLength(1);
 
     view.rerender(<ResultsList {...props} selectedHit={null} />);
     expect(document.querySelectorAll(".excerpt-card.is-selected")).toHaveLength(0);
+    expect(document.querySelectorAll(".excerpt-file-item.is-selected")).toHaveLength(0);
     expect(document.querySelectorAll(".excerpt-source.is-selected")).toHaveLength(0);
     expect(document.querySelectorAll(".excerpt-passage.is-focused")).toHaveLength(0);
     expect(document.querySelectorAll(".result-file-row[aria-current]")).toHaveLength(0);
@@ -1087,7 +1213,7 @@ describe("ResultsList grouped excerpts", () => {
 });
 
 describe("ResultsList segmented view control", () => {
-  it("exposes an accessible two-choice segmented control with a non-colour selected cue", () => {
+  it("exposes an accessible two-choice segmented control defaulting to By document", () => {
     const { result } = duplicateFixture(4);
     render(<ResultsList {...resultsProps(result)} />);
     const group = screen.getByRole("group", { name: "Result view" });
@@ -1097,52 +1223,50 @@ describe("ResultsList segmented view control", () => {
       "Grouped excerpts",
       "By document",
     ]);
-    expect(buttons[0]).toHaveAttribute("aria-pressed", "true");
-    expect(buttons[1]).toHaveAttribute("aria-pressed", "false");
-    expect(buttons[0].querySelector(".results-view-segment-cue")).not.toBeNull();
-    expect(buttons[1].querySelector(".results-view-segment-cue")).toBeNull();
-
-    fireEvent.click(buttons[1]);
     expect(buttons[0]).toHaveAttribute("aria-pressed", "false");
     expect(buttons[1]).toHaveAttribute("aria-pressed", "true");
     expect(buttons[1].querySelector(".results-view-segment-cue")).not.toBeNull();
     expect(buttons[0].querySelector(".results-view-segment-cue")).toBeNull();
+
+    fireEvent.click(buttons[0]);
+    expect(buttons[0]).toHaveAttribute("aria-pressed", "true");
+    expect(buttons[1]).toHaveAttribute("aria-pressed", "false");
+    expect(buttons[0].querySelector(".results-view-segment-cue")).not.toBeNull();
+    expect(buttons[1].querySelector(".results-view-segment-cue")).toBeNull();
   });
 
   it("writes the preference only on an explicit mode choice, never on mount, refresh or disclosure", () => {
     const { result, groups } = duplicateFixture(4);
-    window.localStorage.setItem(RESULTS_VIEW_STORAGE_KEY, "by-document");
     const setItem = vi.spyOn(Storage.prototype, "setItem");
     const props = resultsProps(result);
 
     const view = render(<ResultsList {...props} />);
     const group = () => screen.getByRole("group", { name: "Result view" });
+    // Absent preference -> By document default, and nothing is written.
     expect(within(group()).getByRole("button", { name: "By document" })).toHaveAttribute(
       "aria-pressed",
       "true",
     );
-    expect(window.localStorage.getItem(RESULTS_VIEW_STORAGE_KEY)).toBe("by-document");
+    expect(window.localStorage.getItem(RESULTS_VIEW_STORAGE_KEY)).toBeNull();
     expect(setItem).not.toHaveBeenCalled();
 
     // Result refresh (new result object) does not write.
-    view.rerender(
-      <ResultsList
-        {...resultsProps({ ...result, query: result.query })}
-      />,
-    );
+    view.rerender(<ResultsList {...resultsProps({ ...result, query: result.query })} />);
     expect(setItem).not.toHaveBeenCalled();
 
-    // Disclosure (document collapse / expand) does not write.
+    // Disclosure (document expand / collapse, Expand all / Collapse all) does not write.
     const documents = () => screen.getAllByTestId("result-document");
-    fireEvent.click(documents()[0]);
-    expect(documents()[0]).toHaveAttribute("aria-expanded", "false");
-    expect(screen.getAllByTestId("result-location")).toHaveLength(3);
+    expect(documents()).toHaveLength(4);
     fireEvent.click(documents()[0]);
     expect(documents()[0]).toHaveAttribute("aria-expanded", "true");
-    expect(screen.getAllByTestId("result-location")).toHaveLength(4);
-    // Expand all / Collapse all are disclosure, not a mode choice.
-    fireEvent.click(screen.getByRole("button", { name: "Collapse all" }));
+    expect(screen.getAllByTestId("result-location")).toHaveLength(1);
+    fireEvent.click(documents()[0]);
+    expect(documents()[0]).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryAllByTestId("result-location")).toHaveLength(0);
     fireEvent.click(screen.getByRole("button", { name: "Expand all" }));
+    expect(screen.getAllByTestId("result-location")).toHaveLength(4);
+    fireEvent.click(screen.getByRole("button", { name: "Collapse all" }));
+    expect(screen.queryAllByTestId("result-location")).toHaveLength(0);
     expect(setItem).not.toHaveBeenCalled();
 
     // Changing the document filter does not write either.
@@ -1167,8 +1291,9 @@ describe("ResultsList segmented view control", () => {
     fireEvent.click(within(group()).getByRole("button", { name: "By document" }));
     expect(setItem).not.toHaveBeenCalled();
     expect(scrollTop).toBe(140);
+    expect(view.container.querySelector<HTMLElement>(".results-scroll")).toBe(scroll);
 
-    // An explicit choice writes exactly once with the versioned key.
+    // An explicit choice writes exactly once with the unchanged key.
     fireEvent.click(within(group()).getByRole("button", { name: "Grouped excerpts" }));
     expect(setItem).toHaveBeenCalledTimes(1);
     expect(setItem).toHaveBeenLastCalledWith(RESULTS_VIEW_STORAGE_KEY, "grouped");
@@ -1184,21 +1309,15 @@ describe("ResultsList segmented view control", () => {
     expect(setItem).toHaveBeenLastCalledWith(RESULTS_VIEW_STORAGE_KEY, "by-document");
   });
 
-  it("switches models, preserves expansion independently, and restores the saved choice", () => {
+  it("switches models, preserves expansion independently and restores the saved choice", () => {
     const { result } = duplicateFixture(4);
     const props = resultsProps(result);
     const view = render(<ResultsList {...props} />);
-    const virtualHeight = () =>
-      view.container.querySelector<HTMLElement>(".results-virtual")!.style.height;
+    const passageText =
+      "…we design experiments to find empirical answers. Human happiness is a major field of study…";
+    const multiHeight = multiExcerptHeight(4, visibleTextLength(passageText));
 
-    expect(
-      screen.getByText("Grouped excerpts", { selector: ".results-toolbar-label" }),
-    ).toBeInTheDocument();
-    // One measured grouped card: chrome + heading + two lines + four file rows
-    // (44px) + four locators (24px) + the 10px trailing gap.
-    expect(virtualHeight()).toBe(`${groupedCardHeight(4)}px`);
-    fireEvent.click(screen.getByRole("button", { name: "By document" }));
-
+    // Default: By document, all collapsed (no auto-expansion on a small set).
     expect(
       screen.getByText("Matches by document", { selector: ".results-toolbar-label" }),
     ).toBeInTheDocument();
@@ -1206,48 +1325,48 @@ describe("ResultsList segmented view control", () => {
       "aria-pressed",
       "true",
     );
-    expect(window.localStorage.getItem(RESULTS_VIEW_STORAGE_KEY)).toBe("by-document");
-    expect(screen.queryByTestId("result-excerpt")).toBeNull();
-    expect(screen.getByRole("button", { name: "Expand all" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Collapse all" })).toBeInTheDocument();
+    expect(screen.getAllByTestId("result-document")).toHaveLength(4);
+    expect(screen.queryAllByTestId("result-location")).toHaveLength(0);
+    expect(virtualHeight(view.container)).toBe(`${4 * collapsedDocHeight()}px`);
+
+    // Expand the first document only: its header joins its location row.
     let documents = screen.getAllByTestId("result-document");
-    expect(documents).toHaveLength(4);
-    expect(screen.getAllByTestId("result-location")).toHaveLength(4);
-    // Fresh document rows measured in the new model: expanded headers are
-    // joined (no gap, 56px) and each single location ends its card (gap, 120px).
-    expect(virtualHeight()).toBe(`${4 * 56 + 4 * 120}px`);
-
-    // Existing document expansion controls work and are tracked independently.
     fireEvent.click(documents[0]);
-    expect(documents[0]).toHaveAttribute("aria-expanded", "false");
-    expect(screen.getAllByTestId("result-location")).toHaveLength(3);
-    // The collapsed header is its own card and carries the trailing gap again.
-    expect(virtualHeight()).toBe(`${56 + ROW_GAP + 3 * 56 + 3 * 120}px`);
+    expect(documents[0]).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getAllByTestId("result-location")).toHaveLength(1);
+    expect(virtualHeight(view.container)).toBe(
+      `${joinedDocHeight() + locationRowHeight(1, true) + 3 * collapsedDocHeight()}px`,
+    );
 
+    // Switch to Grouped excerpts: multi-file card, no document list, no Expand all.
     fireEvent.click(screen.getByRole("button", { name: "Grouped excerpts" }));
     expect(
       screen.getByText("Grouped excerpts", { selector: ".results-toolbar-label" }),
     ).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "By document" })).toHaveAttribute(
-      "aria-pressed", "false",
+    expect(screen.getByRole("button", { name: "Grouped excerpts" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
     );
     expect(window.localStorage.getItem(RESULTS_VIEW_STORAGE_KEY)).toBe("grouped");
+    expect(screen.queryByTestId("result-document")).toBeNull();
+    expect(screen.queryByTestId("result-excerpt-file")).toBeNull();
     expect(screen.getAllByTestId("result-excerpt")).toHaveLength(1);
-    expect(screen.queryByTestId("result-location")).toBeNull();
     expect(screen.queryByRole("button", { name: "Expand all" })).toBeNull();
-    expect(virtualHeight()).toBe(`${groupedCardHeight(4)}px`);
+    expect(screen.queryByRole("button", { name: "Collapse all" })).toBeNull();
+    expect(virtualHeight(view.container)).toBe(`${multiHeight}px`);
 
-    // Returning to document view does not reset the per-document expansion.
+    // Returning to By document keeps the per-document expansion.
     fireEvent.click(screen.getByRole("button", { name: "By document" }));
     documents = screen.getAllByTestId("result-document");
-    expect(documents).toHaveLength(4);
-    expect(documents[0]).toHaveAttribute("aria-expanded", "false");
-    expect(documents[1]).toHaveAttribute("aria-expanded", "true");
-    expect(screen.getAllByTestId("result-location")).toHaveLength(3);
-    expect(virtualHeight()).toBe(`${56 + ROW_GAP + 3 * 56 + 3 * 120}px`);
+    expect(documents[0]).toHaveAttribute("aria-expanded", "true");
+    expect(documents[1]).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getAllByTestId("result-location")).toHaveLength(1);
+    expect(virtualHeight(view.container)).toBe(
+      `${joinedDocHeight() + locationRowHeight(1, true) + 3 * collapsedDocHeight()}px`,
+    );
 
     fireEvent.click(screen.getByRole("button", { name: "Collapse all" }));
-    expect(screen.queryByTestId("result-location")).toBeNull();
+    expect(screen.queryAllByTestId("result-location")).toHaveLength(0);
     expect(
       screen
         .getAllByTestId("result-document")
@@ -1257,11 +1376,17 @@ describe("ResultsList segmented view control", () => {
       "aria-pressed",
       "true",
     );
-    expect(virtualHeight()).toBe(`${4 * (56 + ROW_GAP)}px`);
+    expect(virtualHeight(view.container)).toBe(`${4 * collapsedDocHeight()}px`);
 
-    // A fresh mount restores the explicit By document choice from storage.
+    fireEvent.click(screen.getByRole("button", { name: "Expand all" }));
+    expect(screen.getAllByTestId("result-location")).toHaveLength(4);
+    expect(virtualHeight(view.container)).toBe(
+      `${4 * joinedDocHeight() + 4 * locationRowHeight(1, true)}px`,
+    );
+
+    // A fresh mount restores the explicit By document choice, collapsed.
     view.unmount();
-    const restored = render(<ResultsList {...resultsProps(result)} />);
+    const restored = render(<ResultsList {...props} />);
     expect(
       screen.getByText("Matches by document", { selector: ".results-toolbar-label" }),
     ).toBeInTheDocument();
@@ -1270,26 +1395,23 @@ describe("ResultsList segmented view control", () => {
       "true",
     );
     expect(screen.getAllByTestId("result-document")).toHaveLength(4);
-    expect(screen.queryByTestId("result-excerpt")).toBeNull();
-    expect(
-      restored.container.querySelector<HTMLElement>(".results-virtual")!.style.height,
-    ).toBe(`${4 * 56 + 4 * 120}px`);
+    expect(screen.queryAllByTestId("result-location")).toHaveLength(0);
+    expect(virtualHeight(restored.container)).toBe(`${4 * collapsedDocHeight()}px`);
 
     // Choosing grouped persists grouped, which a further mount restores.
     fireEvent.click(screen.getByRole("button", { name: "Grouped excerpts" }));
     expect(window.localStorage.getItem(RESULTS_VIEW_STORAGE_KEY)).toBe("grouped");
     restored.unmount();
-    const again = render(<ResultsList {...resultsProps(result)} />);
+    const again = render(<ResultsList {...props} />);
     expect(
       screen.getByText("Grouped excerpts", { selector: ".results-toolbar-label" }),
     ).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "By document" })).toHaveAttribute(
-      "aria-pressed", "false",
+    expect(screen.getByRole("button", { name: "Grouped excerpts" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
     );
     expect(screen.getAllByTestId("result-excerpt")).toHaveLength(1);
-    expect(
-      again.container.querySelector<HTMLElement>(".results-virtual")!.style.height,
-    ).toBe(`${groupedCardHeight(4)}px`);
+    expect(virtualHeight(again.container)).toBe(`${multiHeight}px`);
   });
 
   it("resets the scroll area to the top on each explicit toggle and keeps an in-memory fallback", () => {
@@ -1309,36 +1431,36 @@ describe("ResultsList segmented view control", () => {
       throw new DOMException("Storage is blocked", "SecurityError");
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "By document" }));
+    fireEvent.click(screen.getByRole("button", { name: "Grouped excerpts" }));
     expect(scrollTop).toBe(0);
     expect(container.querySelector<HTMLElement>(".results-scroll")).not.toBe(scroll);
-    expect(container.querySelector<HTMLElement>(".results-scroll")!.scrollTop).toBe(0);
-    expect(
-      screen.getByText("Matches by document", { selector: ".results-toolbar-label" }),
-    ).toBeInTheDocument();
-    expect(screen.getAllByTestId("result-document")).toHaveLength(4);
-
-    const documentScroll = container.querySelector<HTMLElement>(".results-scroll")!;
-    let documentScrollTop = 85;
-    Object.defineProperty(documentScroll, "scrollTop", {
-      configurable: true,
-      get: () => documentScrollTop,
-      set: (value: number) => {
-        documentScrollTop = value;
-      },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Grouped excerpts" }));
-    expect(documentScrollTop).toBe(0);
-    expect(container.querySelector<HTMLElement>(".results-scroll")).not.toBe(documentScroll);
     expect(container.querySelector<HTMLElement>(".results-scroll")!.scrollTop).toBe(0);
     expect(
       screen.getByText("Grouped excerpts", { selector: ".results-toolbar-label" }),
     ).toBeInTheDocument();
     expect(screen.getAllByTestId("result-excerpt")).toHaveLength(1);
+
+    const groupedScroll = container.querySelector<HTMLElement>(".results-scroll")!;
+    let groupedScrollTop = 85;
+    Object.defineProperty(groupedScroll, "scrollTop", {
+      configurable: true,
+      get: () => groupedScrollTop,
+      set: (value: number) => {
+        groupedScrollTop = value;
+      },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "By document" }));
+    expect(groupedScrollTop).toBe(0);
+    expect(container.querySelector<HTMLElement>(".results-scroll")).not.toBe(groupedScroll);
+    expect(container.querySelector<HTMLElement>(".results-scroll")!.scrollTop).toBe(0);
+    expect(
+      screen.getByText("Matches by document", { selector: ".results-toolbar-label" }),
+    ).toBeInTheDocument();
+    expect(screen.getAllByTestId("result-document")).toHaveLength(4);
     expect(setItem).toHaveBeenCalledTimes(2);
     expect(window.localStorage.getItem(RESULTS_VIEW_STORAGE_KEY)).toBeNull();
     // The in-memory fallback still shows the explicit choice.
-    expect(screen.getByRole("button", { name: "Grouped excerpts" })).toHaveAttribute(
+    expect(screen.getByRole("button", { name: "By document" })).toHaveAttribute(
       "aria-pressed",
       "true",
     );
@@ -1363,7 +1485,7 @@ describe("ResultsList By document joined cards", () => {
     });
     const secondLoc = makeLocation(803, [makeOccurrence({ excerptKey: 3, rawStart: 0, rawEnd: 6 })], {
       locator: { kind: "pdf_page", page: 2 },
-      locatorLabel: "Page 2",
+      locatorLabel: "PDF p.2",
     });
     const result = makeStageResult(
       [
@@ -1375,30 +1497,58 @@ describe("ResultsList By document joined cards", () => {
     return { first, second, firstLocA, firstLocB, secondLoc, result };
   }
 
-  it("joins each expanded header with its inset locations and keeps collapsed cards distinct", () => {
+  it("starts collapsed, then joins each expanded header with its inset locations and keeps collapsed cards distinct", () => {
     const { result } = joinedFixture();
     const view = render(<ResultsList {...resultsProps(result)} />);
-    fireEvent.click(screen.getByRole("button", { name: "By document" }));
+    // Default view is By document without touching storage.
+    expect(window.localStorage.getItem(RESULTS_VIEW_STORAGE_KEY)).toBeNull();
+    expect(
+      screen.getByText("Matches by document", { selector: ".results-toolbar-label" }),
+    ).toBeInTheDocument();
 
     const rowElements = () =>
       Array.from(view.container.querySelectorAll<HTMLElement>(".result-virtual-row"));
     const rowByKey = (key: string) =>
       view.container.querySelector<HTMLElement>(`.result-virtual-row[data-row-key="${key}"]`)!;
+    const sortedRows = () =>
+      rowElements().sort(
+        (left, right) => Number(left.dataset.index) - Number(right.dataset.index),
+      );
 
-    // Expected row order and geometry: header A (joined, 56), location A1
-    // (joined, 110), location A2 (card end, gap, 120), header B (joined, 56),
-    // location B1 (card end, gap, 120).
-    const expected = [
-      { key: "group-doc-first", joined: true, height: 56, part: "start" },
-      { key: "location-801", joined: true, height: 110, part: "body" },
-      { key: "location-802", joined: false, height: 110 + ROW_GAP, part: "end" },
-      { key: "group-doc-second", joined: true, height: 56, part: "start" },
-      { key: "location-803", joined: false, height: 110 + ROW_GAP, part: "end" },
-    ];
-    const rows = rowElements().sort(
-      (left, right) => Number(left.dataset.index) - Number(right.dataset.index),
+    // Nothing auto-expands: two collapsed compact cards, each with a peek line.
+    let rows = sortedRows();
+    expect(rows.map((row) => row.dataset.rowKey)).toEqual([
+      "group-doc-first",
+      "group-doc-second",
+    ]);
+    for (const row of rows) {
+      expect(row.classList.contains("is-joined")).toBe(false);
+      expect(row.querySelector(".doc-group")).toHaveClass("is-collapsed", "is-card-single");
+      expect(row.querySelector(".doc-group-peek")).not.toBeNull();
+      expect(row.querySelector(".doc-group-peek")?.querySelector("mark")).not.toBeNull();
+      expect(within(row).getByTestId("result-document")).toHaveAttribute(
+        "aria-expanded",
+        "false",
+      );
+    }
+    expect(rowByKey("group-doc-first").style.transform).toBe("translateY(0px)");
+    expect(rowByKey("group-doc-second").style.transform).toBe(
+      `translateY(${collapsedDocHeight()}px)`,
     );
+    expect(virtualHeight(view.container)).toBe(`${2 * collapsedDocHeight()}px`);
+
+    // Expand the first card: header + two location rows; second stays one card.
+    fireEvent.click(within(rowByKey("group-doc-first")).getByTestId("result-document"));
+
+    const expected = [
+      { key: "group-doc-first", joined: true, height: joinedDocHeight(), part: "start" },
+      { key: "location-801", joined: true, height: locationRowHeight(1, false), part: "body" },
+      { key: "location-802", joined: false, height: locationRowHeight(1, true), part: "end" },
+      { key: "group-doc-second", joined: false, height: collapsedDocHeight(), part: "single" },
+    ];
+    rows = sortedRows();
     expect(rows.map((row) => row.dataset.rowKey)).toEqual(expected.map((item) => item.key));
+    expect(rowElements()).toHaveLength(4);
 
     let offset = 0;
     for (const [index, item] of expected.entries()) {
@@ -1408,22 +1558,20 @@ describe("ResultsList By document joined cards", () => {
       expect(row.style.transform).toBe(`translateY(${offset}px)`);
       expect(measuredHeightOf(row)).toBe(item.height);
       expect(row.dataset.rowKey).toBe(item.key);
-      expect(resultRowKey(groupRow(result, item.key))).toBe(item.key);
       const segment = row.querySelector<HTMLElement>("[data-card-part]")!;
       expect(segment.dataset.cardPart).toBe(item.part);
       offset += item.height;
-      // Contiguity: the next row never overlaps this one and starts at its end.
       const next = rows[index + 1];
       if (next) {
         const nextStart = Number(/translateY\((-?[\d.]+)px\)/.exec(next.style.transform)![1]);
         expect(nextStart).toBe(offset);
       }
     }
-    expect(
-      view.container.querySelector<HTMLElement>(".results-virtual")!.style.height,
-    ).toBe(`${offset}px`);
+    expect(virtualHeight(view.container)).toBe(
+      `${joinedDocHeight() + locationRowHeight(1, false) + locationRowHeight(1, true) + collapsedDocHeight()}px`,
+    );
 
-    // Header A is a start segment that carries its file identity and counts.
+    // Expanded header A carries its file identity and counts inside the row button.
     const headerA = rowByKey("group-doc-first");
     expect(headerA.querySelector(".doc-group")).toHaveClass(
       "result-file-card",
@@ -1431,19 +1579,33 @@ describe("ResultsList By document joined cards", () => {
       "is-card-start",
     );
     expect(headerA.querySelector(".doc-group")).not.toHaveClass("is-collapsed");
-    expect(within(headerA).getByTestId("result-document")).toHaveAttribute(
-      "aria-expanded",
-      "true",
-    );
-    expect(within(headerA).getByTestId("result-document")).toHaveClass(
-      "result-file-row",
-    );
+    const documentButtonA = within(headerA).getByTestId("result-document");
+    expect(documentButtonA).toHaveAttribute("aria-expanded", "true");
+    expect(documentButtonA).toHaveClass("result-file-row", "compact-doc-row");
+    expect(documentButtonA).toHaveAttribute("data-document-id", "doc-first");
     expect(headerA.querySelector(".result-file-name")?.textContent).toBe("first-card.docx");
+    expect(headerA.querySelector(".doc-group-peek")).toBeNull();
     const counts = headerA.querySelector(".doc-group-counts")!;
     expect(counts.querySelector("strong")?.textContent).toBe("2 matches");
-    expect(counts.querySelector("span")?.textContent).toBe("2 locations");
+    expect(counts.querySelector("[data-testid='result-location-count']")?.textContent).toBe(
+      "2 locations",
+    );
+    expect(counts).toHaveAttribute("data-count-matches", "2");
+    expect(counts).toHaveAttribute("data-count-locations", "2");
 
-    // Locations are separate virtual rows, inset by the row wrapper, and carry
+    // Collapsed second card shows its counts (PDF counts pages) and one peek line.
+    const headerB = rowByKey("group-doc-second");
+    expect(headerB.querySelector(".doc-group")).toHaveClass("is-collapsed", "is-card-single");
+    const countsB = headerB.querySelector(".doc-group-counts")!;
+    expect(countsB.querySelector("strong")?.textContent).toBe("1 match");
+    expect(countsB.querySelector("[data-testid='result-location-count']")?.textContent).toBe(
+      "1 page",
+    );
+    const peekB = headerB.querySelector(".doc-group-peek") as HTMLElement;
+    expect(peekB.querySelector("mark")).toHaveTextContent("invite");
+    expect(peekB.textContent?.startsWith("…we design experiments to find invite")).toBe(true);
+
+    // Locations are separate virtual rows, inset by the row wrapper, with
     // joined classes so only the last segment closes the card.
     const locA1 = rowByKey("location-801");
     const locA2 = rowByKey("location-802");
@@ -1466,63 +1628,62 @@ describe("ResultsList By document joined cards", () => {
       "data-card-part",
       "end",
     );
+    expect(within(locA1).getByTestId("result-location")).toHaveAttribute(
+      "data-locator-label",
+      "Paragraph 1",
+    );
+    expect(within(locA2).getByTestId("result-location")).toHaveAttribute(
+      "data-locator-label",
+      "Paragraph 2",
+    );
 
-    // Collapsed card: one distinct card, no joined row, no gap row for hidden locations.
+    // Collapse the first card: one distinct card, no joined row, no hidden gap rows.
     fireEvent.click(within(rowByKey("group-doc-first")).getByTestId("result-document"));
     expect(rowByKey("location-801")).toBeNull();
     expect(rowByKey("location-802")).toBeNull();
     const collapsedA = rowByKey("group-doc-first");
     expect(collapsedA.classList.contains("is-joined")).toBe(false);
     expect(collapsedA.querySelector(".doc-group")).toHaveClass("is-collapsed", "is-card-single");
-    expect(collapsedA.querySelector(".doc-group")).not.toHaveClass("is-expanded");
     expect(within(collapsedA).getByTestId("result-document")).toHaveAttribute(
       "aria-expanded",
       "false",
     );
-    expect(collapsedA.querySelector(".doc-group")).toHaveAttribute(
-      "data-card-part",
-      "single",
-    );
     expect(collapsedA.querySelector(".doc-group-peek")).not.toBeNull();
-    // The collapsed header takes the trailing gap, and the other card shifts up.
-    expect(measuredHeightOf(collapsedA)).toBe(56 + ROW_GAP);
+    expect(measuredHeightOf(collapsedA)).toBe(collapsedDocHeight());
     expect(collapsedA.style.transform).toBe("translateY(0px)");
-    expect(rowByKey("group-doc-second").style.transform).toBe(`translateY(${56 + ROW_GAP}px)`);
-    expect(rowByKey("location-803").style.transform).toBe(
-      `translateY(${56 + ROW_GAP + 56}px)`,
+    expect(rowByKey("group-doc-second").style.transform).toBe(
+      `translateY(${collapsedDocHeight()}px)`,
     );
     expect(
       view.container.querySelector<HTMLElement>(".results-virtual")!.style.height,
-    ).toBe(`${56 + ROW_GAP + 56 + 110 + ROW_GAP}px`);
-    // Only the visible rows exist: no placeholder rows are rendered to draw borders.
-    expect(rowElements()).toHaveLength(3);
+    ).toBe(`${2 * collapsedDocHeight()}px`);
+    expect(rowElements()).toHaveLength(2);
 
-    // Re-expanding restores the joined geometry exactly, with new measurements.
-    fireEvent.click(within(rowByKey("group-doc-first")).getByTestId("result-document"));
-    expect(rowElements()).toHaveLength(5);
+    // Expand all: every header joins its own locations; Collapse all restores.
+    fireEvent.click(screen.getByRole("button", { name: "Expand all" }));
     expect(rowByKey("group-doc-first").style.transform).toBe("translateY(0px)");
-    expect(rowByKey("location-801").style.transform).toBe("translateY(56px)");
-    expect(rowByKey("location-802").style.transform).toBe("translateY(166px)");
-    expect(rowByKey("group-doc-second").style.transform).toBe("translateY(286px)");
-    expect(rowByKey("location-803").style.transform).toBe("translateY(342px)");
-    expect(
-      view.container.querySelector<HTMLElement>(".results-virtual")!.style.height,
-    ).toBe("462px");
+    expect(rowByKey("location-801").style.transform).toBe(`translateY(${joinedDocHeight()}px)`);
+    expect(rowByKey("location-802").style.transform).toBe(
+      `translateY(${joinedDocHeight() + locationRowHeight(1, false)}px)`,
+    );
+    expect(rowByKey("group-doc-second").style.transform).toBe(
+      `translateY(${joinedDocHeight() + locationRowHeight(1, false) + locationRowHeight(1, true)}px)`,
+    );
+    expect(rowElements()).toHaveLength(5);
+    fireEvent.click(screen.getByRole("button", { name: "Collapse all" }));
+    expect(rowElements()).toHaveLength(2);
+    expect(screen.queryAllByTestId("result-location")).toHaveLength(0);
   });
 
   it("keeps the exact evidence payload from expanded locations and their occurrences", () => {
     const { result, firstLocA, firstLocB, secondLoc } = joinedFixture();
     const onSelect = vi.fn();
     render(<SelectionHarness result={result} onSelect={onSelect} />);
-    fireEvent.click(screen.getByRole("button", { name: "By document" }));
 
-    // Collapse keeps only headers; the header toggles expansion but selects nothing.
-    fireEvent.click(screen.getByRole("button", { name: "Collapse all" }));
-    expect(onSelect).not.toHaveBeenCalled();
+    // Collapsed rows only toggle; disclosing never selects a hit.
     const headers = screen.getAllByTestId("result-document");
     expect(headers).toHaveLength(2);
     expect(screen.queryAllByTestId("result-location")).toHaveLength(0);
-
     for (const header of headers) fireEvent.click(header);
     expect(onSelect).not.toHaveBeenCalled();
     const locations = screen.getAllByTestId("result-location");
@@ -1541,6 +1702,12 @@ describe("ResultsList By document joined cards", () => {
     const hit = onSelect.mock.calls.at(-1)![0] as SelectedHit;
     expect(hit.occurrences).toBe(firstLocA.occurrences);
 
+    // The location header opens the first occurrence at that location too.
+    fireEvent.click(within(firstLocation).getAllByRole("button")[0]);
+    expect(onSelect).toHaveBeenLastCalledWith(
+      selectedHitFor(firstDocument, firstLocA, occurrenceA, result),
+    );
+
     const secondLocation = locations[1];
     fireEvent.click(within(secondLocation).getAllByRole("button")[1]);
     expect(onSelect).toHaveBeenLastCalledWith(
@@ -1555,20 +1722,25 @@ describe("ResultsList By document joined cards", () => {
       selectedHitFor(result.groups[1].document, secondLoc, secondLoc.occurrences[0], result),
     );
     expect(thirdLocation).toHaveClass("is-selected");
+    expect(secondLocation).not.toHaveClass("is-selected");
+    // The selected location's document header is marked current.
+    expect(screen.getAllByTestId("result-document")[1]).toHaveAttribute("aria-current", "true");
+    expect(screen.getAllByTestId("result-document")[0]).not.toHaveAttribute("aria-current");
   });
 
-  it("remembers per-document expansion and owner badges on By document headers", () => {
-    const { result, first, second } = joinedFixture();
+  it("remembers per-document expansion, owner badges and propagates owners from locations", () => {
+    const { result, first, second, firstLocA } = joinedFixture();
     result.groups[0].ownerLibraryIds = ["lib-first"];
+    result.groups[0].versionMismatch = true;
     result.groups[1].ownerLibraryIds = ["lib-second"];
+    const onSelect = vi.fn();
     render(
-      <ResultsList
-        {...resultsProps(result, {
-          libraryNames: { "lib-first": "First Library", "lib-second": "Second Library" },
-        })}
+      <SelectionHarnessWithNames
+        result={result}
+        onSelect={onSelect}
+        libraryNames={{ "lib-first": "First Library", "lib-second": "Second Library" }}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: "By document" }));
     const headers = screen.getAllByTestId("result-document");
     expect(headers.map((header) => header.getAttribute("data-document-name"))).toEqual([
       first.displayName,
@@ -1579,44 +1751,74 @@ describe("ResultsList By document joined cards", () => {
         .getAllByTestId("result-owner-badge")
         .map((badge) => normalizedText(badge)),
     ).toEqual(["First Library"]);
+    expect(within(headers[0]).getByTestId("result-version-flag")).toHaveTextContent(
+      "Owner versions differ",
+    );
     expect(
       within(headers[1])
         .getAllByTestId("result-owner-badge")
         .map((badge) => normalizedText(badge)),
     ).toEqual(["Second Library"]);
-    // Location rows do not repeat owner badges.
-    expect(
-      screen
-        .getAllByTestId("result-location")
-        .every((location) => within(location).queryAllByTestId("result-owner-badge").length === 0),
-    ).toBe(true);
-    // Header file identity carries full name + quiet folder path.
+    expect(within(headers[1]).queryByTestId("result-version-flag")).toBeNull();
+    // Header file identity carries full name + quiet folder path and full-path tooltip.
     expect(headers[0].querySelector(".result-file-folder")?.textContent).toBe("cards");
+    expect(headers[0].querySelector(".result-file-folder")).toHaveAttribute(
+      "title",
+      first.path,
+    );
+
+    // Expand only the first document; badges stay on headers, not on location rows.
+    fireEvent.click(headers[0]);
+    expect(headers[0]).toHaveAttribute("aria-expanded", "true");
+    expect(headers[1]).toHaveAttribute("aria-expanded", "false");
+    const locations = screen.getAllByTestId("result-location");
+    expect(locations).toHaveLength(2);
+    expect(
+      locations.every(
+        (location) => within(location).queryAllByTestId("result-owner-badge").length === 0,
+      ),
+    ).toBe(true);
+
+    // Selecting a hit in the expanded location propagates combined ownership.
+    fireEvent.click(
+      within(locations[0]).getAllByRole("button")[0],
+    );
+    const hit = onSelect.mock.calls.at(-1)![0] as SelectedHit;
+    expect(hit.document.id).toBe(first.id);
+    expect(hit.blockId).toBe(firstLocA.blockId);
+    expect(hit.ownerLibraryIds).toEqual(["lib-first"]);
+    expect(hit.versionMismatch).toBe(true);
+    expect(headers[0]).toHaveAttribute("aria-current", "true");
   });
 });
 
-function groupRow(result: StageResult, key: string): ResultRow {
-  const index = result.groups.findIndex((group) => `group-${group.document.id}` === key);
-  if (index >= 0) return { type: "group", groupIndex: index, group: result.groups[index] };
-  for (const [groupIndex, group] of result.groups.entries()) {
-    const locationIndex = group.locations.findIndex(
-      (location) => `location-${location.blockId}` === key,
-    );
-    if (locationIndex >= 0) {
-      return {
-        type: "location",
-        groupIndex,
-        group,
-        locationIndex,
-        location: group.locations[locationIndex],
-      };
-    }
-  }
-  throw new Error(`Unknown row key ${key}`);
+function SelectionHarnessWithNames({
+  result,
+  onSelect,
+  libraryNames,
+}: {
+  result: StageResult;
+  onSelect: (hit: SelectedHit) => void;
+  libraryNames?: Record<string, string>;
+}) {
+  const [hit, setHit] = useState<SelectedHit | null>(null);
+  return (
+    <ResultsList
+      {...resultsProps(result, {
+        selectedHit: hit,
+        libraryNames,
+        onSelectHit: (next) => {
+          onSelect(next);
+          setHit(next);
+        },
+      })}
+    />
+  );
 }
 
 describe("ResultsList document filtering", () => {
-  it("projects only the filtered document first and restores all groups when cleared", () => {
+  it("projects only the filtered document in grouped view and restores all groups when cleared", () => {
+    useGroupedView();
     const { documents, groups, result } = duplicateFixture(4);
     const onClearDocumentFilter = vi.fn();
     const base = resultsProps(result);
@@ -1631,53 +1833,63 @@ describe("ResultsList document filtering", () => {
     expect(
       screen.getByText("Grouped excerpts", { selector: ".results-toolbar-label" }),
     ).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "By document" })).toHaveAttribute(
+    expect(screen.getByRole("button", { name: "Grouped excerpts" })).toHaveAttribute(
       "aria-pressed",
-      "false",
+      "true",
     );
     // Raw headline totals remain those of the complete search.
     expect(screen.getByText("4 documents · 4 matches on 4 locations")).toBeInTheDocument();
 
-    let card = screen.getByTestId("result-excerpt");
-    // The filtered card holds one document, so there is no multi-document heading.
-    expect(within(card).queryByTestId("result-excerpt-heading")).toBeNull();
-    expect(within(card).queryByText(/Found in/)).toBeNull();
-    expect(within(card).queryByText(/Sources \(/)).toBeNull();
-    let rows = within(card).getAllByTestId("result-excerpt-source");
-    expect(rows).toHaveLength(1);
-    expect(rows[0].querySelector(".result-file-name")?.textContent).toBe(
+    // The shared excerpt is single-file within the filter, so it folds into the one file entry.
+    expect(screen.queryAllByTestId("result-excerpt")).toHaveLength(0);
+    let entry = screen.getByTestId("result-excerpt-file");
+    expect(entry).toHaveAttribute("data-document-id", documents[1].id);
+    expect(entry.querySelector(".result-file-name")?.textContent).toBe(
       documents[1].displayName,
     );
-    expect(rows[0].querySelector(".result-format-tile")).toHaveTextContent("DOCX");
-    expect(rows[0]).toHaveAttribute("data-document-name", documents[1].displayName);
-    expect(within(card).getAllByTestId("result-locator").map(normalizedText)).toEqual([
-      "Paragraph 39",
-    ]);
+    expect(entry.querySelector(".result-format-tile")).toHaveTextContent("DOCX");
+    expect(entry).toHaveAttribute("data-count-matches", "1");
+    expect(entry).toHaveAttribute("data-count-locations", "1");
+    expect(document.querySelector(".result-virtual-row")?.textContent).not.toContain(
+      "Paragraph 38",
+    );
+    expect(document.body.textContent).not.toContain("SS_UTP14_P1_RP_SE.docx");
+    expect(document.body.textContent).not.toContain("UTP14 Reading.pdf");
+    expect(window.localStorage.getItem(RESULTS_VIEW_STORAGE_KEY)).toBe("grouped");
+
+    expandEntry(entry);
+    const card = screen.getByTestId("result-excerpt");
+    expect(card).toHaveAttribute("data-excerpt-key", "77");
+    expect(card).toHaveAttribute("data-card-layout", "one-document");
+    const locators = within(card).getAllByTestId("result-locator");
+    expect(locators.map(normalizedText)).toEqual(["Paragraph 39"]);
     expect(card.textContent).not.toContain("Paragraph 38");
     expect(card.textContent).not.toContain("Paragraph 40");
     expect(card.textContent).not.toContain("UTP14 Reading");
-    expect(card.textContent).not.toContain("SS_UTP14_P1_RP_SE.docx");
-    expect(window.localStorage.getItem(RESULTS_VIEW_STORAGE_KEY)).toBeNull();
+    expect(window.localStorage.getItem(RESULTS_VIEW_STORAGE_KEY)).toBe("grouped");
 
     fireEvent.click(screen.getByRole("button", { name: "Show all results for this search" }));
     expect(onClearDocumentFilter).toHaveBeenCalledTimes(1);
 
     view.rerender(<ResultsList {...base} />);
-    card = screen.getByTestId("result-excerpt");
-    expect(normalizedText(within(card).getByTestId("result-excerpt-heading"))).toBe(
+    expect(screen.queryByTestId("result-excerpt-file")).toBeNull();
+    const restoredCard = screen.getByTestId("result-excerpt");
+    expect(normalizedText(within(restoredCard).getByTestId("result-excerpt-heading"))).toBe(
       "Same passage in 4 documents",
     );
-    rows = within(card).getAllByTestId("result-excerpt-source");
+    const rows = within(restoredCard).getAllByTestId("result-excerpt-source");
     expect(rows).toHaveLength(4);
     expect(rows.map((row) => row.querySelector(".result-file-name")?.textContent)).toEqual(
       documents.map((document) => document.displayName),
     );
-    expect(
-      view.container.querySelector<HTMLElement>(".results-virtual")!.style.height,
-    ).toBe(`${groupedCardHeight(4)}px`);
+    const passageText =
+      "…we design experiments to find empirical answers. Human happiness is a major field of study…";
+    expect(virtualHeight(view.container)).toBe(
+      `${multiExcerptHeight(4, visibleTextLength(passageText))}px`,
+    );
   });
 
-  it("keeps By document preference and titles while the filter changes", () => {
+  it("keeps By document titles and per-document expansion by ID while the filter changes", () => {
     const { documents, groups, result } = duplicateFixture(4);
     const onClearDocumentFilter = vi.fn();
     const base = resultsProps(result);
@@ -1689,8 +1901,7 @@ describe("ResultsList document filtering", () => {
       />,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "By document" }));
-    expect(window.localStorage.getItem(RESULTS_VIEW_STORAGE_KEY)).toBe("by-document");
+    // Default By document, filtered: one collapsed document row, no auto-expansion.
     expect(
       screen.getByText("Matches in this document", { selector: ".results-toolbar-label" }),
     ).toBeInTheDocument();
@@ -1698,53 +1909,81 @@ describe("ResultsList document filtering", () => {
       "aria-pressed",
       "true",
     );
+    expect(window.localStorage.getItem(RESULTS_VIEW_STORAGE_KEY)).toBeNull();
     expect(screen.getByText("4 documents · 4 matches on 4 locations")).toBeInTheDocument();
     let renderedDocuments = screen.getAllByTestId("result-document");
     expect(renderedDocuments).toHaveLength(1);
-    expect(renderedDocuments[0]).toHaveAttribute("data-document-name", documents[1].displayName);
-    expect(screen.getAllByTestId("result-location")).toHaveLength(1);
+    expect(renderedDocuments[0]).toHaveAttribute("data-document-id", documents[1].id);
+    expect(renderedDocuments[0]).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryAllByTestId("result-location")).toHaveLength(0);
+    expect(screen.queryByText(/SS_UTP14_P1_RP_SE/)).toBeNull();
 
-    // Simulate the App clearing the filter while the same ResultsList stays mounted.
+    // Expand the filtered document, then clear the filter while ResultsList stays mounted.
+    fireEvent.click(renderedDocuments[0]);
+    expect(renderedDocuments[0]).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getAllByTestId("result-location")).toHaveLength(1);
+    expect(screen.getByTestId("result-location")).toHaveAttribute(
+      "data-locator-label",
+      "Paragraph 39",
+    );
+    expect(
+      within(screen.getByTestId("result-location")).getByRole("button", {
+        name: /Paragraph 39, 1 match/,
+      }),
+    ).toHaveClass("location-header");
+
     view.rerender(<ResultsList {...base} />);
     expect(
       screen.getByText("Matches by document", { selector: ".results-toolbar-label" }),
     ).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "By document" })).toHaveAttribute(
-      "aria-pressed",
-      "true",
-    );
-    expect(window.localStorage.getItem(RESULTS_VIEW_STORAGE_KEY)).toBe("by-document");
+    expect(window.localStorage.getItem(RESULTS_VIEW_STORAGE_KEY)).toBeNull();
     renderedDocuments = screen.getAllByTestId("result-document");
     expect(renderedDocuments).toHaveLength(4);
-    expect(screen.getAllByTestId("result-location")).toHaveLength(4);
+    // Expansion follows the returned document ID across the filter change.
+    expect(renderedDocuments[1]).toHaveAttribute("data-document-id", documents[1].id);
+    expect(renderedDocuments[1]).toHaveAttribute("aria-expanded", "true");
+    expect(renderedDocuments[0]).toHaveAttribute("aria-expanded", "false");
+    expect(renderedDocuments[2]).toHaveAttribute("aria-expanded", "false");
+    expect(renderedDocuments[3]).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getAllByTestId("result-location")).toHaveLength(1);
+    expect(screen.getByTestId("result-location")).toHaveAttribute(
+      "data-card-document",
+      documents[1].id,
+    );
     expect(screen.queryByTestId("result-excerpt")).toBeNull();
 
-    // Grouped view under a filter also leaves the preference untouched.
+    // Explicit grouped choice persists across filter changes; the grouped view
+    // filters without writing the preference again.
     fireEvent.click(screen.getByRole("button", { name: "Grouped excerpts" }));
     expect(window.localStorage.getItem(RESULTS_VIEW_STORAGE_KEY)).toBe("grouped");
     view.rerender(<ResultsList {...base} documentFilter={groups[0]} />);
     expect(
       screen.getByText("Grouped excerpts", { selector: ".results-toolbar-label" }),
     ).toBeInTheDocument();
-    const filteredCard = screen.getByTestId("result-excerpt");
-    expect(filteredCard.querySelector(".result-file-name")?.textContent).toBe(
+    const filteredEntry = screen.getByTestId("result-excerpt-file");
+    expect(filteredEntry.querySelector(".result-file-name")?.textContent).toBe(
       documents[0].displayName,
     );
-    expect(within(filteredCard).queryByText(/Found in/)).toBeNull();
     expect(window.localStorage.getItem(RESULTS_VIEW_STORAGE_KEY)).toBe("grouped");
   });
 });
 
-describe("result row models", () => {
+describe("result row models (re-exported from ResultsList)", () => {
   it("builds unique stable keys for grouped and expanded document rows without collisions", () => {
     const { result } = duplicateFixture(4);
     const excerpts = projectExcerptGroups(result.groups);
-    const groupedRows = buildResultRows("grouped", result.groups, excerpts, new Set([0, 1]));
-    expect(groupedRows.map((row) => row.type)).toEqual(["excerpt"]);
-    const groupedKeys = groupedRows.map(resultRowKey);
-    expect(groupedKeys).toEqual(["excerpt-77"]);
+    const empty = {
+      documents: new Set<string>(),
+      excerptFiles: new Set<string>(),
+      excerptSources: new Set<string>(),
+    };
 
-    const collapsedDocumentRows = buildResultRows("by-document", result.groups, excerpts, new Set());
+    // Grouped: the shared excerpt is one multi-file card, no folded entries.
+    const groupedRows = buildResultRows("grouped", result.groups, excerpts, empty);
+    expect(groupedRows.map((row) => row.type)).toEqual(["excerpt"]);
+    expect(groupedRows.map(resultRowKey)).toEqual(["excerpt-77"]);
+
+    const collapsedDocumentRows = buildResultRows("by-document", result.groups, excerpts, empty);
     expect(collapsedDocumentRows.map((row) => row.type)).toEqual([
       "group",
       "group",
@@ -1758,12 +1997,10 @@ describe("result row models", () => {
       "group-doc-4",
     ]);
 
-    const mixedDocumentRows = buildResultRows(
-      "by-document",
-      result.groups,
-      excerpts,
-      new Set([0, 2]),
-    );
+    const mixedDocumentRows = buildResultRows("by-document", result.groups, excerpts, {
+      ...empty,
+      documents: new Set(["doc-1", "doc-3"]),
+    });
     expect(mixedDocumentRows.map((row) => row.type)).toEqual([
       "group",
       "location",
@@ -1790,16 +2027,33 @@ describe("result row models", () => {
     ]);
     const collisionExcerpts = projectExcerptGroups([collisionResult]);
     const collisionRows: ResultRow[] = [
-      ...buildResultRows("by-document", [collisionResult], collisionExcerpts, new Set([0])),
-      ...buildResultRows("grouped", [collisionResult], collisionExcerpts, new Set()),
+      ...buildResultRows("by-document", [collisionResult], collisionExcerpts, {
+        ...empty,
+        documents: new Set(["doc-x"]),
+      }),
+      ...buildResultRows("grouped", [collisionResult], collisionExcerpts, empty),
     ];
     const allKeys = collisionRows.map(resultRowKey);
-    expect(allKeys).toEqual(["group-doc-x", "location-1", "excerpt-0"]);
+    expect(allKeys).toEqual([
+      "group-doc-x",
+      "location-1",
+      "excerptfile-doc-x",
+    ]);
     expect(new Set(allKeys).size).toBe(allKeys.length);
+
+    // A folded entry's inline excerpt keeps the plain excerpt-<key> key that a
+    // multi-file card would use, and the two can never both own the same key.
+    const foldedKeys = buildResultRows("grouped", [collisionResult], collisionExcerpts, {
+      ...empty,
+      excerptFiles: new Set(["doc-x"]),
+    }).map(resultRowKey);
+    expect(foldedKeys).toEqual(["excerptfile-doc-x", "excerpt-0"]);
   });
 });
 
-
+/* ------------------------------------------------------------------------ *
+ * EvidencePane UTF-8 evidence rendering (kept in this file from v0.4.0)
+ * ------------------------------------------------------------------------ */
 
 function hasLoneSurrogate(text: string): boolean {
   for (let index = 0; index < text.length; index += 1) {
@@ -1926,6 +2180,7 @@ describe("EvidencePane UTF-8 evidence rendering", () => {
         onRetry={vi.fn()}
         onOpenOriginal={vi.fn()}
         onOpenPdfPage={vi.fn()}
+        onRevealOriginal={vi.fn()}
         onCopyCitation={vi.fn()}
       />,
     );

@@ -11213,3 +11213,254 @@ overlap-a/shared.txt — Line 3"##, "single-library citations drifted from the f
     assert!(!frozen.occurrence_csv.contains("owner_"), "single occurrence CSV has no owner columns");
     assert!(!frozen.shortlist_csv.contains("owner_"), "single shortlist CSV has no owner columns");
 }
+
+// ---------------------------------------------------------------------------
+// v0.4.1 preview-only narrowing: identical preview answers across chunk
+// boundaries, skipped inputs and overlapping libraries. Synthetic TempDir data.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn v041_preview_narrowed_reads_match_full_reference_across_chunk_boundaries() {
+    let data = TempDir::new().unwrap();
+    let corpus = TempDir::new().unwrap();
+
+    // Destination library: 3 documents in its own folder.
+    let dest_folder = corpus.path().join("Dest");
+    write_file(&dest_folder.join("d1.txt"), "dest one\n");
+    write_file(&dest_folder.join("d2.md"), "# dest two\n");
+    write_file(&dest_folder.join("d3.txt"), "dest three\n");
+
+    // 950 documents: more than one 900-key chunk for the narrowed membership
+    // and overlap lookups.
+    let bulk_folder = corpus.path().join("Shared Bulk");
+    for i in 0..950 {
+        write_file(
+            &bulk_folder.join(format!("f{i:03}.txt")),
+            &format!("bulk {i}\n"),
+        );
+    }
+
+    // A small fresh folder with one supported and one unsupported file.
+    let fresh_folder = corpus.path().join("Fresh");
+    write_file(&fresh_folder.join("n1.txt"), "fresh one\n");
+    write_file(&fresh_folder.join("n2.xyz"), "fresh unsupported\n");
+
+    let engine = p0b_open_text_engine(data.path());
+    let dest_arg = dunce::canonicalize(&dest_folder)
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    let bulk_arg = dunce::canonicalize(&bulk_folder)
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    let dest_file_arg = dunce::canonicalize(dest_folder.join("d1.txt"))
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    let fresh_arg = dunce::canonicalize(&fresh_folder)
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+
+    let dest_id = pc_add_library(&engine, "Destination", &[dest_arg.clone()], true);
+    let other_a_id = pc_add_library(&engine, "Other A", &[bulk_arg.clone()], true);
+    let other_b_id = pc_add_library(&engine, "Other B", &[bulk_arg.clone()], true);
+
+    // Independent full-set reference: every existing document outside the
+    // destination that shares a path_key with an addable source's documents,
+    // in the order the original full read returned (library_id, id).
+    let expected_overlaps: Vec<(String, String)> = {
+        let conn = Connection::open(engine.database_path()).unwrap();
+        let mut statement = conn
+            .prepare(
+                "SELECT library_id, id FROM documents WHERE library_id <> ?1
+                 ORDER BY library_id ASC, id ASC",
+            )
+            .unwrap();
+        statement
+            .query_map([&dest_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect()
+    };
+    assert_eq!(
+        expected_overlaps.len(),
+        1900,
+        "950 documents in each of the two other libraries"
+    );
+    for (library_id, _) in &expected_overlaps {
+        assert!(library_id == &other_a_id || library_id == &other_b_id);
+    }
+
+    let before_counts = immutable_counts(&engine);
+
+    // 1) Shared Bulk vs the destination: addable, all new to dest, overlapping
+    //    both other libraries in (library_id, id) order.
+    let bulk_preview = engine
+        .preview_sources_for_destination(&[bulk_arg.clone()], true, Some(&dest_id))
+        .unwrap();
+    assert_eq!(bulk_preview.valid_count, 1);
+    assert_eq!(bulk_preview.addable_count, 1);
+    assert_eq!(bulk_preview.new_document_count, 950);
+    assert_eq!(bulk_preview.existing_document_count, 0);
+    assert_eq!(bulk_preview.overlap_document_count, 1900);
+    assert_eq!(bulk_preview.overlaps.len(), 1900);
+    let actual_overlaps: Vec<(String, String)> = bulk_preview
+        .overlaps
+        .iter()
+        .map(|overlap| (overlap.library_id.clone(), overlap.document_id.clone()))
+        .collect();
+    assert_eq!(
+        actual_overlaps, expected_overlaps,
+        "overlap rows keep the full read's (library_id, id) order across chunks"
+    );
+    for overlap in &bulk_preview.overlaps {
+        assert_eq!(overlap.input, bulk_arg);
+        assert_eq!(overlap.resolved_path, bulk_arg);
+        assert_eq!(overlap.status, DocumentStatus::Pending);
+        assert!(overlap.library_id == other_a_id || overlap.library_id == other_b_id);
+    }
+
+    // 2) Mixed selection: addable bulk folder, an already-known destination
+    //    document addressed directly, a fresh folder, a duplicate bulk input
+    //    (skipped as duplicate) and a missing path.
+    let missing = corpus
+        .path()
+        .join("Missing")
+        .to_string_lossy()
+        .to_string();
+    let mixed_inputs = vec![
+        bulk_arg.clone(),
+        dest_file_arg.clone(),
+        fresh_arg.clone(),
+        bulk_arg.clone(),
+        missing.clone(),
+    ];
+    let mixed = engine
+        .preview_sources_for_destination(&mixed_inputs, true, Some(&dest_id))
+        .unwrap();
+    assert_eq!(mixed.valid_count, 4);
+    assert_eq!(mixed.items.len(), 5);
+    assert!(mixed.items[4].error.is_some());
+    assert_eq!(
+        mixed.addable_count, 3,
+        "bulk + direct destination file + fresh folder"
+    );
+    assert_eq!(
+        mixed.new_document_count, 952,
+        "950 bulk + 2 fresh (one unsupported still inserted as a document)"
+    );
+    assert_eq!(
+        mixed.existing_document_count, 1,
+        "d1.txt is already known in the destination"
+    );
+    assert_eq!(mixed.overlap_document_count, 1900);
+    assert_eq!(mixed.overlaps.len(), 1900);
+    assert_eq!(mixed.skipped.len(), 2);
+    assert_eq!(mixed.skipped[0].input, bulk_arg);
+    assert!(
+        mixed.skipped[0].reason.contains("duplicates another path"),
+        "{}",
+        mixed.skipped[0].reason
+    );
+    assert_eq!(mixed.skipped[1].input, missing);
+    assert_eq!(mixed.skipped[1].reason, mixed.items[4].error.clone().unwrap());
+    let mixed_overlaps: Vec<(String, String)> = mixed
+        .overlaps
+        .iter()
+        .map(|overlap| (overlap.library_id.clone(), overlap.document_id.clone()))
+        .collect();
+    assert_eq!(mixed_overlaps, expected_overlaps);
+    assert!(
+        mixed.overlaps.iter().all(|overlap| overlap.input == bulk_arg),
+        "every overlap resolves to the first addable source contributing the key"
+    );
+
+    // 3) Already-registered source: skipped, yet its documents still count as
+    //    existing in the destination (candidate keys of skipped inputs count).
+    let dest_preview = engine
+        .preview_sources_for_destination(&[dest_arg.clone()], true, Some(&dest_id))
+        .unwrap();
+    assert_eq!(dest_preview.addable_count, 0);
+    assert_eq!(dest_preview.new_document_count, 0);
+    assert_eq!(dest_preview.existing_document_count, 3);
+    assert_eq!(dest_preview.overlap_document_count, 0);
+    assert!(dest_preview.overlaps.is_empty());
+    assert_eq!(dest_preview.skipped.len(), 1);
+    assert!(
+        dest_preview.skipped[0].reason.contains("already in the library"),
+        "{}",
+        dest_preview.skipped[0].reason
+    );
+
+    // 4) New-library destination: the legacy wrapper and the explicit None
+    //    destination return identical responses; every existing copy overlaps.
+    let legacy = engine.preview_sources(&mixed_inputs, true);
+    let new_dest = engine
+        .preview_sources_for_destination(&mixed_inputs, true, None)
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&legacy).unwrap(),
+        serde_json::to_value(&new_dest).unwrap()
+    );
+    assert_eq!(new_dest.addable_count, 3);
+    assert_eq!(new_dest.new_document_count, 953);
+    assert_eq!(new_dest.existing_document_count, 0);
+    assert_eq!(
+        new_dest.overlap_document_count, 1901,
+        "1900 copies in Other A/B plus d1.txt in Destination"
+    );
+    let new_overlap_ids: HashSet<(String, String)> = new_dest
+        .overlaps
+        .iter()
+        .map(|overlap| (overlap.library_id.clone(), overlap.document_id.clone()))
+        .collect();
+    assert_eq!(new_overlap_ids.len(), 1901);
+
+    // 5) Missing destination stays NotFound, and preview stays read-only.
+    let missing_dest = engine.preview_sources_for_destination(
+        &[bulk_arg.clone()],
+        true,
+        Some("no-such-library-id"),
+    );
+    assert!(matches!(
+        missing_dest,
+        Err(cluedocs_core::ClueDocsError::NotFound)
+    ));
+    assert_eq!(
+        immutable_counts(&engine),
+        before_counts,
+        "preview never mutates libraries, sources, documents or blocks"
+    );
+
+    // 6) The add path still records physical file identity for the very same
+    //    files (the preview-only scan skipped the probe, add_sources did not).
+    let added = engine
+        .add_sources(None, Some("Identity Check"), &[fresh_arg.clone()], true)
+        .unwrap();
+    let conn = Connection::open(engine.database_path()).unwrap();
+    let identities: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM documents WHERE library_id = ?1 AND physical_file_key IS NOT NULL",
+            [&added.library.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        identities, 2,
+        "add_sources still probes physical identity for every inserted document"
+    );
+
+    // 7) After the fresh folder is added, previewing it against the new
+    //    library reports it as already registered with its two rows existing.
+    let added_preview = engine
+        .preview_sources_for_destination(&[fresh_arg], true, Some(&added.library.id))
+        .unwrap();
+    assert_eq!(added_preview.addable_count, 0);
+    assert_eq!(added_preview.new_document_count, 0);
+    assert_eq!(added_preview.existing_document_count, 2);
+    assert_eq!(added_preview.skipped.len(), 1);
+}

@@ -140,8 +140,8 @@ export function LibraryHome({
             </div>
           </div>
           <button className="glance-link" onClick={onOpenCoverage}>
-            <ShieldCheck size={15} /> See exactly what is and isn’t searchable
-            <ArrowRight size={15} />
+            <ShieldCheck size={16} aria-hidden="true" /> See exactly what is and isn’t searchable
+            <ArrowRight size={16} aria-hidden="true" />
           </button>
         </div>
       )}
@@ -153,7 +153,7 @@ export function LibraryHome({
               <span className="eyebrow">Saved locally</span>
               <h3>Continue a recent search</h3>
             </div>
-            <FolderClock size={18} aria-hidden="true" />
+            <FolderClock size={16} aria-hidden="true" />
           </div>
           <div className="recent-grid">
             {recent.map((item) => (

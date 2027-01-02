@@ -1,0 +1,1627 @@
+{
+  "schema": 1,
+  "appVersion": "0.4.1",
+  "capturedAt": "2027-01-02T12:54:11.159Z",
+  "corpus": "Harborlight Research + Overlap and Same Name",
+  "cases": {
+    "harborlightStage1": {
+      "request": {
+        "query": "social media post",
+        "mode": "exact",
+        "matchCase": false,
+        "scope": "library"
+      },
+      "result": {
+        "query": "social media post",
+        "mode": "exact",
+        "matchCase": false,
+        "scopeKind": "library",
+        "scopeDocumentCount": 9,
+        "matchedDocumentCount": 5,
+        "matchedLocationCount": 7,
+        "totalOccurrences": 7,
+        "removedDocumentCount": 4,
+        "formatBreakdown": [
+          {
+            "format": "pdf",
+            "documents": 2,
+            "locations": 3,
+            "occurrences": 3
+          },
+          {
+            "format": "docx",
+            "documents": 2,
+            "locations": 3,
+            "occurrences": 3
+          },
+          {
+            "format": "md",
+            "documents": 1,
+            "locations": 1,
+            "occurrences": 1
+          }
+        ],
+        "groups": [
+          {
+            "document": {
+              "id": "33f74487-44c6-4bcb-84c3-af103b2baae7",
+              "libraryId": "450ddf3f-e14c-40f6-a370-22d9073a5a8e",
+              "sourceId": "3f848a32-c21b-4759-9ea2-8da7ab3857c3",
+              "path": "<repo>\\fixtures\\synthetic-library\\Harborlight Research\\briefings\\civic-dialogue-brief.pdf",
+              "relativePath": "Harborlight Research/briefings/civic-dialogue-brief.pdf",
+              "displayName": "civic-dialogue-brief.pdf",
+              "format": "pdf",
+              "extension": "pdf",
+              "sizeBytes": 1256,
+              "modifiedNs": 1798284177216618500,
+              "modifiedIso": "2026-12-26T11:22:57Z",
+              "status": "indexed",
+              "statusDetail": null,
+              "pageCount": 2,
+              "blockCount": 2,
+              "textChars": 327,
+              "extractedAt": "2027-01-02T11:52:31.221Z",
+              "indexedAt": "2027-01-02T11:52:31.221Z"
+            },
+            "occurrenceCount": 1,
+            "locationCount": 1,
+            "locations": [
+              {
+                "blockId": 1,
+                "ordinal": 1,
+                "locator": {
+                  "kind": "pdf_page",
+                  "page": 1
+                },
+                "locatorLabel": "PDF p.1",
+                "heading": null,
+                "occurrenceCount": 1,
+                "occurrences": [
+                  {
+                    "indexAtLocation": 1,
+                    "indexInDocument": 1,
+                    "normalizedStart": 55,
+                    "normalizedEnd": 72,
+                    "rawStart": 57,
+                    "rawEnd": 74,
+                    "matchedText": "social media post",
+                    "contextBefore": "CIVIC DIALOGUE BRIEF Designing a public conversation A ",
+                    "contextAfter": " is the starting signal, not the whole conversation. Three small roundtables will test the draft …",
+                    "excerptKey": 0
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "document": {
+              "id": "b14c0b1d-59a5-4504-8fab-e1aa27bcad42",
+              "libraryId": "450ddf3f-e14c-40f6-a370-22d9073a5a8e",
+              "sourceId": "3f848a32-c21b-4759-9ea2-8da7ab3857c3",
+              "path": "<repo>\\fixtures\\synthetic-library\\Harborlight Research\\briefings\\northstar-engagement.pdf",
+              "relativePath": "Harborlight Research/briefings/northstar-engagement.pdf",
+              "displayName": "northstar-engagement.pdf",
+              "format": "pdf",
+              "extension": "pdf",
+              "sizeBytes": 2441,
+              "modifiedNs": 1798284177214618600,
+              "modifiedIso": "2026-12-26T11:22:57Z",
+              "status": "indexed",
+              "statusDetail": null,
+              "pageCount": 3,
+              "blockCount": 3,
+              "textChars": 1098,
+              "extractedAt": "2027-01-02T11:52:31.224Z",
+              "indexedAt": "2027-01-02T11:52:31.224Z"
+            },
+            "occurrenceCount": 2,
+            "locationCount": 2,
+            "locations": [
+              {
+                "blockId": 4,
+                "ordinal": 1,
+                "locator": {
+                  "kind": "pdf_page",
+                  "page": 1
+                },
+                "locatorLabel": "PDF p.1",
+                "heading": null,
+                "occurrenceCount": 1,
+                "occurrences": [
+                  {
+                    "indexAtLocation": 1,
+                    "indexInDocument": 1,
+                    "normalizedStart": 125,
+                    "normalizedEnd": 142,
+                    "rawStart": 128,
+                    "rawEnd": 145,
+                    "matchedText": "social media post",
+                    "contextBefore": "…ngagement review Prepared for the civic programmes team | January 2026 A ",
+                    "contextAfter": " can introduce the consultation, but a short post cannot replace the full briefing. This syntheti…",
+                    "excerptKey": 4
+                  }
+                ]
+              },
+              {
+                "blockId": 5,
+                "ordinal": 2,
+                "locator": {
+                  "kind": "pdf_page",
+                  "page": 2
+                },
+                "locatorLabel": "PDF p.2",
+                "heading": null,
+                "occurrenceCount": 1,
+                "occurrences": [
+                  {
+                    "indexAtLocation": 1,
+                    "indexInDocument": 2,
+                    "normalizedStart": 31,
+                    "normalizedEnd": 48,
+                    "rawStart": 32,
+                    "rawEnd": 49,
+                    "matchedText": "social media post",
+                    "contextBefore": "FIELD BRIEFING / channels Each ",
+                    "contextAfter": " should link to the full evidence note and a plain-language summary. The community team should in…",
+                    "excerptKey": 5
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "document": {
+              "id": "a62d8ebe-e958-490f-8819-408447163619",
+              "libraryId": "450ddf3f-e14c-40f6-a370-22d9073a5a8e",
+              "sourceId": "3f848a32-c21b-4759-9ea2-8da7ab3857c3",
+              "path": "<repo>\\fixtures\\synthetic-library\\Harborlight Research\\notes\\editorial-planning.docx",
+              "relativePath": "Harborlight Research/notes/editorial-planning.docx",
+              "displayName": "editorial-planning.docx",
+              "format": "docx",
+              "extension": "docx",
+              "sizeBytes": 2048,
+              "modifiedNs": 1798284177223746000,
+              "modifiedIso": "2026-12-26T11:22:57Z",
+              "status": "indexed",
+              "statusDetail": null,
+              "pageCount": null,
+              "blockCount": 18,
+              "textChars": 521,
+              "extractedAt": "2027-01-02T11:52:31.224Z",
+              "indexedAt": "2027-01-02T11:52:31.224Z"
+            },
+            "occurrenceCount": 2,
+            "locationCount": 2,
+            "locations": [
+              {
+                "blockId": 12,
+                "ordinal": 3,
+                "locator": {
+                  "kind": "docx_paragraph",
+                  "paragraph": 3
+                },
+                "locatorLabel": "DOCX paragraph 3",
+                "heading": "Editorial planning",
+                "occurrenceCount": 1,
+                "occurrences": [
+                  {
+                    "indexAtLocation": 1,
+                    "indexInDocument": 1,
+                    "normalizedStart": 12,
+                    "normalizedEnd": 29,
+                    "rawStart": 12,
+                    "rawEnd": 29,
+                    "matchedText": "social media post",
+                    "contextBefore": "Publish one ",
+                    "contextAfter": " on Thursday, then send a letter to the editor.",
+                    "excerptKey": 2
+                  }
+                ]
+              },
+              {
+                "blockId": 13,
+                "ordinal": 4,
+                "locator": {
+                  "kind": "docx_paragraph",
+                  "paragraph": 5
+                },
+                "locatorLabel": "DOCX paragraph 5",
+                "heading": "Editorial planning",
+                "occurrenceCount": 1,
+                "occurrences": [
+                  {
+                    "indexAtLocation": 1,
+                    "indexInDocument": 2,
+                    "normalizedStart": 45,
+                    "normalizedEnd": 62,
+                    "rawStart": 45,
+                    "rawEnd": 62,
+                    "matchedText": "social media post",
+                    "contextBefore": "The community invite should go out after the ",
+                    "contextAfter": " is approved.",
+                    "excerptKey": 3
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "document": {
+              "id": "bb837607-de4d-4747-a376-7e00b725c051",
+              "libraryId": "450ddf3f-e14c-40f6-a370-22d9073a5a8e",
+              "sourceId": "3f848a32-c21b-4759-9ea2-8da7ab3857c3",
+              "path": "<repo>\\fixtures\\synthetic-library\\Harborlight Research\\notes\\interview-notes.docx",
+              "relativePath": "Harborlight Research/notes/interview-notes.docx",
+              "displayName": "interview-notes.docx",
+              "format": "docx",
+              "extension": "docx",
+              "sizeBytes": 1746,
+              "modifiedNs": 1798284177226257400,
+              "modifiedIso": "2026-12-26T11:22:57Z",
+              "status": "indexed",
+              "statusDetail": null,
+              "pageCount": null,
+              "blockCount": 4,
+              "textChars": 208,
+              "extractedAt": "2027-01-02T11:52:31.224Z",
+              "indexedAt": "2027-01-02T11:52:31.224Z"
+            },
+            "occurrenceCount": 1,
+            "locationCount": 1,
+            "locations": [
+              {
+                "blockId": 30,
+                "ordinal": 3,
+                "locator": {
+                  "kind": "docx_paragraph",
+                  "paragraph": 3
+                },
+                "locatorLabel": "DOCX paragraph 3",
+                "heading": "Interview notes",
+                "occurrenceCount": 1,
+                "occurrences": [
+                  {
+                    "indexAtLocation": 1,
+                    "indexInDocument": 1,
+                    "normalizedStart": 12,
+                    "normalizedEnd": 29,
+                    "rawStart": 12,
+                    "rawEnd": 29,
+                    "matchedText": "social media post",
+                    "contextBefore": "They said a ",
+                    "contextAfter": " is useful only when it links to the evidence.",
+                    "excerptKey": 6
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "document": {
+              "id": "a1e65158-3ad6-46c8-984a-6fb7686ce076",
+              "libraryId": "450ddf3f-e14c-40f6-a370-22d9073a5a8e",
+              "sourceId": "3f848a32-c21b-4759-9ea2-8da7ab3857c3",
+              "path": "<repo>\\fixtures\\synthetic-library\\Harborlight Research\\notes\\reading-notes.md",
+              "relativePath": "Harborlight Research/notes/reading-notes.md",
+              "displayName": "reading-notes.md",
+              "format": "md",
+              "extension": "md",
+              "sizeBytes": 373,
+              "modifiedNs": 1798284177230781000,
+              "modifiedIso": "2026-12-26T11:22:57Z",
+              "status": "indexed",
+              "statusDetail": null,
+              "pageCount": null,
+              "blockCount": 7,
+              "textChars": 363,
+              "extractedAt": "2027-01-02T11:52:31.225Z",
+              "indexedAt": "2027-01-02T11:52:31.225Z"
+            },
+            "occurrenceCount": 1,
+            "locationCount": 1,
+            "locations": [
+              {
+                "blockId": 35,
+                "ordinal": 3,
+                "locator": {
+                  "kind": "text_lines",
+                  "start_line": 4,
+                  "end_line": 5
+                },
+                "locatorLabel": "Lines 4–5",
+                "heading": "Editorial checklist",
+                "occurrenceCount": 1,
+                "occurrences": [
+                  {
+                    "indexAtLocation": 1,
+                    "indexInDocument": 1,
+                    "normalizedStart": 8,
+                    "normalizedEnd": 25,
+                    "rawStart": 8,
+                    "rawEnd": 25,
+                    "matchedText": "social media post",
+                    "contextBefore": "Draft a ",
+                    "contextAfter": " that points readers to the letter to the editor. Keep the paragraph short and the claim specific…",
+                    "excerptKey": 1
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "harborlightStage2Narrow": {
+      "request": {
+        "query": "letter to the editor",
+        "mode": "exact",
+        "matchCase": false,
+        "scope": "narrow after stage 1"
+      },
+      "result": {
+        "query": "letter to the editor",
+        "mode": "exact",
+        "matchCase": false,
+        "scopeKind": "documents",
+        "scopeDocumentCount": 5,
+        "matchedDocumentCount": 3,
+        "matchedLocationCount": 4,
+        "totalOccurrences": 4,
+        "removedDocumentCount": 2,
+        "formatBreakdown": [
+          {
+            "format": "pdf",
+            "documents": 1,
+            "locations": 1,
+            "occurrences": 1
+          },
+          {
+            "format": "docx",
+            "documents": 1,
+            "locations": 1,
+            "occurrences": 1
+          },
+          {
+            "format": "md",
+            "documents": 1,
+            "locations": 2,
+            "occurrences": 2
+          }
+        ],
+        "groups": [
+          {
+            "document": {
+              "id": "b14c0b1d-59a5-4504-8fab-e1aa27bcad42",
+              "libraryId": "450ddf3f-e14c-40f6-a370-22d9073a5a8e",
+              "sourceId": "3f848a32-c21b-4759-9ea2-8da7ab3857c3",
+              "path": "<repo>\\fixtures\\synthetic-library\\Harborlight Research\\briefings\\northstar-engagement.pdf",
+              "relativePath": "Harborlight Research/briefings/northstar-engagement.pdf",
+              "displayName": "northstar-engagement.pdf",
+              "format": "pdf",
+              "extension": "pdf",
+              "sizeBytes": 2441,
+              "modifiedNs": 1798284177214618600,
+              "modifiedIso": "2026-12-26T11:22:57Z",
+              "status": "indexed",
+              "statusDetail": null,
+              "pageCount": 3,
+              "blockCount": 3,
+              "textChars": 1098,
+              "extractedAt": "2027-01-02T11:52:31.224Z",
+              "indexedAt": "2027-01-02T11:52:31.224Z"
+            },
+            "occurrenceCount": 1,
+            "locationCount": 1,
+            "locations": [
+              {
+                "blockId": 6,
+                "ordinal": 3,
+                "locator": {
+                  "kind": "pdf_page",
+                  "page": 3
+                },
+                "locatorLabel": "PDF p.3",
+                "heading": null,
+                "occurrenceCount": 1,
+                "occurrences": [
+                  {
+                    "indexAtLocation": 1,
+                    "indexInDocument": 1,
+                    "normalizedStart": 42,
+                    "normalizedEnd": 62,
+                    "rawStart": 43,
+                    "rawEnd": 63,
+                    "matchedText": "letter to the editor",
+                    "contextBefore": "FOLLOW-UP / editorial and outreach Send a ",
+                    "contextAfter": " after the meeting, and include the main finding in the first two sentences. Residents who were i…",
+                    "excerptKey": 3
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "document": {
+              "id": "a62d8ebe-e958-490f-8819-408447163619",
+              "libraryId": "450ddf3f-e14c-40f6-a370-22d9073a5a8e",
+              "sourceId": "3f848a32-c21b-4759-9ea2-8da7ab3857c3",
+              "path": "<repo>\\fixtures\\synthetic-library\\Harborlight Research\\notes\\editorial-planning.docx",
+              "relativePath": "Harborlight Research/notes/editorial-planning.docx",
+              "displayName": "editorial-planning.docx",
+              "format": "docx",
+              "extension": "docx",
+              "sizeBytes": 2048,
+              "modifiedNs": 1798284177223746000,
+              "modifiedIso": "2026-12-26T11:22:57Z",
+              "status": "indexed",
+              "statusDetail": null,
+              "pageCount": null,
+              "blockCount": 18,
+              "textChars": 521,
+              "extractedAt": "2027-01-02T11:52:31.224Z",
+              "indexedAt": "2027-01-02T11:52:31.224Z"
+            },
+            "occurrenceCount": 1,
+            "locationCount": 1,
+            "locations": [
+              {
+                "blockId": 12,
+                "ordinal": 3,
+                "locator": {
+                  "kind": "docx_paragraph",
+                  "paragraph": 3
+                },
+                "locatorLabel": "DOCX paragraph 3",
+                "heading": "Editorial planning",
+                "occurrenceCount": 1,
+                "occurrences": [
+                  {
+                    "indexAtLocation": 1,
+                    "indexInDocument": 1,
+                    "normalizedStart": 55,
+                    "normalizedEnd": 75,
+                    "rawStart": 55,
+                    "rawEnd": 75,
+                    "matchedText": "letter to the editor",
+                    "contextBefore": "Publish one social media post on Thursday, then send a ",
+                    "contextAfter": ".",
+                    "excerptKey": 2
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "document": {
+              "id": "a1e65158-3ad6-46c8-984a-6fb7686ce076",
+              "libraryId": "450ddf3f-e14c-40f6-a370-22d9073a5a8e",
+              "sourceId": "3f848a32-c21b-4759-9ea2-8da7ab3857c3",
+              "path": "<repo>\\fixtures\\synthetic-library\\Harborlight Research\\notes\\reading-notes.md",
+              "relativePath": "Harborlight Research/notes/reading-notes.md",
+              "displayName": "reading-notes.md",
+              "format": "md",
+              "extension": "md",
+              "sizeBytes": 373,
+              "modifiedNs": 1798284177230781000,
+              "modifiedIso": "2026-12-26T11:22:57Z",
+              "status": "indexed",
+              "statusDetail": null,
+              "pageCount": null,
+              "blockCount": 7,
+              "textChars": 363,
+              "extractedAt": "2027-01-02T11:52:31.225Z",
+              "indexedAt": "2027-01-02T11:52:31.225Z"
+            },
+            "occurrenceCount": 2,
+            "locationCount": 2,
+            "locations": [
+              {
+                "blockId": 35,
+                "ordinal": 3,
+                "locator": {
+                  "kind": "text_lines",
+                  "start_line": 4,
+                  "end_line": 5
+                },
+                "locatorLabel": "Lines 4–5",
+                "heading": "Editorial checklist",
+                "occurrenceCount": 1,
+                "occurrences": [
+                  {
+                    "indexAtLocation": 1,
+                    "indexInDocument": 1,
+                    "normalizedStart": 53,
+                    "normalizedEnd": 73,
+                    "rawStart": 53,
+                    "rawEnd": 73,
+                    "matchedText": "letter to the editor",
+                    "contextBefore": "Draft a social media post that points readers to the ",
+                    "contextAfter": ". Keep the paragraph short and the claim specific.",
+                    "excerptKey": 0
+                  }
+                ]
+              },
+              {
+                "blockId": 37,
+                "ordinal": 5,
+                "locator": {
+                  "kind": "text_lines",
+                  "start_line": 8,
+                  "end_line": 9
+                },
+                "locatorLabel": "Lines 8–9",
+                "heading": "Follow-up",
+                "occurrenceCount": 1,
+                "occurrences": [
+                  {
+                    "indexAtLocation": 1,
+                    "indexInDocument": 2,
+                    "normalizedStart": 9,
+                    "normalizedEnd": 29,
+                    "rawStart": 9,
+                    "rawEnd": 29,
+                    "matchedText": "letter to the editor",
+                    "contextBefore": "A second ",
+                    "contextAfter": " would repeat the same argument. Confirm who owns the next revision and file the source note.",
+                    "excerptKey": 1
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "harborlightStage3PrefixNarrow": {
+      "request": {
+        "query": "invit*",
+        "mode": "prefix",
+        "matchCase": false,
+        "scope": "narrow after stage 2"
+      },
+      "result": {
+        "query": "invit*",
+        "mode": "prefix",
+        "matchCase": false,
+        "scopeKind": "documents",
+        "scopeDocumentCount": 3,
+        "matchedDocumentCount": 2,
+        "matchedLocationCount": 5,
+        "totalOccurrences": 8,
+        "removedDocumentCount": 1,
+        "formatBreakdown": [
+          {
+            "format": "pdf",
+            "documents": 1,
+            "locations": 2,
+            "occurrences": 5
+          },
+          {
+            "format": "docx",
+            "documents": 1,
+            "locations": 3,
+            "occurrences": 3
+          }
+        ],
+        "groups": [
+          {
+            "document": {
+              "id": "b14c0b1d-59a5-4504-8fab-e1aa27bcad42",
+              "libraryId": "450ddf3f-e14c-40f6-a370-22d9073a5a8e",
+              "sourceId": "3f848a32-c21b-4759-9ea2-8da7ab3857c3",
+              "path": "<repo>\\fixtures\\synthetic-library\\Harborlight Research\\briefings\\northstar-engagement.pdf",
+              "relativePath": "Harborlight Research/briefings/northstar-engagement.pdf",
+              "displayName": "northstar-engagement.pdf",
+              "format": "pdf",
+              "extension": "pdf",
+              "sizeBytes": 2441,
+              "modifiedNs": 1798284177214618600,
+              "modifiedIso": "2026-12-26T11:22:57Z",
+              "status": "indexed",
+              "statusDetail": null,
+              "pageCount": 3,
+              "blockCount": 3,
+              "textChars": 1098,
+              "extractedAt": "2027-01-02T11:52:31.224Z",
+              "indexedAt": "2027-01-02T11:52:31.224Z"
+            },
+            "occurrenceCount": 5,
+            "locationCount": 2,
+            "locations": [
+              {
+                "blockId": 5,
+                "ordinal": 2,
+                "locator": {
+                  "kind": "pdf_page",
+                  "page": 2
+                },
+                "locatorLabel": "PDF p.2",
+                "heading": null,
+                "occurrenceCount": 2,
+                "occurrences": [
+                  {
+                    "indexAtLocation": 1,
+                    "indexInDocument": 1,
+                    "normalizedStart": 143,
+                    "normalizedEnd": 149,
+                    "rawStart": 146,
+                    "rawEnd": 152,
+                    "matchedText": "invite",
+                    "contextBefore": "…ll evidence note and a plain-language summary. The community team should ",
+                    "contextAfter": " partner groups before the first public meeting. Use one invitation checklist for every event. Ke…",
+                    "excerptKey": 3
+                  },
+                  {
+                    "indexAtLocation": 2,
+                    "indexInDocument": 2,
+                    "normalizedStart": 206,
+                    "normalizedEnd": 216,
+                    "rawStart": 210,
+                    "rawEnd": 220,
+                    "matchedText": "invitation",
+                    "contextBefore": "…am should invite partner groups before the first public meeting. Use one ",
+                    "contextAfter": " checklist for every event. Keep the message measurable and human. An online notice is useful, bu…",
+                    "excerptKey": 4
+                  }
+                ]
+              },
+              {
+                "blockId": 6,
+                "ordinal": 3,
+                "locator": {
+                  "kind": "pdf_page",
+                  "page": 3
+                },
+                "locatorLabel": "PDF p.3",
+                "heading": null,
+                "occurrenceCount": 3,
+                "occurrences": [
+                  {
+                    "indexAtLocation": 1,
+                    "indexInDocument": 3,
+                    "normalizedStart": 158,
+                    "normalizedEnd": 165,
+                    "rawStart": 161,
+                    "rawEnd": 168,
+                    "matchedText": "invited",
+                    "contextBefore": "… include the main finding in the first two sentences. Residents who were ",
+                    "contextAfter": " to the workshop should receive the notes within five working days. Inviting a local teacher to r…",
+                    "excerptKey": 5
+                  },
+                  {
+                    "indexAtLocation": 2,
+                    "indexInDocument": 4,
+                    "normalizedStart": 233,
+                    "normalizedEnd": 241,
+                    "rawStart": 237,
+                    "rawEnd": 245,
+                    "matchedText": "Inviting",
+                    "contextBefore": "…vited to the workshop should receive the notes within five working days. ",
+                    "contextAfter": " a local teacher to review the draft is recommended. The final invitation should name the venue a…",
+                    "excerptKey": 6
+                  },
+                  {
+                    "indexAtLocation": 3,
+                    "indexInDocument": 5,
+                    "normalizedStart": 304,
+                    "normalizedEnd": 314,
+                    "rawStart": 310,
+                    "rawEnd": 320,
+                    "matchedText": "invitation",
+                    "contextBefore": "…. Inviting a local teacher to review the draft is recommended. The final ",
+                    "contextAfter": " should name the venue and the accessibility contact. An invisible barrier can be as simple as a …",
+                    "excerptKey": 7
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "document": {
+              "id": "a62d8ebe-e958-490f-8819-408447163619",
+              "libraryId": "450ddf3f-e14c-40f6-a370-22d9073a5a8e",
+              "sourceId": "3f848a32-c21b-4759-9ea2-8da7ab3857c3",
+              "path": "<repo>\\fixtures\\synthetic-library\\Harborlight Research\\notes\\editorial-planning.docx",
+              "relativePath": "Harborlight Research/notes/editorial-planning.docx",
+              "displayName": "editorial-planning.docx",
+              "format": "docx",
+              "extension": "docx",
+              "sizeBytes": 2048,
+              "modifiedNs": 1798284177223746000,
+              "modifiedIso": "2026-12-26T11:22:57Z",
+              "status": "indexed",
+              "statusDetail": null,
+              "pageCount": null,
+              "blockCount": 18,
+              "textChars": 521,
+              "extractedAt": "2027-01-02T11:52:31.224Z",
+              "indexedAt": "2027-01-02T11:52:31.224Z"
+            },
+            "occurrenceCount": 3,
+            "locationCount": 3,
+            "locations": [
+              {
+                "blockId": 13,
+                "ordinal": 4,
+                "locator": {
+                  "kind": "docx_paragraph",
+                  "paragraph": 5
+                },
+                "locatorLabel": "DOCX paragraph 5",
+                "heading": "Editorial planning",
+                "occurrenceCount": 1,
+                "occurrences": [
+                  {
+                    "indexAtLocation": 1,
+                    "indexInDocument": 1,
+                    "normalizedStart": 14,
+                    "normalizedEnd": 20,
+                    "rawStart": 14,
+                    "rawEnd": 20,
+                    "matchedText": "invite",
+                    "contextBefore": "The community ",
+                    "contextAfter": " should go out after the social media post is approved.",
+                    "excerptKey": 0
+                  }
+                ]
+              },
+              {
+                "blockId": 14,
+                "ordinal": 5,
+                "locator": {
+                  "kind": "docx_paragraph",
+                  "paragraph": 6
+                },
+                "locatorLabel": "DOCX paragraph 6",
+                "heading": "Editorial planning",
+                "occurrenceCount": 1,
+                "occurrences": [
+                  {
+                    "indexAtLocation": 1,
+                    "indexInDocument": 2,
+                    "normalizedStart": 4,
+                    "normalizedEnd": 14,
+                    "rawStart": 4,
+                    "rawEnd": 14,
+                    "matchedText": "invitation",
+                    "contextBefore": "The ",
+                    "contextAfter": " list is owned by the outreach lead. An invisible issue would be an unread label.",
+                    "excerptKey": 1
+                  }
+                ]
+              },
+              {
+                "blockId": 20,
+                "ordinal": 11,
+                "locator": {
+                  "kind": "docx_table_cell",
+                  "table": 1,
+                  "row": 2,
+                  "cell": 1
+                },
+                "locatorLabel": "DOCX table 1, row 2, cell 1",
+                "heading": "Review notes",
+                "occurrenceCount": 1,
+                "occurrences": [
+                  {
+                    "indexAtLocation": 1,
+                    "indexInDocument": 3,
+                    "normalizedStart": 10,
+                    "normalizedEnd": 16,
+                    "rawStart": 10,
+                    "rawEnd": 16,
+                    "matchedText": "invite",
+                    "contextBefore": "Community ",
+                    "contextAfter": "",
+                    "excerptKey": 2
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "sameNameLibrary": {
+      "request": {
+        "query": "same-name sentinel",
+        "mode": "exact",
+        "matchCase": false,
+        "scope": "library"
+      },
+      "result": {
+        "query": "same-name sentinel",
+        "mode": "exact",
+        "matchCase": false,
+        "scopeKind": "library",
+        "scopeDocumentCount": 4,
+        "matchedDocumentCount": 2,
+        "matchedLocationCount": 2,
+        "totalOccurrences": 2,
+        "removedDocumentCount": 2,
+        "formatBreakdown": [
+          {
+            "format": "txt",
+            "documents": 2,
+            "locations": 2,
+            "occurrences": 2
+          }
+        ],
+        "groups": [
+          {
+            "document": {
+              "id": "d79d0e17-ded6-4d37-a819-9ec40a893d6e",
+              "libraryId": "92db97a1-588a-4109-bdd8-14d418f0b5e7",
+              "sourceId": "8aa4e2a7-383d-4ca9-ba28-841ea575e4c8",
+              "path": "<repo>\\docs\\evidence\\v0.4.1\\second-library\\nested-a\\brief.txt",
+              "relativePath": "second-library/nested-a/brief.txt",
+              "displayName": "brief.txt",
+              "format": "txt",
+              "extension": "txt",
+              "sizeBytes": 79,
+              "modifiedNs": 1798890749299665400,
+              "modifiedIso": "2027-01-02T11:52:29Z",
+              "status": "indexed",
+              "statusDetail": null,
+              "pageCount": null,
+              "blockCount": 1,
+              "textChars": 78,
+              "extractedAt": "2027-01-02T11:52:31.416Z",
+              "indexedAt": "2027-01-02T11:52:31.416Z"
+            },
+            "occurrenceCount": 1,
+            "locationCount": 1,
+            "locations": [
+              {
+                "blockId": 44,
+                "ordinal": 1,
+                "locator": {
+                  "kind": "text_lines",
+                  "start_line": 1,
+                  "end_line": 1
+                },
+                "locatorLabel": "Line 1",
+                "heading": null,
+                "occurrenceCount": 1,
+                "occurrences": [
+                  {
+                    "indexAtLocation": 1,
+                    "indexInDocument": 1,
+                    "normalizedStart": 0,
+                    "normalizedEnd": 18,
+                    "rawStart": 0,
+                    "rawEnd": 18,
+                    "matchedText": "Same-name sentinel",
+                    "contextBefore": "",
+                    "contextAfter": " alpha marks this brief. Shared overlap phrase appears here.",
+                    "excerptKey": 1
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "document": {
+              "id": "3942e415-f5ca-4388-a189-2042efb212b4",
+              "libraryId": "92db97a1-588a-4109-bdd8-14d418f0b5e7",
+              "sourceId": "8aa4e2a7-383d-4ca9-ba28-841ea575e4c8",
+              "path": "<repo>\\docs\\evidence\\v0.4.1\\second-library\\nested-b\\brief.txt",
+              "relativePath": "second-library/nested-b/brief.txt",
+              "displayName": "brief.txt",
+              "format": "txt",
+              "extension": "txt",
+              "sizeBytes": 84,
+              "modifiedNs": 1798890749299665400,
+              "modifiedIso": "2027-01-02T11:52:29Z",
+              "status": "indexed",
+              "statusDetail": null,
+              "pageCount": null,
+              "blockCount": 1,
+              "textChars": 83,
+              "extractedAt": "2027-01-02T11:52:31.416Z",
+              "indexedAt": "2027-01-02T11:52:31.416Z"
+            },
+            "occurrenceCount": 1,
+            "locationCount": 1,
+            "locations": [
+              {
+                "blockId": 43,
+                "ordinal": 1,
+                "locator": {
+                  "kind": "text_lines",
+                  "start_line": 1,
+                  "end_line": 1
+                },
+                "locatorLabel": "Line 1",
+                "heading": null,
+                "occurrenceCount": 1,
+                "occurrences": [
+                  {
+                    "indexAtLocation": 1,
+                    "indexInDocument": 1,
+                    "normalizedStart": 0,
+                    "normalizedEnd": 18,
+                    "rawStart": 0,
+                    "rawEnd": 18,
+                    "matchedText": "Same-name sentinel",
+                    "contextBefore": "",
+                    "contextAfter": " beta marks this other brief. Shared overlap phrase appears here.",
+                    "excerptKey": 0
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "allLibrariesHarborlightQuery": {
+      "request": {
+        "query": "social media post",
+        "mode": "exact",
+        "matchCase": false,
+        "scope": "all libraries"
+      },
+      "result": {
+        "query": "social media post",
+        "mode": "exact",
+        "matchCase": false,
+        "scopeKind": "library",
+        "scopeDocumentCount": 13,
+        "matchedDocumentCount": 7,
+        "matchedLocationCount": 11,
+        "totalOccurrences": 11,
+        "removedDocumentCount": 6,
+        "formatBreakdown": [
+          {
+            "format": "pdf",
+            "documents": 3,
+            "locations": 5,
+            "occurrences": 5
+          },
+          {
+            "format": "docx",
+            "documents": 3,
+            "locations": 5,
+            "occurrences": 5
+          },
+          {
+            "format": "md",
+            "documents": 1,
+            "locations": 1,
+            "occurrences": 1
+          }
+        ],
+        "groups": [
+          {
+            "document": {
+              "id": "33f74487-44c6-4bcb-84c3-af103b2baae7",
+              "libraryId": "450ddf3f-e14c-40f6-a370-22d9073a5a8e",
+              "sourceId": "3f848a32-c21b-4759-9ea2-8da7ab3857c3",
+              "path": "<repo>\\fixtures\\synthetic-library\\Harborlight Research\\briefings\\civic-dialogue-brief.pdf",
+              "relativePath": "Harborlight Research/briefings/civic-dialogue-brief.pdf",
+              "displayName": "civic-dialogue-brief.pdf",
+              "format": "pdf",
+              "extension": "pdf",
+              "sizeBytes": 1256,
+              "modifiedNs": 1798284177216618500,
+              "modifiedIso": "2026-12-26T11:22:57Z",
+              "status": "indexed",
+              "statusDetail": null,
+              "pageCount": 2,
+              "blockCount": 2,
+              "textChars": 327,
+              "extractedAt": "2027-01-02T11:52:31.221Z",
+              "indexedAt": "2027-01-02T11:52:31.221Z"
+            },
+            "ownerLibraryIds": [
+              "450ddf3f-e14c-40f6-a370-22d9073a5a8e"
+            ],
+            "versionMismatch": false,
+            "occurrenceCount": 1,
+            "locationCount": 1,
+            "locations": [
+              {
+                "blockId": 1,
+                "ordinal": 1,
+                "locator": {
+                  "kind": "pdf_page",
+                  "page": 1
+                },
+                "locatorLabel": "PDF p.1",
+                "heading": null,
+                "occurrenceCount": 1,
+                "occurrences": [
+                  {
+                    "indexAtLocation": 1,
+                    "indexInDocument": 1,
+                    "normalizedStart": 55,
+                    "normalizedEnd": 72,
+                    "rawStart": 57,
+                    "rawEnd": 74,
+                    "matchedText": "social media post",
+                    "contextBefore": "CIVIC DIALOGUE BRIEF Designing a public conversation A ",
+                    "contextAfter": " is the starting signal, not the whole conversation. Three small roundtables will test the draft …",
+                    "excerptKey": 0
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "document": {
+              "id": "b14c0b1d-59a5-4504-8fab-e1aa27bcad42",
+              "libraryId": "450ddf3f-e14c-40f6-a370-22d9073a5a8e",
+              "sourceId": "3f848a32-c21b-4759-9ea2-8da7ab3857c3",
+              "path": "<repo>\\fixtures\\synthetic-library\\Harborlight Research\\briefings\\northstar-engagement.pdf",
+              "relativePath": "Harborlight Research/briefings/northstar-engagement.pdf",
+              "displayName": "northstar-engagement.pdf",
+              "format": "pdf",
+              "extension": "pdf",
+              "sizeBytes": 2441,
+              "modifiedNs": 1798284177214618600,
+              "modifiedIso": "2026-12-26T11:22:57Z",
+              "status": "indexed",
+              "statusDetail": null,
+              "pageCount": 3,
+              "blockCount": 3,
+              "textChars": 1098,
+              "extractedAt": "2027-01-02T11:52:31.224Z",
+              "indexedAt": "2027-01-02T11:52:31.224Z"
+            },
+            "ownerLibraryIds": [
+              "450ddf3f-e14c-40f6-a370-22d9073a5a8e"
+            ],
+            "versionMismatch": false,
+            "occurrenceCount": 2,
+            "locationCount": 2,
+            "locations": [
+              {
+                "blockId": 4,
+                "ordinal": 1,
+                "locator": {
+                  "kind": "pdf_page",
+                  "page": 1
+                },
+                "locatorLabel": "PDF p.1",
+                "heading": null,
+                "occurrenceCount": 1,
+                "occurrences": [
+                  {
+                    "indexAtLocation": 1,
+                    "indexInDocument": 1,
+                    "normalizedStart": 125,
+                    "normalizedEnd": 142,
+                    "rawStart": 128,
+                    "rawEnd": 145,
+                    "matchedText": "social media post",
+                    "contextBefore": "…ngagement review Prepared for the civic programmes team | January 2026 A ",
+                    "contextAfter": " can introduce the consultation, but a short post cannot replace the full briefing. This syntheti…",
+                    "excerptKey": 3
+                  }
+                ]
+              },
+              {
+                "blockId": 5,
+                "ordinal": 2,
+                "locator": {
+                  "kind": "pdf_page",
+                  "page": 2
+                },
+                "locatorLabel": "PDF p.2",
+                "heading": null,
+                "occurrenceCount": 1,
+                "occurrences": [
+                  {
+                    "indexAtLocation": 1,
+                    "indexInDocument": 2,
+                    "normalizedStart": 31,
+                    "normalizedEnd": 48,
+                    "rawStart": 32,
+                    "rawEnd": 49,
+                    "matchedText": "social media post",
+                    "contextBefore": "FIELD BRIEFING / channels Each ",
+                    "contextAfter": " should link to the full evidence note and a plain-language summary. The community team should in…",
+                    "excerptKey": 4
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "document": {
+              "id": "a62d8ebe-e958-490f-8819-408447163619",
+              "libraryId": "450ddf3f-e14c-40f6-a370-22d9073a5a8e",
+              "sourceId": "3f848a32-c21b-4759-9ea2-8da7ab3857c3",
+              "path": "<repo>\\fixtures\\synthetic-library\\Harborlight Research\\notes\\editorial-planning.docx",
+              "relativePath": "Harborlight Research/notes/editorial-planning.docx",
+              "displayName": "editorial-planning.docx",
+              "format": "docx",
+              "extension": "docx",
+              "sizeBytes": 2048,
+              "modifiedNs": 1798284177223746000,
+              "modifiedIso": "2026-12-26T11:22:57Z",
+              "status": "indexed",
+              "statusDetail": null,
+              "pageCount": null,
+              "blockCount": 18,
+              "textChars": 521,
+              "extractedAt": "2027-01-02T11:52:31.224Z",
+              "indexedAt": "2027-01-02T11:52:31.224Z"
+            },
+            "ownerLibraryIds": [
+              "450ddf3f-e14c-40f6-a370-22d9073a5a8e"
+            ],
+            "versionMismatch": false,
+            "occurrenceCount": 2,
+            "locationCount": 2,
+            "locations": [
+              {
+                "blockId": 12,
+                "ordinal": 3,
+                "locator": {
+                  "kind": "docx_paragraph",
+                  "paragraph": 3
+                },
+                "locatorLabel": "DOCX paragraph 3",
+                "heading": "Editorial planning",
+                "occurrenceCount": 1,
+                "occurrences": [
+                  {
+                    "indexAtLocation": 1,
+                    "indexInDocument": 1,
+                    "normalizedStart": 12,
+                    "normalizedEnd": 29,
+                    "rawStart": 12,
+                    "rawEnd": 29,
+                    "matchedText": "social media post",
+                    "contextBefore": "Publish one ",
+                    "contextAfter": " on Thursday, then send a letter to the editor.",
+                    "excerptKey": 1
+                  }
+                ]
+              },
+              {
+                "blockId": 13,
+                "ordinal": 4,
+                "locator": {
+                  "kind": "docx_paragraph",
+                  "paragraph": 5
+                },
+                "locatorLabel": "DOCX paragraph 5",
+                "heading": "Editorial planning",
+                "occurrenceCount": 1,
+                "occurrences": [
+                  {
+                    "indexAtLocation": 1,
+                    "indexInDocument": 2,
+                    "normalizedStart": 45,
+                    "normalizedEnd": 62,
+                    "rawStart": 45,
+                    "rawEnd": 62,
+                    "matchedText": "social media post",
+                    "contextBefore": "The community invite should go out after the ",
+                    "contextAfter": " is approved.",
+                    "excerptKey": 2
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "document": {
+              "id": "bb837607-de4d-4747-a376-7e00b725c051",
+              "libraryId": "450ddf3f-e14c-40f6-a370-22d9073a5a8e",
+              "sourceId": "3f848a32-c21b-4759-9ea2-8da7ab3857c3",
+              "path": "<repo>\\fixtures\\synthetic-library\\Harborlight Research\\notes\\interview-notes.docx",
+              "relativePath": "Harborlight Research/notes/interview-notes.docx",
+              "displayName": "interview-notes.docx",
+              "format": "docx",
+              "extension": "docx",
+              "sizeBytes": 1746,
+              "modifiedNs": 1798284177226257400,
+              "modifiedIso": "2026-12-26T11:22:57Z",
+              "status": "indexed",
+              "statusDetail": null,
+              "pageCount": null,
+              "blockCount": 4,
+              "textChars": 208,
+              "extractedAt": "2027-01-02T11:52:31.224Z",
+              "indexedAt": "2027-01-02T11:52:31.224Z"
+            },
+            "ownerLibraryIds": [
+              "450ddf3f-e14c-40f6-a370-22d9073a5a8e"
+            ],
+            "versionMismatch": false,
+            "occurrenceCount": 1,
+            "locationCount": 1,
+            "locations": [
+              {
+                "blockId": 30,
+                "ordinal": 3,
+                "locator": {
+                  "kind": "docx_paragraph",
+                  "paragraph": 3
+                },
+                "locatorLabel": "DOCX paragraph 3",
+                "heading": "Interview notes",
+                "occurrenceCount": 1,
+                "occurrences": [
+                  {
+                    "indexAtLocation": 1,
+                    "indexInDocument": 1,
+                    "normalizedStart": 12,
+                    "normalizedEnd": 29,
+                    "rawStart": 12,
+                    "rawEnd": 29,
+                    "matchedText": "social media post",
+                    "contextBefore": "They said a ",
+                    "contextAfter": " is useful only when it links to the evidence.",
+                    "excerptKey": 6
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "document": {
+              "id": "a1e65158-3ad6-46c8-984a-6fb7686ce076",
+              "libraryId": "450ddf3f-e14c-40f6-a370-22d9073a5a8e",
+              "sourceId": "3f848a32-c21b-4759-9ea2-8da7ab3857c3",
+              "path": "<repo>\\fixtures\\synthetic-library\\Harborlight Research\\notes\\reading-notes.md",
+              "relativePath": "Harborlight Research/notes/reading-notes.md",
+              "displayName": "reading-notes.md",
+              "format": "md",
+              "extension": "md",
+              "sizeBytes": 373,
+              "modifiedNs": 1798284177230781000,
+              "modifiedIso": "2026-12-26T11:22:57Z",
+              "status": "indexed",
+              "statusDetail": null,
+              "pageCount": null,
+              "blockCount": 7,
+              "textChars": 363,
+              "extractedAt": "2027-01-02T11:52:31.225Z",
+              "indexedAt": "2027-01-02T11:52:31.225Z"
+            },
+            "ownerLibraryIds": [
+              "450ddf3f-e14c-40f6-a370-22d9073a5a8e"
+            ],
+            "versionMismatch": false,
+            "occurrenceCount": 1,
+            "locationCount": 1,
+            "locations": [
+              {
+                "blockId": 35,
+                "ordinal": 3,
+                "locator": {
+                  "kind": "text_lines",
+                  "start_line": 4,
+                  "end_line": 5
+                },
+                "locatorLabel": "Lines 4–5",
+                "heading": "Editorial checklist",
+                "occurrenceCount": 1,
+                "occurrences": [
+                  {
+                    "indexAtLocation": 1,
+                    "indexInDocument": 1,
+                    "normalizedStart": 8,
+                    "normalizedEnd": 25,
+                    "rawStart": 8,
+                    "rawEnd": 25,
+                    "matchedText": "social media post",
+                    "contextBefore": "Draft a ",
+                    "contextAfter": " that points readers to the letter to the editor. Keep the paragraph short and the claim specific…",
+                    "excerptKey": 5
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "document": {
+              "id": "53ce1e26-569f-46b2-b841-2f8716594c2d",
+              "libraryId": "92db97a1-588a-4109-bdd8-14d418f0b5e7",
+              "sourceId": "8aa4e2a7-383d-4ca9-ba28-841ea575e4c8",
+              "path": "<repo>\\docs\\evidence\\v0.4.1\\second-library\\shared\\editorial-planning.docx",
+              "relativePath": "second-library/shared/editorial-planning.docx",
+              "displayName": "editorial-planning.docx",
+              "format": "docx",
+              "extension": "docx",
+              "sizeBytes": 2048,
+              "modifiedNs": 1798284177223746000,
+              "modifiedIso": "2026-12-26T11:22:57Z",
+              "status": "indexed",
+              "statusDetail": null,
+              "pageCount": null,
+              "blockCount": 18,
+              "textChars": 521,
+              "extractedAt": "2027-01-02T11:52:31.416Z",
+              "indexedAt": "2027-01-02T11:52:31.416Z"
+            },
+            "ownerLibraryIds": [
+              "92db97a1-588a-4109-bdd8-14d418f0b5e7"
+            ],
+            "versionMismatch": false,
+            "occurrenceCount": 2,
+            "locationCount": 2,
+            "locations": [
+              {
+                "blockId": 47,
+                "ordinal": 3,
+                "locator": {
+                  "kind": "docx_paragraph",
+                  "paragraph": 3
+                },
+                "locatorLabel": "DOCX paragraph 3",
+                "heading": "Editorial planning",
+                "occurrenceCount": 1,
+                "occurrences": [
+                  {
+                    "indexAtLocation": 1,
+                    "indexInDocument": 1,
+                    "normalizedStart": 12,
+                    "normalizedEnd": 29,
+                    "rawStart": 12,
+                    "rawEnd": 29,
+                    "matchedText": "social media post",
+                    "contextBefore": "Publish one ",
+                    "contextAfter": " on Thursday, then send a letter to the editor.",
+                    "excerptKey": 1
+                  }
+                ]
+              },
+              {
+                "blockId": 48,
+                "ordinal": 4,
+                "locator": {
+                  "kind": "docx_paragraph",
+                  "paragraph": 5
+                },
+                "locatorLabel": "DOCX paragraph 5",
+                "heading": "Editorial planning",
+                "occurrenceCount": 1,
+                "occurrences": [
+                  {
+                    "indexAtLocation": 1,
+                    "indexInDocument": 2,
+                    "normalizedStart": 45,
+                    "normalizedEnd": 62,
+                    "rawStart": 45,
+                    "rawEnd": 62,
+                    "matchedText": "social media post",
+                    "contextBefore": "The community invite should go out after the ",
+                    "contextAfter": " is approved.",
+                    "excerptKey": 2
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "document": {
+              "id": "5ec73258-34dd-4226-abaa-7163b47a5eec",
+              "libraryId": "92db97a1-588a-4109-bdd8-14d418f0b5e7",
+              "sourceId": "8aa4e2a7-383d-4ca9-ba28-841ea575e4c8",
+              "path": "<repo>\\docs\\evidence\\v0.4.1\\second-library\\shared\\northstar-engagement.pdf",
+              "relativePath": "second-library/shared/northstar-engagement.pdf",
+              "displayName": "northstar-engagement.pdf",
+              "format": "pdf",
+              "extension": "pdf",
+              "sizeBytes": 2441,
+              "modifiedNs": 1798284177214618600,
+              "modifiedIso": "2026-12-26T11:22:57Z",
+              "status": "indexed",
+              "statusDetail": null,
+              "pageCount": 3,
+              "blockCount": 3,
+              "textChars": 1098,
+              "extractedAt": "2027-01-02T11:52:31.415Z",
+              "indexedAt": "2027-01-02T11:52:31.415Z"
+            },
+            "ownerLibraryIds": [
+              "92db97a1-588a-4109-bdd8-14d418f0b5e7"
+            ],
+            "versionMismatch": false,
+            "occurrenceCount": 2,
+            "locationCount": 2,
+            "locations": [
+              {
+                "blockId": 40,
+                "ordinal": 1,
+                "locator": {
+                  "kind": "pdf_page",
+                  "page": 1
+                },
+                "locatorLabel": "PDF p.1",
+                "heading": null,
+                "occurrenceCount": 1,
+                "occurrences": [
+                  {
+                    "indexAtLocation": 1,
+                    "indexInDocument": 1,
+                    "normalizedStart": 125,
+                    "normalizedEnd": 142,
+                    "rawStart": 128,
+                    "rawEnd": 145,
+                    "matchedText": "social media post",
+                    "contextBefore": "…ngagement review Prepared for the civic programmes team | January 2026 A ",
+                    "contextAfter": " can introduce the consultation, but a short post cannot replace the full briefing. This syntheti…",
+                    "excerptKey": 3
+                  }
+                ]
+              },
+              {
+                "blockId": 41,
+                "ordinal": 2,
+                "locator": {
+                  "kind": "pdf_page",
+                  "page": 2
+                },
+                "locatorLabel": "PDF p.2",
+                "heading": null,
+                "occurrenceCount": 1,
+                "occurrences": [
+                  {
+                    "indexAtLocation": 1,
+                    "indexInDocument": 2,
+                    "normalizedStart": 31,
+                    "normalizedEnd": 48,
+                    "rawStart": 32,
+                    "rawEnd": 49,
+                    "matchedText": "social media post",
+                    "contextBefore": "FIELD BRIEFING / channels Each ",
+                    "contextAfter": " should link to the full evidence note and a plain-language summary. The community team should in…",
+                    "excerptKey": 4
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "allLibrariesSameNameQuery": {
+      "request": {
+        "query": "same-name sentinel",
+        "mode": "exact",
+        "matchCase": false,
+        "scope": "all libraries"
+      },
+      "result": {
+        "query": "same-name sentinel",
+        "mode": "exact",
+        "matchCase": false,
+        "scopeKind": "library",
+        "scopeDocumentCount": 13,
+        "matchedDocumentCount": 2,
+        "matchedLocationCount": 2,
+        "totalOccurrences": 2,
+        "removedDocumentCount": 11,
+        "formatBreakdown": [
+          {
+            "format": "txt",
+            "documents": 2,
+            "locations": 2,
+            "occurrences": 2
+          }
+        ],
+        "groups": [
+          {
+            "document": {
+              "id": "d79d0e17-ded6-4d37-a819-9ec40a893d6e",
+              "libraryId": "92db97a1-588a-4109-bdd8-14d418f0b5e7",
+              "sourceId": "8aa4e2a7-383d-4ca9-ba28-841ea575e4c8",
+              "path": "<repo>\\docs\\evidence\\v0.4.1\\second-library\\nested-a\\brief.txt",
+              "relativePath": "second-library/nested-a/brief.txt",
+              "displayName": "brief.txt",
+              "format": "txt",
+              "extension": "txt",
+              "sizeBytes": 79,
+              "modifiedNs": 1798890749299665400,
+              "modifiedIso": "2027-01-02T11:52:29Z",
+              "status": "indexed",
+              "statusDetail": null,
+              "pageCount": null,
+              "blockCount": 1,
+              "textChars": 78,
+              "extractedAt": "2027-01-02T11:52:31.416Z",
+              "indexedAt": "2027-01-02T11:52:31.416Z"
+            },
+            "ownerLibraryIds": [
+              "92db97a1-588a-4109-bdd8-14d418f0b5e7"
+            ],
+            "versionMismatch": false,
+            "occurrenceCount": 1,
+            "locationCount": 1,
+            "locations": [
+              {
+                "blockId": 44,
+                "ordinal": 1,
+                "locator": {
+                  "kind": "text_lines",
+                  "start_line": 1,
+                  "end_line": 1
+                },
+                "locatorLabel": "Line 1",
+                "heading": null,
+                "occurrenceCount": 1,
+                "occurrences": [
+                  {
+                    "indexAtLocation": 1,
+                    "indexInDocument": 1,
+                    "normalizedStart": 0,
+                    "normalizedEnd": 18,
+                    "rawStart": 0,
+                    "rawEnd": 18,
+                    "matchedText": "Same-name sentinel",
+                    "contextBefore": "",
+                    "contextAfter": " alpha marks this brief. Shared overlap phrase appears here.",
+                    "excerptKey": 1
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "document": {
+              "id": "3942e415-f5ca-4388-a189-2042efb212b4",
+              "libraryId": "92db97a1-588a-4109-bdd8-14d418f0b5e7",
+              "sourceId": "8aa4e2a7-383d-4ca9-ba28-841ea575e4c8",
+              "path": "<repo>\\docs\\evidence\\v0.4.1\\second-library\\nested-b\\brief.txt",
+              "relativePath": "second-library/nested-b/brief.txt",
+              "displayName": "brief.txt",
+              "format": "txt",
+              "extension": "txt",
+              "sizeBytes": 84,
+              "modifiedNs": 1798890749299665400,
+              "modifiedIso": "2027-01-02T11:52:29Z",
+              "status": "indexed",
+              "statusDetail": null,
+              "pageCount": null,
+              "blockCount": 1,
+              "textChars": 83,
+              "extractedAt": "2027-01-02T11:52:31.416Z",
+              "indexedAt": "2027-01-02T11:52:31.416Z"
+            },
+            "ownerLibraryIds": [
+              "92db97a1-588a-4109-bdd8-14d418f0b5e7"
+            ],
+            "versionMismatch": false,
+            "occurrenceCount": 1,
+            "locationCount": 1,
+            "locations": [
+              {
+                "blockId": 43,
+                "ordinal": 1,
+                "locator": {
+                  "kind": "text_lines",
+                  "start_line": 1,
+                  "end_line": 1
+                },
+                "locatorLabel": "Line 1",
+                "heading": null,
+                "occurrenceCount": 1,
+                "occurrences": [
+                  {
+                    "indexAtLocation": 1,
+                    "indexInDocument": 1,
+                    "normalizedStart": 0,
+                    "normalizedEnd": 18,
+                    "rawStart": 0,
+                    "rawEnd": 18,
+                    "matchedText": "Same-name sentinel",
+                    "contextBefore": "",
+                    "contextAfter": " beta marks this other brief. Shared overlap phrase appears here.",
+                    "excerptKey": 0
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    }
+  }
+}

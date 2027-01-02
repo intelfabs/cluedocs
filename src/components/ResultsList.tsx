@@ -1,5 +1,7 @@
 import {
   useEffect,
+  useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -27,7 +29,6 @@ import type {
   StageResult,
 } from "../types";
 import {
-  estimateExcerptRowHeight,
   projectExcerptGroups,
   type ExcerptFileGroup,
   type ExcerptGroup,
@@ -35,6 +36,7 @@ import {
 import {
   readResultsViewPreference,
   writeResultsViewPreference,
+  type ResultsListSnapshot,
   type ResultsView,
 } from "../resultsView";
 import {
@@ -44,6 +46,21 @@ import {
   libraryOwnerLabels,
 } from "../resultCards";
 import {
+  buildResultRows,
+  cloneExpansion,
+  emptyExpansion,
+  estimateRowHeight,
+  excerptSourceKey,
+  locationCountLabel,
+  matchCountLabel,
+  resultRowKey,
+  resultSignature,
+  restoreExpansion,
+  type FoldedExcerptEntry,
+  type ResultRow,
+  type ResultsExpansion,
+} from "../resultsRowModel";
+import {
   FORMAT_LABEL,
   modeLabel,
   parentStageIdOf,
@@ -52,6 +69,11 @@ import {
 } from "../utils";
 import type { SelectedHit } from "./EvidencePane";
 import "./ResultsList.css";
+
+// The row model lives in a pure helper module; these re-exports keep the
+// public surface of ResultsList stable for existing importers and tests.
+export { buildResultRows, resultRowKey };
+export type { ResultRow };
 
 interface ResultsListProps {
   result: StageResult;
@@ -68,6 +90,14 @@ interface ResultsListProps {
   libraryNames?: Record<string, string>;
   /** Set to "All libraries" when this result belongs to the combined scope. */
   scopeLabel?: string | null;
+  /**
+   * Optional snapshot from an earlier visit to this same stage/result.
+   * Applied only on mount or when entering a different stage/result
+   * signature; later echoes of our own onResultsSnapshotChange are ignored.
+   */
+  resultsSnapshot?: ResultsListSnapshot | null;
+  /** Reports disclosure and scroll state so Back/Escape or a remount can restore it. */
+  onResultsSnapshotChange?: (snapshot: ResultsListSnapshot) => void;
 }
 
 /** Extra owner metadata carried from a hit group into the evidence pane. */
@@ -80,110 +110,72 @@ type OccurrencePicker = (
   owners?: HitOwners,
 ) => void;
 
-export type ResultRow =
-  | { type: "group"; groupIndex: number; group: DocumentHitGroup }
-  | {
-      type: "location";
-      groupIndex: number;
-      group: DocumentHitGroup;
-      locationIndex: number;
-      location: LocationHitGroup;
-    }
-  | { type: "excerpt"; excerpt: ExcerptGroup };
-
-/** Builds the flat virtual rows for exactly one result-view mode. */
-export function buildResultRows(
-  view: ResultsView,
-  visibleGroups: readonly DocumentHitGroup[],
-  excerptGroups: readonly ExcerptGroup[],
-  expanded: ReadonlySet<number>,
-): ResultRow[] {
-  if (view === "grouped") {
-    return excerptGroups.map((excerpt) => ({ type: "excerpt", excerpt }));
-  }
-  const built: ResultRow[] = [];
-  visibleGroups.forEach((group, groupIndex) => {
-    built.push({ type: "group", groupIndex, group });
-    if (expanded.has(groupIndex)) {
-      group.locations.forEach((location, locationIndex) => {
-        built.push({
-          type: "location",
-          groupIndex,
-          group,
-          locationIndex,
-          location,
-        });
-      });
-    }
-  });
-  return built;
-}
-
-/**
- * Stable virtualizer/React key for a row. Document-view keys are unchanged;
- * excerpt keys are prefixed so the two row models can never collide.
- */
-export function resultRowKey(row: ResultRow): string {
-  if (row.type === "group") return `group-${row.group.document.id}`;
-  if (row.type === "location") return `location-${row.location.blockId}`;
-  return `excerpt-${row.excerpt.key}`;
-}
-
-const excerptModelIds = new WeakMap<readonly ExcerptGroup[], number>();
-let nextExcerptModelId = 1;
-
-function excerptModelId(excerptGroups: readonly ExcerptGroup[]): number {
-  const existing = excerptModelIds.get(excerptGroups);
-  if (existing !== undefined) return existing;
-  const id = nextExcerptModelId;
-  nextExcerptModelId += 1;
-  excerptModelIds.set(excerptGroups, id);
-  return id;
-}
-
 interface VirtualResultsProps {
   rows: ResultRow[];
   scrollRef: RefObject<HTMLDivElement>;
+  initialScrollTop: number;
+  onScrollTop?: (scrollTop: number) => void;
   children: (virtualizer: ReactVirtualizer<HTMLDivElement, HTMLDivElement>) => ReactNode;
 }
 
 /**
  * Owns one virtualizer instance for one row model. ResultsList keys this
- * component by view + projected excerpt set, so a view switch or a changed
- * result/filter mounts fresh rows with a fresh measurement cache instead of
- * reusing heights from the previous model.
+ * component by view + stage signature + visible document ids, so a view
+ * switch, a new search, a filter change or a new excerpt projection mounts
+ * fresh rows with a fresh measurement cache instead of reusing heights from
+ * the previous model. Toggling a disclosure keeps the same instance so scroll
+ * position is untouched.
  *
  * Row heights include the trailing card gap: gap rows carry it as bottom
  * padding on the measured `.result-virtual-row`, joined card segments carry
  * none, so measured heights always match the rendered geometry.
  */
-function VirtualResults({ rows, scrollRef, children }: VirtualResultsProps) {
+function VirtualResults({
+  rows,
+  scrollRef,
+  initialScrollTop,
+  onScrollTop,
+  children,
+}: VirtualResultsProps) {
+  const initialScrollTopRef = useRef(initialScrollTop);
   const virtualizer = useVirtualizer<HTMLDivElement, HTMLDivElement>({
     count: rows.length,
     getScrollElement: () => scrollRef.current,
-    estimateSize: (index) => {
-      const row = rows[index];
-      if (!row) return 98;
-      if (row.type === "group") return 66;
-      if (row.type === "location") return 102;
-      return estimateExcerptRowHeight(row.excerpt);
-    },
-    // Rows shift index whenever a document expands or collapses. Key the
-    // measurement cache by the row's stable identity (matching its React key)
-    // so cached heights move with their rows instead of overlapping them.
+    estimateSize: (index) => estimateRowHeight(rows[index]),
+    // Rows shift index whenever a disclosure toggles. Key the measurement
+    // cache by the row's stable identity (matching its React key) so cached
+    // heights move with their rows instead of overlapping them.
     getItemKey: (index) => {
       const row = rows[index];
       return row ? resultRowKey(row) : index;
     },
     overscan: 6,
+    initialOffset: initialScrollTopRef.current,
+    // Scroll/measurement updates go through React's normal scheduler; the
+    // synchronous flushSync path warns when the virtualizer reacts during a
+    // layout effect (e.g. restoring a snapshot on mount).
+    useFlushSync: false,
   });
 
+  // Restore the scroll offset when this row model mounts (stage, filter or
+  // view change). A fresh model with no matching snapshot starts at the top.
+  // `initialOffset` already seeded the virtualizer at the same offset; writing
+  // scrollTop keeps the DOM in step and the resulting scroll event updates the
+  // virtualizer without calling flushSync from inside this layout effect.
+  useLayoutEffect(() => {
+    const host = scrollRef.current;
+    if (!host) return;
+    host.scrollTop = initialScrollTopRef.current;
+    // Mount only: the parent remounts this component for every new row model.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   // Expansion/collapse keeps the same row identity but can change a row's
-  // height (a joined header loses its trailing gap, the peek row disappears).
-  // Re-read every mounted row's real height whenever the row model changes so
-  // gaps stay correct even when no ResizeObserver notification arrives (the
-  // library's manual measureElement returns the cached size, so push the
-  // measured height through resizeItem instead of relying on it).
+  // height (a joined header loses its trailing gap, a peek line disappears or
+  // appears). Re-read every mounted row's real height whenever the row model
+  // changes so gaps stay correct even when no ResizeObserver notification
+  // arrives (the library's manual measureElement returns the cached size, so
+  // push the measured height through resizeItem instead of relying on it).
   useEffect(() => {
     const host = scrollRef.current;
     if (!host) return;
@@ -198,7 +190,11 @@ function VirtualResults({ rows, scrollRef, children }: VirtualResultsProps) {
   }, [rows, scrollRef, virtualizer]);
 
   return (
-    <div className="results-scroll" ref={scrollRef}>
+    <div
+      className="results-scroll"
+      ref={scrollRef}
+      onScroll={(event) => onScrollTop?.(Math.max(0, event.currentTarget.scrollTop))}
+    >
       <div className="results-virtual" style={{ height: `${virtualizer.getTotalSize()}px` }}>
         {children(virtualizer)}
       </div>
@@ -236,10 +232,10 @@ interface FileIdentityProps {
 }
 
 /**
- * Shared file identity for grouped file rows and By document headers: fixed
- * neutral format tile, full semibold filename including its extension, quieter
- * folder path, separate owner badges (combined scope only) and the version
- * mismatch flag when the backend supplies one.
+ * Shared file identity for grouped excerpt cards: fixed neutral format tile,
+ * full semibold filename including its extension, quieter folder path,
+ * separate owner badges (combined scope only) and the version mismatch flag
+ * when the backend supplies one.
  */
 function FileIdentity({
   document,
@@ -253,6 +249,7 @@ function FileIdentity({
   const folder = folderPathLabel(document.relativePath, displayName);
   const owners = libraryOwnerLabels(ownerLibraryIds, libraryNames);
   const formatLabel = formatTileLabel(document.format);
+  const fullPath = document.path || document.relativePath || displayName;
   return (
     <span className="result-file-identity" data-testid="result-file-identity">
       <span
@@ -268,6 +265,7 @@ function FileIdentity({
           className={`result-file-name${extreme ? " is-extreme" : ""}`}
           data-testid="result-file-name"
           data-full-name={displayName}
+          title={fullPath}
         >
           {extreme ? (
             <>
@@ -283,7 +281,11 @@ function FileIdentity({
         {(folder || owners.length > 0 || versionMismatch) && (
           <span className="result-file-subline">
             {folder && (
-              <span className="result-file-folder" data-testid="result-file-folder">
+              <span
+                className="result-file-folder"
+                data-testid="result-file-folder"
+                title={fullPath}
+              >
                 {folder}
               </span>
             )}
@@ -306,6 +308,140 @@ function FileIdentity({
         )}
       </span>
     </span>
+  );
+}
+
+interface CompactRowContentProps {
+  document: DocumentSummary;
+  ownerLibraryIds?: string[];
+  versionMismatch?: boolean;
+  libraryNames?: Record<string, string>;
+  occurrenceCount: number;
+  locationCount: number;
+  /** Disclosure state drives the chevron and the aria-expanded on the button. */
+  expanded: boolean;
+  /** One highlighted, match-centred line shown only while collapsed. */
+  previewOccurrence: Occurrence | null;
+  selected: boolean;
+}
+
+/**
+ * Compact document row content shared by By document headers and folded
+ * Grouped-excerpts file entries:
+ *   line 1: chevron, format, full filename + extension, match/location counts
+ *   line 2: folder path (and owner badges / version flag when present)
+ *   line 3: one highlighted, match-centred excerpt line (collapsed only)
+ * No information is title-only: full names, folders and the preview text are
+ * ordinary DOM text, and the full absolute path is exposed as a tooltip.
+ */
+function CompactRowContent({
+  document,
+  ownerLibraryIds,
+  versionMismatch,
+  libraryNames,
+  occurrenceCount,
+  locationCount,
+  expanded,
+  previewOccurrence,
+  selected,
+}: CompactRowContentProps) {
+  const displayName = document.displayName;
+  const compact = compactFileName(displayName);
+  const extreme = compact !== displayName;
+  const folder = folderPathLabel(document.relativePath, displayName);
+  const owners = libraryOwnerLabels(ownerLibraryIds, libraryNames);
+  const formatLabel = formatTileLabel(document.format);
+  const fullPath = document.path || document.relativePath || displayName;
+  return (
+    <>
+      <span className="doc-expand-icon" aria-hidden="true">
+        {expanded ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
+      </span>
+      <span
+        className="result-format-tile result-format-tag"
+        data-format={document.format ?? "unknown"}
+        aria-hidden="true"
+      >
+        {formatLabel}
+      </span>
+      <span className="result-file-text">
+        <span className="result-file-topline">
+          <span className="sr-only">{formatLabel} file: </span>
+          <span
+            className={`result-file-name${extreme ? " is-extreme" : ""}`}
+            data-testid="result-file-name"
+            data-full-name={displayName}
+            title={fullPath}
+          >
+            {extreme ? (
+              <>
+                <span className="result-file-name-compact" aria-hidden="true">
+                  {compact}
+                </span>
+                <span className="result-file-name-full sr-only">{displayName}</span>
+              </>
+            ) : (
+              displayName
+            )}
+          </span>
+          <span
+            className="doc-group-counts"
+            data-testid="result-counts"
+            data-count-matches={occurrenceCount}
+            data-count-locations={locationCount}
+          >
+            <strong>{matchCountLabel(occurrenceCount)}</strong>
+            <span className="doc-group-counts-sep" aria-hidden="true">
+              {" · "}
+            </span>
+            <span data-testid="result-location-count">
+              {locationCountLabel(document.format, locationCount)}
+            </span>
+          </span>
+        </span>
+        {(folder || owners.length > 0 || versionMismatch) && (
+          <span className="result-file-subline">
+            {folder && (
+              <span
+                className="result-file-folder"
+                data-testid="result-file-folder"
+                title={fullPath}
+              >
+                {folder}
+              </span>
+            )}
+            {owners.map((owner) => (
+              <span
+                className="result-owner-badge"
+                data-testid="result-owner-badge"
+                data-library-id={owner.id}
+                key={owner.id}
+              >
+                {owner.label}
+              </span>
+            ))}
+            {versionMismatch && (
+              <span className="result-version-flag" data-testid="result-version-flag">
+                Owner versions differ
+              </span>
+            )}
+          </span>
+        )}
+        {previewOccurrence && (
+          <span className="doc-group-peek" data-testid="result-match-line">
+            {previewOccurrence.contextBefore}
+            <mark>{previewOccurrence.matchedText}</mark>
+            {previewOccurrence.contextAfter}
+          </span>
+        )}
+      </span>
+      {selected && (
+        <span className="result-row-cue" aria-hidden="true">
+          <Check size={13} />
+          <span>Selected</span>
+        </span>
+      )}
+    </>
   );
 }
 
@@ -390,7 +526,7 @@ interface GroupedFileRowProps extends LocatorControlsProps {
   libraryNames?: Record<string, string>;
 }
 
-/** Full-width file row: opens this file's first applicable hit. */
+/** Full-width file row inside a multi-file excerpt card: opens its first hit. */
 function GroupedFileRow({
   file,
   selectedHit,
@@ -405,6 +541,7 @@ function GroupedFileRow({
       type="button"
       className={`result-file-row excerpt-source${focused ? " is-selected" : ""}`}
       data-testid="result-excerpt-source"
+      data-document-id={file.document.id}
       data-document-name={file.document.displayName}
       data-locator-label={first.location.locatorLabel}
       data-file-row="grouped"
@@ -432,112 +569,294 @@ function GroupedFileRow({
   );
 }
 
-interface GroupedExcerptCardProps {
+interface ExcerptFileItemProps extends LocatorControlsProps {
+  excerptKey: number;
+  file: ExcerptFileGroup;
+  open: boolean;
+  libraryNames?: Record<string, string>;
+  onToggleSource: (excerptKey: number, documentId: string) => void;
+}
+
+/**
+ * One source file inside a genuine multi-file excerpt card. The file appears
+ * exactly once: its navigation row opens the first hit, and its matching
+ * locations/pages sit behind a disclosure so neighboring files stay compact.
+ */
+function ExcerptFileItem({
+  excerptKey,
+  file,
+  open,
+  selectedHit,
+  libraryNames,
+  onSelectOccurrence,
+  onToggleSource,
+}: ExcerptFileItemProps) {
+  const controlsId = useId();
+  const focused = fileIsFocused(selectedHit, file);
+  const disclosureLabel = `${
+    open ? "Hide" : "Show"
+  } matching locations in ${file.document.displayName}`;
+  return (
+    <div
+      className={`excerpt-file-item${focused ? " is-selected" : ""}`}
+      data-testid="result-file-item"
+      data-document-id={file.document.id}
+      data-document-name={file.document.displayName}
+    >
+      <div className="excerpt-file-line">
+        <button
+          type="button"
+          className="excerpt-file-disclosure"
+          data-testid="result-excerpt-source-disclosure"
+          aria-expanded={open}
+          aria-controls={controlsId}
+          aria-label={disclosureLabel}
+          onClick={() => onToggleSource(excerptKey, file.document.id)}
+        >
+          {open ? (
+            <ChevronDown size={15} aria-hidden="true" />
+          ) : (
+            <ChevronRight size={15} aria-hidden="true" />
+          )}
+        </button>
+        <GroupedFileRow
+          file={file}
+          selectedHit={selectedHit}
+          libraryNames={libraryNames}
+          onSelectOccurrence={onSelectOccurrence}
+        />
+        <span className="excerpt-file-counts" data-testid="result-file-counts">
+          <strong>{matchCountLabel(file.occurrenceCount)}</strong>
+          <span aria-hidden="true">{" · "}</span>
+          <span>{locationCountLabel(file.document.format, file.sources.length)}</span>
+        </span>
+      </div>
+      {open && (
+        <div
+          className="excerpt-file-locations"
+          id={controlsId}
+          data-testid="result-file-locations"
+        >
+          <LocatorControls
+            file={file}
+            selectedHit={selectedHit}
+            onSelectOccurrence={onSelectOccurrence}
+          />
+        </div>
+      )}
+    </div>
+  );
+}
+
+interface MultiFileExcerptCardProps {
   excerpt: ExcerptGroup;
   selectedHit: SelectedHit | null;
   libraryNames?: Record<string, string>;
+  expansion: ResultsExpansion;
+  onToggleSource: (excerptKey: number, documentId: string) => void;
   onSelectOccurrence: OccurrencePicker;
 }
 
 /**
- * One grouped excerpt card.
- * - One document: its file row (and every selectable locator/occurrence) sits
- *   above the passage.
- * - Several documents: "Same passage in N documents", then the passage, then
- *   one full-width file row per distinct document in first-appearance order.
- * The representative passage action is always kept.
+ * One genuine multi-file excerpt group, kept intact: heading with the group
+ * count, the representative passage, then each distinct source file once.
+ * Files stay visible; each file's matching locations are disclosed on demand.
  */
-function GroupedExcerptCard({
+function MultiFileExcerptCard({
   excerpt,
   selectedHit,
   libraryNames,
+  expansion,
+  onToggleSource,
   onSelectOccurrence,
-}: GroupedExcerptCardProps) {
+}: MultiFileExcerptCardProps) {
   const files = excerpt.files;
-  const manyDocuments = files.length > 1;
   const passageFocused = occurrenceIsFocused(
     selectedHit,
     excerpt.location.blockId,
     excerpt.occurrence,
   );
-  const excerptFocused = excerpt.sources.some((source) =>
-    sourceIsFocused(selectedHit, source),
-  );
-  const sharedProps = { selectedHit, libraryNames, onSelectOccurrence };
-
-  const passage = (
-    <button
-      type="button"
-      className={`excerpt-passage${passageFocused ? " is-focused" : ""}`}
-      aria-current={passageFocused ? "true" : undefined}
-      onClick={() =>
-        onSelectOccurrence(excerpt.document, excerpt.location, excerpt.occurrence, {
-          ownerLibraryIds: excerpt.ownerLibraryIds,
-          versionMismatch: excerpt.versionMismatch,
-        })
-      }
-    >
-      <span className="snippet-text excerpt-text">
-        {excerpt.occurrence.contextBefore}
-        <mark>{excerpt.occurrence.matchedText}</mark>
-        {excerpt.occurrence.contextAfter}
-      </span>
-      {passageFocused && (
-        <Check className="result-current-mark excerpt-passage-cue" size={15} aria-hidden="true" />
-      )}
-    </button>
-  );
-
+  const excerptFocused = excerpt.sources.some((source) => sourceIsFocused(selectedHit, source));
   return (
     <div
-      className={`excerpt-card${excerptFocused ? " is-selected" : ""}`}
+      className={`excerpt-card excerpt-multi${excerptFocused ? " is-selected" : ""}`}
       data-testid="result-excerpt"
       data-excerpt-key={excerpt.key}
+      data-excerpt-placement="group"
       data-document-count={files.length}
-      data-card-layout={manyDocuments ? "many-documents" : "one-document"}
+      data-card-layout="many-documents"
     >
-      {manyDocuments ? (
-        <>
-          <div className="excerpt-heading" data-testid="result-excerpt-heading">
-            <span>Same passage in {plural(files.length, "document")}</span>
-            {excerptFocused && (
-              <span className="result-selected-cue" aria-hidden="true">
-                <Check size={13} />
-                <span>Selected</span>
-              </span>
+      <div className="excerpt-heading" data-testid="result-excerpt-heading">
+        <span>Same passage in {plural(files.length, "document")}</span>
+        {excerptFocused && (
+          <span className="result-selected-cue" aria-hidden="true">
+            <Check size={13} />
+            <span>Selected</span>
+          </span>
+        )}
+      </div>
+      <button
+        type="button"
+        className={`excerpt-passage${passageFocused ? " is-focused" : ""}`}
+        data-testid="result-excerpt-passage"
+        aria-current={passageFocused ? "true" : undefined}
+        onClick={() =>
+          onSelectOccurrence(excerpt.document, excerpt.location, excerpt.occurrence, {
+            ownerLibraryIds: excerpt.ownerLibraryIds,
+            versionMismatch: excerpt.versionMismatch,
+          })
+        }
+      >
+        <span className="snippet-text excerpt-text">
+          {excerpt.occurrence.contextBefore}
+          <mark>{excerpt.occurrence.matchedText}</mark>
+          {excerpt.occurrence.contextAfter}
+        </span>
+        {passageFocused && (
+          <Check className="result-current-mark excerpt-passage-cue" size={15} aria-hidden="true" />
+        )}
+      </button>
+      <div className="excerpt-files">
+        {files.map((file) => (
+          <ExcerptFileItem
+            key={file.document.id}
+            excerptKey={excerpt.key}
+            file={file}
+            open={expansion.excerptSources.has(
+              excerptSourceKey(excerpt.key, file.document.id),
             )}
-          </div>
-          {passage}
-          <div className="excerpt-files">
-            {files.map((file) => (
-              <div
-                className={`excerpt-file-item${fileIsFocused(selectedHit, file) ? " is-selected" : ""}`}
-                key={file.document.id}
-                data-testid="result-file-item"
-                data-document-name={file.document.displayName}
-              >
-                <GroupedFileRow file={file} {...sharedProps} />
-                <LocatorControls file={file} {...sharedProps} />
-              </div>
-            ))}
-          </div>
-        </>
-      ) : (
-        <>
-          {files[0] && (
-            <div
-              className={`excerpt-file-item${fileIsFocused(selectedHit, files[0]) ? " is-selected" : ""}`}
-              data-testid="result-file-item"
-              data-document-name={files[0].document.displayName}
-            >
-              <GroupedFileRow file={files[0]} {...sharedProps} />
-              <LocatorControls file={files[0]} {...sharedProps} />
-            </div>
-          )}
-          {passage}
-        </>
-      )}
+            selectedHit={selectedHit}
+            libraryNames={libraryNames}
+            onSelectOccurrence={onSelectOccurrence}
+            onToggleSource={onToggleSource}
+          />
+        ))}
+      </div>
     </div>
+  );
+}
+
+interface InlineExcerptCardProps {
+  excerpt: ExcerptGroup;
+  selectedHit: SelectedHit | null;
+  /** "end" closes the joined file card with its bottom radius and gap. */
+  part: "body" | "end";
+  onSelectOccurrence: OccurrencePicker;
+}
+
+/**
+ * A single-file-only excerpt disclosed under its folded file entry. The file
+ * identity is the entry header above, so the card carries the passage and
+ * every selectable location/occurrence for that excerpt (its excerpt key is
+ * preserved on the card, hits stay individually selectable).
+ */
+function InlineExcerptCard({
+  excerpt,
+  selectedHit,
+  part,
+  onSelectOccurrence,
+}: InlineExcerptCardProps) {
+  const file = excerpt.files[0];
+  if (!file) return null;
+  const passageFocused = occurrenceIsFocused(
+    selectedHit,
+    excerpt.location.blockId,
+    excerpt.occurrence,
+  );
+  const excerptFocused = excerpt.sources.some((source) => sourceIsFocused(selectedHit, source));
+  const owners: HitOwners = {
+    ownerLibraryIds: file.ownerLibraryIds,
+    versionMismatch: file.versionMismatch,
+  };
+  return (
+    <div
+      className={`excerpt-card excerpt-inline${excerptFocused ? " is-selected" : ""}${
+        part === "end" ? " is-card-end" : " is-card-body"
+      }`}
+      data-testid="result-excerpt"
+      data-excerpt-key={excerpt.key}
+      data-excerpt-placement="inline"
+      data-document-count="1"
+      data-card-layout="one-document"
+    >
+      <button
+        type="button"
+        className={`excerpt-passage${passageFocused ? " is-focused" : ""}`}
+        data-testid="result-excerpt-passage"
+        aria-current={passageFocused ? "true" : undefined}
+        aria-label={`Preview match in ${file.document.displayName}: ${excerpt.occurrence.matchedText}`}
+        onClick={() =>
+          onSelectOccurrence(file.document, excerpt.location, excerpt.occurrence, owners)
+        }
+      >
+        <span className="snippet-text excerpt-text">
+          {excerpt.occurrence.contextBefore}
+          <mark>{excerpt.occurrence.matchedText}</mark>
+          {excerpt.occurrence.contextAfter}
+        </span>
+        {passageFocused && (
+          <Check className="result-current-mark excerpt-passage-cue" size={15} aria-hidden="true" />
+        )}
+      </button>
+      <LocatorControls
+        file={file}
+        selectedHit={selectedHit}
+        onSelectOccurrence={onSelectOccurrence}
+      />
+    </div>
+  );
+}
+
+interface ExcerptFileHeaderButtonProps {
+  entry: FoldedExcerptEntry;
+  expanded: boolean;
+  selected: boolean;
+  libraryNames?: Record<string, string>;
+  onToggle: (documentId: string) => void;
+}
+
+/**
+ * Collapsed file entry for single-file-only excerpt cards in Grouped
+ * excerpts. Click, Enter or Space discloses every collected excerpt card
+ * (each with its own locations and repeated hits) beneath the file.
+ */
+function ExcerptFileHeaderButton({
+  entry,
+  expanded,
+  selected,
+  libraryNames,
+  onToggle,
+}: ExcerptFileHeaderButtonProps) {
+  const document = entry.document;
+  return (
+    <button
+      type="button"
+      className={`doc-group-header result-file-row compact-doc-row${
+        selected ? " is-selected" : ""
+      }`}
+      aria-expanded={expanded}
+      aria-current={selected ? "true" : undefined}
+      onClick={() => onToggle(document.id)}
+      data-testid="result-excerpt-file"
+      data-document-id={document.id}
+      data-document-name={document.displayName}
+      data-excerpt-count={entry.excerpts.length}
+      data-count-matches={entry.occurrenceCount}
+      data-count-locations={entry.locationCount}
+      title={document.path || document.relativePath || document.displayName}
+    >
+      <CompactRowContent
+        document={document}
+        ownerLibraryIds={entry.ownerLibraryIds}
+        versionMismatch={entry.versionMismatch}
+        libraryNames={libraryNames}
+        occurrenceCount={entry.occurrenceCount}
+        locationCount={entry.locationCount}
+        expanded={expanded}
+        previewOccurrence={expanded ? null : (entry.excerpts[0]?.occurrence ?? null)}
+        selected={selected}
+      />
+    </button>
   );
 }
 
@@ -554,6 +873,8 @@ export function ResultsList({
   onClearDocumentFilter,
   libraryNames,
   scopeLabel = null,
+  resultsSnapshot,
+  onResultsSnapshotChange,
 }: ResultsListProps) {
   const stage = stages.find((item) => item.id === result.stageId) ?? null;
   const parentStageId = parentStageIdOf(stage);
@@ -571,26 +892,79 @@ export function ResultsList({
   const isFiltered = Boolean(filteredGroup);
 
   const [view, setView] = useState<ResultsView>(readResultsViewPreference);
-  const [expanded, setExpanded] = useState<Set<number>>(new Set());
   const scrollRef = useRef<HTMLDivElement>(null);
   const excerptGroups = useMemo(() => projectExcerptGroups(visibleGroups), [visibleGroups]);
-  const resetKey = `${result.stageId}:${result.matchedDocumentCount}:${result.totalOccurrences}:${visibleGroups
-    .map((group) => group.document.id)
-    .join(",")}`;
 
-  useEffect(() => {
-    const initial = new Set<number>();
-    const count = Math.min(visibleGroups.length, visibleGroups.length <= 6 ? 6 : 4);
-    for (let index = 0; index < count; index += 1) initial.add(index);
-    setExpanded(initial);
-    if (scrollRef.current) scrollRef.current.scrollTop = 0;
-    // resetKey is the identity of this visible result set (stage + tree filter).
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [resetKey]);
+  /**
+   * Presentation identity of the current search content. A stage edit changes
+   * it and resets disclosure/scroll; filter changes, view toggles, evidence
+   * open/close and snapshot echoes do not.
+   */
+  const signature = useMemo(() => resultSignature(result), [result]);
+  const visibleIdsKey = visibleGroups.map((group) => group.document.id).join("\u0000");
+  const visibleKey = `${view}:${signature}\u0000${visibleIdsKey}`;
+
+  // Initial state (mount): restore a snapshot only when it belongs to this
+  // stage and this exact result content; otherwise start collapsed at top.
+  const initialExpansionRef = useRef<ResultsExpansion | null>(null);
+  if (initialExpansionRef.current === null) {
+    initialExpansionRef.current =
+      restoreExpansion(resultsSnapshot, result.stageId, signature)?.expansion ?? emptyExpansion();
+  }
+  const initialScrollRef = useRef(
+    restoreExpansion(resultsSnapshot, result.stageId, signature)?.scrollTop ?? 0,
+  );
+  const [stateSignature, setStateSignature] = useState(signature);
+  const [expansion, setExpansion] = useState<ResultsExpansion>(initialExpansionRef.current);
+  const expansionRef = useRef<ResultsExpansion>(expansion);
+  expansionRef.current = expansion;
+  const scrollTopRef = useRef(0);
+  const pendingScrollRef = useRef(initialScrollRef.current);
+  const onSnapshotChangeRef = useRef(onResultsSnapshotChange);
+  onSnapshotChangeRef.current = onResultsSnapshotChange;
+  const stageIdRef = useRef(result.stageId);
+  stageIdRef.current = result.stageId;
+  const signatureRef = useRef(signature);
+  signatureRef.current = signature;
+  const previousVisibleKeyRef = useRef(visibleKey);
+
+  if (previousVisibleKeyRef.current !== visibleKey) {
+    previousVisibleKeyRef.current = visibleKey;
+    // A new row model (new stage/result, filter or view) starts at the top;
+    // only a new search content may restore a matching snapshot's scroll.
+    pendingScrollRef.current = 0;
+    if (stateSignature !== signature) {
+      setStateSignature(signature);
+      const restored = restoreExpansion(resultsSnapshot, stageIdRef.current, signature);
+      const next = restored?.expansion ?? emptyExpansion();
+      expansionRef.current = next;
+      setExpansion(next);
+      pendingScrollRef.current = restored?.scrollTop ?? 0;
+    }
+  }
+
+  const notifySnapshot = () => {
+    const callback = onSnapshotChangeRef.current;
+    if (!callback) return;
+    callback({
+      stageId: stageIdRef.current,
+      signature: signatureRef.current,
+      expandedDocumentIds: [...expansionRef.current.documents].sort(),
+      expandedExcerptFileIds: [...expansionRef.current.excerptFiles].sort(),
+      expandedExcerptSourceKeys: [...expansionRef.current.excerptSources].sort(),
+      scrollTop: scrollTopRef.current,
+    });
+  };
+
+  const applyExpansion = (next: ResultsExpansion) => {
+    expansionRef.current = next;
+    setExpansion(next);
+    notifySnapshot();
+  };
 
   const rows = useMemo(() => {
-    return buildResultRows(view, visibleGroups, excerptGroups, expanded);
-  }, [view, excerptGroups, visibleGroups, expanded]);
+    return buildResultRows(view, visibleGroups, excerptGroups, expansion);
+  }, [view, excerptGroups, visibleGroups, expansion]);
 
   /**
    * Explicit mode choice only: this is the only place that writes the saved
@@ -600,17 +974,50 @@ export function ResultsList({
   const selectView = (next: ResultsView) => {
     if (next === view) return;
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
+    scrollTopRef.current = 0;
+    pendingScrollRef.current = 0;
     setView(next);
     writeResultsViewPreference(next);
+    notifySnapshot();
   };
 
-  const toggleGroup = (index: number) => {
-    setExpanded((previous) => {
-      const next = new Set(previous);
-      if (next.has(index)) next.delete(index);
-      else next.add(index);
-      return next;
-    });
+  const toggleDocument = (documentId: string) => {
+    const next = cloneExpansion(expansionRef.current);
+    if (next.documents.has(documentId)) next.documents.delete(documentId);
+    else next.documents.add(documentId);
+    applyExpansion(next);
+  };
+
+  const toggleExcerptFile = (documentId: string) => {
+    const next = cloneExpansion(expansionRef.current);
+    if (next.excerptFiles.has(documentId)) next.excerptFiles.delete(documentId);
+    else next.excerptFiles.add(documentId);
+    applyExpansion(next);
+  };
+
+  const toggleExcerptSource = (excerptKey: number, documentId: string) => {
+    const key = excerptSourceKey(excerptKey, documentId);
+    const next = cloneExpansion(expansionRef.current);
+    if (next.excerptSources.has(key)) next.excerptSources.delete(key);
+    else next.excerptSources.add(key);
+    applyExpansion(next);
+  };
+
+  const expandAllDocuments = () => {
+    const next = cloneExpansion(expansionRef.current);
+    next.documents = new Set(visibleGroups.map((group) => group.document.id));
+    applyExpansion(next);
+  };
+
+  const collapseAllDocuments = () => {
+    const next = cloneExpansion(expansionRef.current);
+    next.documents = new Set();
+    applyExpansion(next);
+  };
+
+  const handleScrollTop = (scrollTop: number) => {
+    scrollTopRef.current = scrollTop;
+    notifySnapshot();
   };
 
   const selectOccurrence: OccurrencePicker = (
@@ -619,6 +1026,13 @@ export function ResultsList({
     occurrence: Occurrence,
     owners,
   ) => {
+    // Capture the scroll offset at the moment a hit is chosen so Back/Escape
+    // can return the reader to exactly where they opened the evidence.
+    const liveScrollTop = scrollRef.current?.scrollTop;
+    if (typeof liveScrollTop === "number" && Number.isFinite(liveScrollTop)) {
+      scrollTopRef.current = Math.max(0, liveScrollTop);
+    }
+    notifySnapshot();
     onSelectHit({
       blockId: location.blockId,
       document,
@@ -837,21 +1251,11 @@ export function ResultsList({
             <div className="results-toolbar-actions">
               {view === "by-document" && (
                 <>
-                  <button
-                    type="button"
-                    className="text-button"
-                    onClick={() =>
-                      setExpanded(new Set(visibleGroups.map((_, index) => index)))
-                    }
-                  >
+                  <button type="button" className="text-button" onClick={expandAllDocuments}>
                     Expand all
                   </button>
                   <span aria-hidden="true">·</span>
-                  <button
-                    type="button"
-                    className="text-button"
-                    onClick={() => setExpanded(new Set())}
-                  >
+                  <button type="button" className="text-button" onClick={collapseAllDocuments}>
                     Collapse all
                   </button>
                   <span aria-hidden="true">·</span>
@@ -899,29 +1303,34 @@ export function ResultsList({
             </div>
           </div>
           <VirtualResults
-            key={`${view}:${excerptModelId(excerptGroups)}`}
+            key={visibleKey}
             rows={rows}
             scrollRef={scrollRef}
+            initialScrollTop={pendingScrollRef.current}
+            onScrollTop={handleScrollTop}
           >
             {(virtualizer) =>
               virtualizer.getVirtualItems().map((virtualRow) => {
                 const row = rows[virtualRow.index];
                 if (!row) return null;
+                const nextRow = rows[virtualRow.index + 1];
+
                 if (row.type === "group") {
-                  const isExpanded = expanded.has(row.groupIndex);
-                  const nextRow = rows[virtualRow.index + 1];
+                  const doc = row.group.document;
+                  const isExpanded = expansion.documents.has(doc.id);
                   const joinedToLocations =
                     isExpanded &&
                     nextRow?.type === "location" &&
                     nextRow.groupIndex === row.groupIndex;
-                  const doc = row.group.document;
                   const groupFocused = Boolean(
                     selectedHit &&
                       row.group.locations.some(
                         (location) => location.blockId === selectedHit.blockId,
                       ),
                   );
-                  const firstLocation = row.group.locations[0];
+                  const previewOccurrence =
+                    row.group.locations[0]?.occurrences[0] ?? null;
+                  const fullPath = doc.path || doc.relativePath || doc.displayName;
                   return (
                     <div
                       key={`group-${doc.id}`}
@@ -942,49 +1351,107 @@ export function ResultsList({
                       >
                         <button
                           type="button"
-                          className={`doc-group-header result-file-row${
+                          className={`doc-group-header result-file-row compact-doc-row${
                             groupFocused ? " is-selected" : ""
                           }`}
                           aria-expanded={isExpanded}
                           aria-current={groupFocused ? "true" : undefined}
-                          onClick={() => toggleGroup(row.groupIndex)}
+                          onClick={() => toggleDocument(doc.id)}
                           data-testid="result-document"
+                          data-document-id={doc.id}
                           data-document-name={doc.displayName}
+                          title={fullPath}
                         >
-                          <span className="doc-expand-icon" aria-hidden="true">
-                            {isExpanded ? <ChevronDown size={18} /> : <ChevronRight size={18} />}
-                          </span>
-                          <FileIdentity
+                          <CompactRowContent
                             document={doc}
                             ownerLibraryIds={row.group.ownerLibraryIds}
                             versionMismatch={row.group.versionMismatch}
                             libraryNames={libraryNames}
+                            occurrenceCount={row.group.occurrenceCount}
+                            locationCount={row.group.locationCount}
+                            expanded={isExpanded}
+                            previewOccurrence={isExpanded ? null : previewOccurrence}
+                            selected={groupFocused}
                           />
-                          <span className="doc-group-counts">
-                            <strong>
-                              {plural(row.group.occurrenceCount, "match", "matches")}
-                            </strong>
-                            <span>{plural(row.group.locationCount, "location")}</span>
-                          </span>
-                          {groupFocused && (
-                            <span className="result-row-cue" aria-hidden="true">
-                              <Check size={13} />
-                              <span>Selected</span>
-                            </span>
-                          )}
                         </button>
-                        {!isExpanded && (
-                          <div className="doc-group-peek" aria-hidden="true">
-                            {firstLocation?.locatorLabel}
-                            {row.group.locationCount > 1 &&
-                              ` + ${row.group.locationCount - 1} more`}{" "}
-                            · {firstLocation?.occurrences[0]?.matchedText}
-                          </div>
-                        )}
                       </div>
                     </div>
                   );
                 }
+
+                if (row.type === "excerpt-file") {
+                  const { entry } = row;
+                  const doc = entry.document;
+                  const isExpanded = expansion.excerptFiles.has(doc.id);
+                  const joinedToExcerpts =
+                    isExpanded &&
+                    nextRow?.type === "excerpt-card" &&
+                    nextRow.entryIndex === row.entryIndex;
+                  const entryFocused = Boolean(
+                    selectedHit &&
+                      entry.excerpts.some((item) =>
+                        item.sources.some((source) => sourceIsFocused(selectedHit, source)),
+                      ),
+                  );
+                  return (
+                    <div
+                      key={`excerptfile-${doc.id}`}
+                      data-index={virtualRow.index}
+                      data-row-key={resultRowKey(row)}
+                      ref={virtualizer.measureElement}
+                      className={`result-virtual-row is-excerpt-file-row${
+                        joinedToExcerpts ? " is-joined" : ""
+                      }`}
+                      style={{ transform: `translateY(${virtualRow.start}px)` }}
+                    >
+                      <div
+                        className={`doc-group result-file-card excerpt-file-card ${
+                          isExpanded ? "is-expanded" : "is-collapsed"
+                        }${joinedToExcerpts ? " is-card-start" : " is-card-single"}`}
+                        data-card-part={joinedToExcerpts ? "start" : "single"}
+                        data-card-document={doc.id}
+                      >
+                        <ExcerptFileHeaderButton
+                          entry={entry}
+                          expanded={isExpanded}
+                          selected={entryFocused}
+                          libraryNames={libraryNames}
+                          onToggle={toggleExcerptFile}
+                        />
+                      </div>
+                    </div>
+                  );
+                }
+
+                if (row.type === "excerpt-card") {
+                  const isLast =
+                    !(
+                      nextRow?.type === "excerpt-card" &&
+                      nextRow.entryIndex === row.entryIndex
+                    );
+                  return (
+                    <div
+                      key={`excerpt-${row.excerpt.key}`}
+                      data-index={virtualRow.index}
+                      data-row-key={resultRowKey(row)}
+                      ref={virtualizer.measureElement}
+                      className={`result-virtual-row is-excerpt-card-row${
+                        isLast ? "" : " is-joined"
+                      }`}
+                      style={{ transform: `translateY(${virtualRow.start}px)` }}
+                    >
+                      <div className="excerpt-inline-indent">
+                        <InlineExcerptCard
+                          excerpt={row.excerpt}
+                          selectedHit={selectedHit}
+                          part={isLast ? "end" : "body"}
+                          onSelectOccurrence={selectOccurrence}
+                        />
+                      </div>
+                    </div>
+                  );
+                }
+
                 if (row.type === "excerpt") {
                   return (
                     <div
@@ -995,19 +1462,21 @@ export function ResultsList({
                       className="result-virtual-row is-excerpt-row"
                       style={{ transform: `translateY(${virtualRow.start}px)` }}
                     >
-                      <GroupedExcerptCard
+                      <MultiFileExcerptCard
                         excerpt={row.excerpt}
                         selectedHit={selectedHit}
                         libraryNames={libraryNames}
+                        expansion={expansion}
+                        onToggleSource={toggleExcerptSource}
                         onSelectOccurrence={selectOccurrence}
                       />
                     </div>
                   );
                 }
+
                 const { location, group } = row;
                 const locationSelected = selectedHit?.blockId === location.blockId;
                 const previousRow = rows[virtualRow.index - 1];
-                const nextRow = rows[virtualRow.index + 1];
                 const isFirstInGroup =
                   previousRow?.type === "group" &&
                   previousRow.groupIndex === row.groupIndex;
@@ -1055,7 +1524,7 @@ export function ResultsList({
                       >
                         <span className="location-spine" aria-hidden="true" />
                         <span className="location-title">
-                          <strong>{location.locatorLabel}</strong>
+                          <strong title={location.locatorLabel}>{location.locatorLabel}</strong>
                           {location.heading && (
                             <span className="location-section">Section: {location.heading}</span>
                           )}

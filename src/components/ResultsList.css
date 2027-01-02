@@ -1,8 +1,14 @@
 /* --------------------------------------------------------------------------
-   Result presentation (plan §4 "File identity and cards")
+   Result presentation (plan §6 "compact rows" and §7 "one file first")
    Imported directly by ResultsList.tsx. Every rule is scoped under
    .results-shell with a higher specificity than the legacy result rules in
    styles.css, so this file owns the card look without editing styles.css.
+
+   Layout metrics that feed the collapsed-row density target (at least six
+   ordinary collapsed documents in a 500 CSS px-high results area at normal
+   scale) are the 8px trailing row gap, the 6px compact-row padding and the
+   short tile tag. Text sizes are never reduced to win space: long names,
+   deep folders and highlights wrap instead.
    -------------------------------------------------------------------------- */
 
 /* Segmented view control ------------------------------------------------ */
@@ -103,7 +109,7 @@
 }
 
 .results-shell .result-virtual-row {
-  padding-bottom: 10px;
+  padding-bottom: 8px;
 }
 
 .results-shell .result-virtual-row.is-joined {
@@ -111,6 +117,10 @@
 }
 
 .results-shell .result-virtual-row.is-location-row {
+  padding-left: 14px;
+}
+
+.results-shell .result-virtual-row.is-excerpt-card-row {
   padding-left: 14px;
 }
 
@@ -125,7 +135,7 @@
   box-shadow: var(--shadow-sm);
 }
 
-/* Grouped excerpt card -------------------------------------------------- */
+/* Grouped excerpt card (genuine multi-file groups) ------------------------ */
 
 .results-shell .excerpt-card {
   position: relative;
@@ -190,6 +200,76 @@
   border-top: 1px solid #ebe3d5;
 }
 
+/* Multi-file source line: disclosure + file row + quiet counts ---------- */
+
+.results-shell .excerpt-file-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px 4px;
+  min-width: 0;
+}
+
+.results-shell .excerpt-file-disclosure {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 30px;
+  height: 34px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition:
+    background-color var(--motion-select) ease,
+    color var(--motion-select) ease;
+}
+
+.results-shell .excerpt-file-disclosure:hover {
+  background: var(--surface-soft);
+  color: var(--ink);
+}
+
+.results-shell .excerpt-file-disclosure:focus-visible {
+  outline: 2px solid rgba(165, 67, 43, 0.55);
+  outline-offset: -1px;
+}
+
+.results-shell .excerpt-file-line .result-file-row {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.results-shell .excerpt-file-counts {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0 4px;
+  margin-left: auto;
+  padding: 1px 6px 1px 4px;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.results-shell .excerpt-file-counts strong {
+  color: var(--ink-soft);
+  font-weight: 620;
+}
+
+.results-shell .excerpt-file-locations {
+  min-width: 0;
+}
+
+.results-shell .excerpt-file-locations .result-locator-list {
+  padding: 0 6px 6px 34px;
+}
+
 /* File row: 44px minimum clickable row ---------------------------------- */
 
 .results-shell .result-file-row {
@@ -251,13 +331,13 @@
   display: grid;
   place-items: center;
   flex: 0 0 auto;
-  width: 38px;
-  height: 38px;
+  width: 34px;
+  height: 26px;
   border: 1px solid var(--line-strong);
-  border-radius: 8px;
+  border-radius: 6px;
   background: var(--surface-soft);
   color: var(--ink-soft);
-  font-size: 9.5px;
+  font-size: 9px;
   font-weight: 730;
   letter-spacing: 0.04em;
   line-height: 1;
@@ -267,7 +347,7 @@
 .results-shell .result-file-text {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 1px;
   flex: 1 1 auto;
   min-width: 0;
 }
@@ -289,7 +369,7 @@
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 3px 6px;
+  gap: 2px 6px;
   min-width: 0;
 }
 
@@ -298,7 +378,7 @@
   color: var(--muted);
   font-size: 11.5px;
   font-weight: 400;
-  line-height: 1.4;
+  line-height: 1.35;
   white-space: normal;
   overflow-wrap: anywhere;
 }
@@ -307,28 +387,137 @@
   display: inline-flex;
   align-items: center;
   max-width: 100%;
-  padding: 1px 7px;
+  padding: 0 6px;
   border: 1px solid var(--line-strong);
   border-radius: 999px;
   background: var(--paper-deep);
   color: var(--ink-soft);
   font-size: 10.5px;
   font-weight: 620;
-  line-height: 1.45;
+  line-height: 1.4;
   overflow-wrap: anywhere;
 }
 
 .results-shell .result-version-flag {
   display: inline-flex;
   align-items: center;
-  padding: 1px 7px;
+  padding: 0 6px;
   border: 1px solid var(--highlight-border);
   border-radius: 999px;
   background: var(--amber-soft);
   color: var(--amber);
   font-size: 10.5px;
   font-weight: 620;
+  line-height: 1.4;
+}
+
+/* Compact document rows --------------------------------------------------
+   One disclosure button carries: line 1 (chevron, format tag, filename +
+   extension, counts), line 2 (folder, owner badges, version flag) and, while
+   collapsed, line 3 (one highlighted, match-centred excerpt line). */
+
+.results-shell .doc-group.result-file-card .compact-doc-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  min-height: 40px;
+  padding: 6px 10px 7px;
+}
+
+.results-shell .compact-doc-row .doc-expand-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 16px;
+  height: 20px;
+  margin-top: 0;
+  color: var(--muted);
+}
+
+.results-shell .compact-doc-row .result-format-tag {
+  width: auto;
+  min-width: 30px;
+  height: 19px;
+  margin-top: 1px;
+  padding: 0 5px;
+  border-radius: 5px;
+  font-size: 9px;
+}
+
+.results-shell .compact-doc-row .result-file-text {
+  gap: 1px;
+}
+
+.results-shell .result-file-topline {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0 8px;
+  min-width: 0;
+}
+
+.results-shell .result-file-topline .result-file-name {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.results-shell .doc-group-counts {
+  grid-column: auto;
+  grid-row: auto;
+  display: inline-flex;
+  align-items: baseline;
+  justify-content: flex-end;
+  gap: 0 4px;
+  flex: 0 0 auto;
+  margin-left: auto;
+  padding-left: 0;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.results-shell .doc-group-counts strong {
+  font-size: 11.5px;
+  font-weight: 660;
+}
+
+.results-shell .doc-group-counts span {
+  font-size: 11.5px;
+}
+
+/* Legacy styles.css draws the count separator with `.doc-group-counts
+   span::before`. The compact row renders its own separator span and location
+   span, so silence that pseudo-element here instead of editing styles.css. */
+.results-shell .doc-group-counts > span::before {
+  content: none;
+  margin: 0;
+}
+
+.results-shell .doc-group.result-file-card .doc-group-peek {
+  display: block;
+  max-width: 100%;
+  margin-top: 1px;
+  padding: 0;
+  overflow: hidden;
+  color: #5c5046;
+  font-size: 12.5px;
+  font-weight: 420;
   line-height: 1.45;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.results-shell .doc-group-peek mark {
+  padding: 0 2px;
+  border-bottom: 1.5px solid var(--highlight-border);
+  border-radius: 2px;
+  background: var(--highlight);
+  color: #1f251f;
+  font-weight: 620;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
 }
 
 /* Locator and repeated-occurrence controls ------------------------------- */
@@ -456,6 +645,58 @@
   box-decoration-break: clone;
 }
 
+/* Grouped excerpts: inline single-file excerpt cards behind a folded entry */
+
+.results-shell .excerpt-card.excerpt-inline {
+  margin: 0;
+  padding: 5px 10px 7px;
+  border: 1px solid var(--line);
+  border-top: 0;
+  border-left: 1px solid var(--line);
+  border-radius: 0;
+  background: var(--surface-strong);
+  box-shadow: none;
+  transition:
+    background-color var(--motion-select) ease,
+    box-shadow var(--motion-select) ease;
+}
+
+.results-shell .excerpt-card.excerpt-inline:hover {
+  border-color: var(--line);
+  border-left-color: var(--line);
+}
+
+.results-shell .excerpt-card.excerpt-inline.is-card-end {
+  border-bottom-left-radius: 11px;
+  border-bottom-right-radius: 11px;
+  box-shadow: var(--shadow-sm);
+}
+
+.results-shell .excerpt-card.excerpt-inline.is-selected {
+  border-left-color: var(--accent);
+  background: var(--accent-pale);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.results-shell .excerpt-card.excerpt-inline.is-selected.is-card-end {
+  box-shadow:
+    inset 3px 0 0 var(--accent),
+    var(--shadow-sm);
+}
+
+.results-shell .excerpt-inline .excerpt-passage {
+  margin: 0;
+  padding: 4px 6px 6px;
+  border-top: 0;
+  border-radius: 7px;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.results-shell .excerpt-inline .result-locator-list {
+  padding: 2px 6px 0 6px;
+}
+
 /* By document: joined header + inset location card ----------------------- */
 
 .results-shell .doc-group.result-file-card {
@@ -472,12 +713,12 @@
 
 .results-shell .doc-group-header.result-file-row {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 8px;
   width: 100%;
-  min-height: 44px;
+  min-height: 40px;
   margin: 0;
-  padding: 5px 10px;
+  padding: 6px 10px 7px;
   border: 0;
   border-radius: 10px;
   background: transparent;
@@ -500,39 +741,8 @@
 .results-shell .doc-expand-icon {
   grid-column: auto;
   grid-row: auto;
-  align-self: center;
+  align-self: flex-start;
   flex-shrink: 0;
-}
-
-.results-shell .doc-group-counts {
-  grid-column: auto;
-  grid-row: auto;
-  display: inline-flex;
-  align-items: baseline;
-  justify-content: flex-end;
-  gap: 2px;
-  flex-shrink: 0;
-  padding-left: 6px;
-  color: var(--muted);
-  font-size: 11.5px;
-  line-height: 1.4;
-  white-space: nowrap;
-}
-
-.results-shell .doc-group-counts strong {
-  font-size: 11.5px;
-  font-weight: 660;
-}
-
-.results-shell .doc-group-counts span {
-  font-size: 11.5px;
-}
-
-.results-shell .doc-group.result-file-card .doc-group-peek {
-  padding: 0 10px 8px 58px;
-  color: var(--muted);
-  font-size: 11.5px;
-  line-height: 1.45;
 }
 
 .results-shell .location-card {
@@ -581,8 +791,8 @@
   align-items: center;
   gap: 8px;
   width: 100%;
-  min-height: 36px;
-  padding: 6px 10px 4px;
+  min-height: 32px;
+  padding: 4px 10px 2px;
   border: 0;
   border-radius: 0;
   background: transparent;
@@ -608,15 +818,16 @@
 .results-shell .location-title {
   display: flex;
   flex-direction: row;
+  flex-wrap: wrap;
   align-items: baseline;
-  gap: 8px;
+  gap: 2px 8px;
   flex: 1 1 auto;
   min-width: 0;
 }
 
 .results-shell .location-title strong {
   flex-shrink: 0;
-  max-width: 70%;
+  max-width: 100%;
   color: var(--ink);
   font-size: 12.5px;
   font-weight: 660;
@@ -645,7 +856,7 @@
 }
 
 .results-shell .location-card .snippet-list {
-  padding: 0 6px 6px 8px;
+  padding: 0 6px 5px 8px;
 }
 
 .results-shell .location-card .snippet-line {
@@ -654,13 +865,13 @@
   gap: 6px;
   width: 100%;
   margin: 0;
-  padding: 4px 6px;
+  padding: 3px 6px;
   border: 0;
   border-radius: 6px;
   background: transparent;
   color: #27322c;
-  font-size: 13.5px;
-  line-height: 1.6;
+  font-size: 13px;
+  line-height: 1.55;
   text-align: left;
   cursor: pointer;
   transition: background-color var(--motion-select) ease;
@@ -680,20 +891,20 @@
   width: 16px;
   color: var(--muted);
   font-size: 10.5px;
-  line-height: 21.6px;
+  line-height: 20.2px;
   text-align: right;
 }
 
 .results-shell .location-card .snippet-text {
   flex: 1 1 auto;
   min-width: 0;
-  font-size: 13.5px;
-  line-height: 1.6;
+  font-size: 13px;
+  line-height: 1.55;
   overflow-wrap: anywhere;
 }
 
 .results-shell .snippet-focus-cue {
-  margin-top: 4px;
+  margin-top: 3px;
 }
 
 /* Narrow widths: wrap/move details instead of hiding identifying text ---- */
@@ -703,17 +914,31 @@
     padding-left: 8px;
   }
 
+  .results-shell .excerpt-inline .result-locator-list {
+    padding-left: 6px;
+  }
+
+  .results-shell .excerpt-file-locations .result-locator-list {
+    padding-left: 8px;
+  }
+
   .results-shell .doc-group.result-file-card .doc-group-peek {
-    padding-left: 12px;
+    padding-left: 0;
   }
 
   .results-shell .results-toolbar-hint {
     display: none;
   }
+
+  .results-shell .excerpt-file-counts {
+    margin-left: 30px;
+    padding-left: 6px;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .results-shell .excerpt-card,
+  .results-shell .excerpt-file-disclosure,
   .results-shell .result-file-row,
   .results-shell .result-locator,
   .results-shell .result-occurrence,

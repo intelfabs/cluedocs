@@ -397,7 +397,9 @@ describe("CombinedWorkspaceHeader", () => {
     const refresh = screen.getByRole("button", { name: /Refresh All libraries/ });
     fireEvent.click(refresh);
     expect(onRefreshAll).toHaveBeenCalledTimes(1);
-    fireEvent.click(screen.getByRole("button", { name: /Add sources/ }));
+    const addFiles = screen.getByRole("button", { name: /Add files or folders/ });
+    expect(addFiles).toHaveAttribute("title", "Add files or folders to a library");
+    fireEvent.click(addFiles);
     expect(onAddSources).toHaveBeenCalledTimes(1);
 
     rerender(
@@ -410,7 +412,7 @@ describe("CombinedWorkspaceHeader", () => {
       />,
     );
     expect(screen.getByRole("button", { name: /Refreshing…/ })).toBeDisabled();
-    expect(screen.getByRole("button", { name: /Add sources/ })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /Add files or folders/ })).toBeDisabled();
   });
 });
 
@@ -565,18 +567,12 @@ describe("Combined results", () => {
       "Searched all 6 searchable documents in All libraries",
     );
     expect(document.querySelector(".result-subline")).toHaveTextContent("2 removed");
-    // One excerpt card per distinct excerpt key → 4 cards (4 matched files).
-    const cards = screen.getAllByTestId("result-excerpt");
-    expect(cards).toHaveLength(4);
-    // shared appears once with both owner badges and the version mismatch flag.
-    const sharedCard = cards.find((card) =>
-      within(card).queryByTestId("result-excerpt-source"),
-    );
-    expect(sharedCard).toBeDefined();
+    // The default By document view has one selectable file header per matched
+    // document id; ownership is repeated on that file's single row.
+    const rows = screen.getAllByTestId("result-document");
+    expect(rows).toHaveLength(4);
     const rowFor = (name: string) =>
-      screen
-        .getAllByTestId("result-excerpt-source")
-        .find((row) => row.getAttribute("data-document-name") === name) as HTMLElement;
+      rows.find((row) => row.getAttribute("data-document-name") === name) as HTMLElement;
     const sharedRow = rowFor("shared.txt");
     const sharedBadges = within(sharedRow).getAllByTestId("result-owner-badge");
     expect(sharedBadges.map((badge) => badge.textContent)).toEqual(["Alpha", "Beta"]);
@@ -590,10 +586,10 @@ describe("Combined results", () => {
     expect(within(aRow).queryByTestId("result-version-flag")).toBeNull();
     const dBadges = within(rowFor("d.txt")).getAllByTestId("result-owner-badge");
     expect(dBadges.map((badge) => badge.textContent)).toEqual(["Beta"]);
-    // Shared has two selectable locations, one file row, one badge pair.
-    const sharedItem = sharedRow.closest(".excerpt-file-item") as HTMLElement;
-    expect(within(sharedItem).getAllByTestId("result-locator")).toHaveLength(2);
-    expect(screen.getAllByTestId("result-excerpt-source")).toHaveLength(4);
+    // Shared has two selectable locations revealed beneath its single file row.
+    fireEvent.click(sharedRow);
+    expect(screen.getAllByTestId("result-location")).toHaveLength(2);
+    expect(screen.getAllByTestId("result-document")).toHaveLength(4);
     // Six candidate documents: c and e did not match and have no rows.
     expect(screen.queryByText("c.txt")).toBeNull();
     expect(screen.queryByText("e.txt")).toBeNull();
@@ -602,10 +598,15 @@ describe("Combined results", () => {
   it("propagates owners and the representative document/block/focus into a grouped file-row hit", () => {
     const onSelectHit = vi.fn();
     render(<ResultsList {...resultsProps(overlapResult(), { onSelectHit })} />);
-    const sharedRow = screen
-      .getAllByTestId("result-excerpt-source")
+    fireEvent.click(screen.getByRole("button", { name: "Grouped excerpts" }));
+    const sharedEntry = screen
+      .getAllByTestId("result-excerpt-file")
       .find((row) => row.getAttribute("data-document-name") === "shared.txt") as HTMLElement;
-    fireEvent.click(sharedRow);
+    fireEvent.click(sharedEntry);
+    const sharedExcerpt = document.querySelector(
+      '[data-testid="result-excerpt"][data-excerpt-key="13"]',
+    ) as HTMLElement;
+    fireEvent.click(within(sharedExcerpt).getByTestId("result-excerpt-passage"));
     expect(onSelectHit).toHaveBeenCalledTimes(1);
     const hit = onSelectHit.mock.calls[0][0] as SelectedHit;
     expect(hit.document.id).toBe("doc-shared");
@@ -616,12 +617,15 @@ describe("Combined results", () => {
     expect(hit.ownerLibraryIds).toEqual(["lib-a", "lib-b"]);
     expect(hit.versionMismatch).toBe(true);
     expect(hit.stageId).toBe("stage-all");
-    // Selecting a physical-only row carries its own single owner and no mismatch.
-    fireEvent.click(
-      screen
-        .getAllByTestId("result-excerpt-source")
-        .find((row) => row.getAttribute("data-document-name") === "d.txt") as HTMLElement,
-    );
+    // Selecting a physical-only grouped file carries its own single owner and no mismatch.
+    const dEntry = screen
+      .getAllByTestId("result-excerpt-file")
+      .find((row) => row.getAttribute("data-document-name") === "d.txt") as HTMLElement;
+    fireEvent.click(dEntry);
+    const dExcerpt = document.querySelector(
+      '[data-testid="result-excerpt"][data-excerpt-key="15"]',
+    ) as HTMLElement;
+    fireEvent.click(within(dExcerpt).getByTestId("result-excerpt-passage"));
     const second = onSelectHit.mock.calls[1][0] as SelectedHit;
     expect(second.document.id).toBe("doc-d");
     expect(second.ownerLibraryIds).toEqual(["lib-b"]);
@@ -631,7 +635,6 @@ describe("Combined results", () => {
   it("shows owner badges on By-document headers and propagates owners from locations", () => {
     const onSelectHit = vi.fn();
     render(<ResultsList {...resultsProps(overlapResult(), { onSelectHit })} />);
-    fireEvent.click(screen.getByRole("button", { name: "By document" }));
     const headers = screen.getAllByTestId("result-document");
     expect(headers).toHaveLength(4);
     const sharedHeader = headers.find(
@@ -641,7 +644,8 @@ describe("Combined results", () => {
       within(sharedHeader).getAllByTestId("result-owner-badge").map((badge) => badge.textContent),
     ).toEqual(["Alpha", "Beta"]);
     expect(within(sharedHeader).getByTestId("result-version-flag")).toBeInTheDocument();
-    // Initial expansion covers the first four documents; click the shared location.
+    // v0.4.1 starts collapsed; expand the shared file and click its location.
+    fireEvent.click(sharedHeader);
     const locations = screen.getAllByTestId("result-location");
     const sharedLocation = locations.find(
       (location) => location.getAttribute("data-card-document") === "doc-shared",
@@ -789,6 +793,7 @@ describe("EvidencePane owner badges", () => {
         onClose={vi.fn()}
         onRetry={vi.fn()}
         onOpenOriginal={vi.fn()}
+        onRevealOriginal={vi.fn()}
         onOpenPdfPage={vi.fn()}
         onCopyCitation={vi.fn()}
         libraryNames={libraryNames}
@@ -811,6 +816,7 @@ describe("EvidencePane owner badges", () => {
         onClose={vi.fn()}
         onRetry={vi.fn()}
         onOpenOriginal={vi.fn()}
+        onRevealOriginal={vi.fn()}
         onOpenPdfPage={vi.fn()}
         onCopyCitation={vi.fn()}
         libraryNames={libraryNames}

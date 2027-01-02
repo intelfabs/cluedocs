@@ -427,9 +427,9 @@ describe("App source-flow destination wiring", () => {
     );
 
     await renderApp();
-    fireEvent.click(screen.getByRole("button", { name: "Add sources" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add files or folders" }));
     const dialog = await screen.findByRole("dialog");
-    expect(within(dialog).getByRole("heading", { name: "Add sources" })).toBeInTheDocument();
+    expect(within(dialog).getByRole("heading", { name: "Add files or folders" })).toBeInTheDocument();
     expect(within(dialog).getByRole("radio", { name: "Add to Alpha Library" })).toBeChecked();
 
     fireEvent.click(within(dialog).getByRole("button", { name: /Choose files/ }));
@@ -469,11 +469,13 @@ describe("App source-flow destination wiring", () => {
     await waitFor(() => expect(mocks.startIndex).toHaveBeenCalledTimes(1));
     expect(mocks.startIndex).toHaveBeenLastCalledWith("lib-1");
 
-    // The workspace header Add sources is disabled while its library indexes,
-    // but the sidebar entry still opens the same destination flow.
+    // The workspace header add action is disabled while its library indexes.
+    // The sidebar New library entry still opens the dialog, where the user can
+    // explicitly switch to the existing destination.
     const sidebar = screen.getByRole("complementary", { name: "ClueDocs navigation" });
-    fireEvent.click(within(sidebar).getByRole("button", { name: "Add source" }));
+    fireEvent.click(within(sidebar).getByRole("button", { name: "New library" }));
     const dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("radio", { name: "Add to Alpha Library" }));
     await typePath("C:\\Docs\\New Folder");
     const addButton = await findEnabledButton("Add 1 source to Alpha Library");
     fireEvent.click(addButton);
@@ -514,7 +516,7 @@ describe("App source-flow destination wiring", () => {
     mocks.bootstrap.mockResolvedValue(makeBootstrap());
 
     await renderApp();
-    fireEvent.click(screen.getByRole("button", { name: "Add sources" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add files or folders" }));
     const dialog = await screen.findByRole("dialog");
     await typePath("C:\\Docs\\New Folder");
     const addButton = await findEnabledButton("Add 1 source to Alpha Library");
@@ -548,7 +550,7 @@ describe("App source-flow destination wiring", () => {
 
   it("cancelling the dialog writes nothing and never starts indexing", async () => {
     await renderApp();
-    fireEvent.click(screen.getByRole("button", { name: "Add sources" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add files or folders" }));
     const dialog = await screen.findByRole("dialog");
     await typePath("C:\\Docs\\Abandoned");
     await findEnabledButton("Add 1 source to Alpha Library");
@@ -572,7 +574,7 @@ describe("App source-flow destination wiring", () => {
     });
 
     await renderApp();
-    fireEvent.click(screen.getByRole("button", { name: "Add sources" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add files or folders" }));
     const dialog = await screen.findByRole("dialog");
     await typePath("C:\\Docs\\Pending Folder");
     fireEvent.click(await findEnabledButton("Add 1 source to Alpha Library"));
@@ -601,7 +603,7 @@ describe("App source-flow destination wiring", () => {
     const pendingAdd = deferred<AddSourcesResponse>();
     mocks.addSources.mockReturnValueOnce(pendingAdd.promise);
     await renderApp();
-    fireEvent.click(screen.getByRole("button", { name: "Add sources" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add files or folders" }));
     const dialog = await screen.findByRole("dialog");
     await typePath("C:\\Docs\\New Folder");
     fireEvent.click(await findEnabledButton("Add 1 source to Alpha Library"));
@@ -646,7 +648,7 @@ describe("App source-flow destination wiring", () => {
     mocks.bootstrap.mockRejectedValueOnce(new Error("Workspace refresh failed"));
     mocks.startIndex.mockRejectedValueOnce(new Error("Index start failed"));
 
-    fireEvent.click(screen.getByRole("button", { name: "Add sources" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add files or folders" }));
     const dialog = await screen.findByRole("dialog");
     await typePath("C:\\Docs\\New Folder");
     fireEvent.click(await findEnabledButton("Add 1 source to Alpha Library"));
@@ -689,8 +691,9 @@ describe("App source-flow destination wiring", () => {
     fireEvent.click(screen.getByRole("button", { name: "Refresh index" }));
     await waitFor(() => expect(mocks.startIndex).toHaveBeenCalledTimes(1));
     const sidebar = screen.getByRole("complementary", { name: "ClueDocs navigation" });
-    fireEvent.click(within(sidebar).getByRole("button", { name: "Add source" }));
+    fireEvent.click(within(sidebar).getByRole("button", { name: "New library" }));
     const dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("radio", { name: "Add to Alpha Library" }));
     await typePath("C:\\Docs\\New Folder");
     fireEvent.click(await findEnabledButton("Add 1 source to Alpha Library"));
     await waitFor(() => expect(mocks.addSources).toHaveBeenCalledTimes(1));
@@ -720,7 +723,7 @@ describe("App source-flow destination wiring", () => {
       }),
     );
     await renderApp();
-    fireEvent.click(screen.getByRole("button", { name: "Add sources" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add files or folders" }));
     const dialog = await screen.findByRole("dialog");
     await typePath("C:\\Docs\\Alias Folder");
     fireEvent.click(await findEnabledButton("Add 1 source to Alpha Library"));

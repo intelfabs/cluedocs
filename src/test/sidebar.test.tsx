@@ -96,28 +96,36 @@ function groupElements(sidebar: HTMLElement) {
 }
 
 describe("Sidebar", () => {
-  it("renders compact Add source then New search actions with decorative plus icons", () => {
-    const onAdd = vi.fn();
+  it("renders compact New library then New search actions with decorative plus icons", () => {
+    const onNewLibrary = vi.fn();
     const onNew = vi.fn();
-    renderSidebar({ onAddSources: onAdd, onNewInvestigation: onNew });
+    const onAddSources = vi.fn();
+    renderSidebar({ onNewLibrary, onNewInvestigation: onNew, onAddSources });
     const sidebar = sidebarElement();
 
-    const addSource = within(sidebar).getByRole("button", { name: "Add source" });
+    const newLibrary = within(sidebar).getByRole("button", { name: "New library" });
     const newSearch = within(sidebar).getByRole("button", { name: "New search" });
-    expect(addSource.compareDocumentPosition(newSearch) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(addSource.nextElementSibling).toBe(newSearch);
-    expect(addSource).toHaveClass("sidebar-action");
+    expect(newLibrary.compareDocumentPosition(newSearch) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(newLibrary.nextElementSibling).toBe(newSearch);
+    expect(newLibrary).toHaveClass("sidebar-action", "sidebar-action-primary");
     expect(newSearch).toHaveClass("sidebar-action");
-    expect(addSource.querySelector(".lucide-plus")).not.toBeNull();
+    expect(newSearch).not.toHaveClass("sidebar-action-primary");
+    expect(newLibrary).toHaveAttribute("title", "Create a new library");
+    expect(newSearch).toHaveAttribute("title", "Start a new search");
+    expect(newLibrary.querySelector(".lucide-plus")).not.toBeNull();
     expect(newSearch.querySelector(".lucide-plus")).not.toBeNull();
-    expect(addSource.querySelector("svg")).toHaveAttribute("aria-hidden", "true");
+    expect(newLibrary.querySelector("svg")).toHaveAttribute("aria-hidden", "true");
     expect(newSearch.querySelector("svg")).toHaveAttribute("aria-hidden", "true");
 
-    fireEvent.click(addSource);
+    fireEvent.click(newLibrary);
     fireEvent.click(newSearch);
-    expect(onAdd).toHaveBeenCalledTimes(1);
+    expect(onNewLibrary).toHaveBeenCalledTimes(1);
     expect(onNew).toHaveBeenCalledTimes(1);
-    expect(onAdd.mock.invocationCallOrder[0]).toBeLessThan(onNew.mock.invocationCallOrder[0]);
+    expect(onNewLibrary.mock.invocationCallOrder[0]).toBeLessThan(
+      onNew.mock.invocationCallOrder[0],
+    );
+    // The deprecated generic add-source callback is no longer a sidebar action.
+    expect(onAddSources).not.toHaveBeenCalled();
 
     expect(sidebar).toHaveTextContent("ClueDocs");
     expect(sidebar).not.toHaveTextContent("Search. Narrow. Find.");
@@ -187,26 +195,32 @@ describe("Sidebar", () => {
     expect(onSelectLibrary).toHaveBeenCalledWith("lib-beta");
   });
 
-  it("places an accessible New library action beside the Libraries heading and invokes it", () => {
+  it("keeps the Libraries heading with its count and no second New library button", () => {
     const onNewLibrary = vi.fn();
     renderSidebar({ onNewLibrary });
     const sidebar = sidebarElement();
     const newLibrary = within(sidebar).getByRole("button", { name: "New library" });
     const heading = within(sidebar).getByRole("heading", { name: "Libraries" });
+    const headingRow = sidebar.querySelector(".sidebar-heading-row") as HTMLElement;
 
-    expect(newLibrary).toHaveAttribute("aria-label", "New library");
-    expect(newLibrary).toHaveAttribute("title", "New library");
+    expect(newLibrary).toHaveAttribute("title", "Create a new library");
     expect(newLibrary).toHaveTextContent("New library");
-    expect(newLibrary.closest(".sidebar-heading-row")).not.toBeNull();
-    expect(newLibrary.closest(".sidebar-heading-row")?.contains(heading)).toBe(true);
+    expect(headingRow.contains(heading)).toBe(true);
+    expect(headingRow).toHaveTextContent("Libraries");
+    expect(headingRow.querySelector(".sidebar-count")).toHaveTextContent("1");
+    expect(within(headingRow).queryByRole("button")).toBeNull();
     expect(newLibrary.querySelector("svg")).toHaveAttribute("aria-hidden", "true");
-    expect(sidebar.querySelector(".sidebar-actions")?.contains(newLibrary)).toBe(false);
+    expect(sidebar.querySelector(".sidebar-actions")?.contains(newLibrary)).toBe(true);
+    // The heading is alone with its count: no leftover action wrapper.
+    expect(sidebar.querySelector(".sidebar-heading-actions")).toBeNull();
+    expect(sidebar.querySelector(".sidebar-new-library")).toBeNull();
 
     fireEvent.click(newLibrary);
     expect(onNewLibrary).toHaveBeenCalledTimes(1);
 
-    // The action stays available during first-run so a named library can be
-    // created without using the folder shortcut.
+    // The sidebar action stays available during first-run so a named library
+    // can be created without using the folder shortcut; the empty heading has
+    // no zero count and still no button.
     cleanup();
     render(
       <Sidebar
@@ -222,9 +236,11 @@ describe("Sidebar", () => {
         onSelectInvestigation={vi.fn()}
       />,
     );
-    fireEvent.click(
-      within(sidebarElement()).getByRole("button", { name: "New library" }),
-    );
+    const firstRunSidebar = sidebarElement();
+    const firstRunHeadingRow = firstRunSidebar.querySelector(".sidebar-heading-row") as HTMLElement;
+    expect(within(firstRunHeadingRow).queryByRole("button")).toBeNull();
+    expect(firstRunHeadingRow.querySelector(".sidebar-count")).toBeNull();
+    fireEvent.click(within(firstRunSidebar).getByRole("button", { name: "New library" }));
     expect(onNewLibrary).toHaveBeenCalledTimes(2);
   });
 

@@ -1,0 +1,1249 @@
+{
+  "arch": "x86_64",
+  "fixtures": {
+    "big": {
+      "dirsIncludingRoot": 221,
+      "entriesIncludingRoot": 23021,
+      "files": 22800
+    },
+    "pop_input": {
+      "dirsIncludingRoot": 1,
+      "entriesIncludingRoot": 4,
+      "files": 3
+    },
+    "single": {
+      "dirsIncludingRoot": 1,
+      "entriesIncludingRoot": 2,
+      "files": 1
+    },
+    "small": {
+      "dirsIncludingRoot": 3,
+      "entriesIncludingRoot": 15,
+      "files": 12
+    }
+  },
+  "generatedAtUtc": "2027-01-02T12:40:00Z",
+  "label": "before",
+  "os": "windows",
+  "probe": "cluedocs-v041-preview-flow",
+  "profile": "release",
+  "scenarios": [
+    {
+      "flow": {
+        "addReply": {
+          "addedSources": 1,
+          "libraryIdReturned": true,
+          "needsIndexing": true,
+          "skipped": 0,
+          "totalAddedDocuments": 1
+        },
+        "addSourcesConfirmMs": 16.223,
+        "committedRow": {
+          "addedSourcesReturned": 1,
+          "createdAtMatchesAddReply": true,
+          "indexRevisionInDetail": 0,
+          "libraryListedByIdCount": 1,
+          "listedIdEqualsReturnedId": true,
+          "needsIndexingReturned": true,
+          "skippedReturned": 0,
+          "sourcesInDetail": 1,
+          "totalAddedDocumentsReturned": 1,
+          "totalDocumentsInDetail": 1
+        },
+        "committedRowReadMs": 1.406,
+        "confirmationParityWithFirstPreview": true,
+        "confirmationPreviewMs": 1.311,
+        "flowScanCounts": {
+          "addSourcesFolderWalks": 0,
+          "confirmationFolderWalks": 0,
+          "indexFolderWalksPerSource": 0,
+          "previewCalls": 2,
+          "previewFolderWalks": 0,
+          "totalFolderWalks": 0
+        },
+        "indexStart": {
+          "addReplyToFirstProgressMs": 5.119,
+          "addReplyToSpawnMs": 0.008,
+          "addReplyToTerminalMs": 16.921,
+          "backendSpawnToFirstProgressMs": 5.111,
+          "cancelledByProbeAfterFirstProgress": false,
+          "distinctPhases": [
+            "preparing",
+            "indexing",
+            "complete"
+          ],
+          "firstProgressPhase": "preparing",
+          "firstProgressReportedElapsedMs": 1,
+          "progressEvents": 4,
+          "summary": {
+            "cancelled": false,
+            "completed": 1,
+            "coverageTotalDocuments": 1,
+            "elapsedMs": 12,
+            "failed": 0,
+            "indexed": 1,
+            "noText": 0,
+            "phase": "complete",
+            "removed": 0,
+            "skippedOther": 0,
+            "total": 1,
+            "unchanged": 0
+          },
+          "terminalPhase": "complete"
+        },
+        "previewCounts": {
+          "addableCount": 1,
+          "existingDocumentCount": 0,
+          "items": 1,
+          "itemsWithError": 0,
+          "itemsWithWarning": 0,
+          "newDocumentCount": 1,
+          "overlapDocumentCount": 0,
+          "overlapsLen": 0,
+          "skippedLen": 0,
+          "totalSupported": 1,
+          "totalUnsupported": 0,
+          "validCount": 1
+        },
+        "previewRequestToReplyMs": 1.785
+      },
+      "inputs": {
+        "count": 1,
+        "destination": "newLibrary",
+        "includeSubfolders": false,
+        "kinds": [
+          "file"
+        ],
+        "roles": [
+          {
+            "isNetwork": false,
+            "kind": "file"
+          }
+        ]
+      },
+      "name": "single_file",
+      "populatedLibraryNames": [],
+      "preview": {
+        "calls": {
+          "first": 1,
+          "scanStageRepsPerFolder": 5,
+          "scanStageTraversals": 0,
+          "timed": 9,
+          "totalPerScenarioBeforeFlow": 11,
+          "warmup": 1
+        },
+        "counts": {
+          "addableCount": 1,
+          "existingDocumentCount": 0,
+          "items": 1,
+          "itemsWithError": 0,
+          "itemsWithWarning": 0,
+          "newDocumentCount": 1,
+          "overlapDocumentCount": 0,
+          "overlapsLen": 0,
+          "skippedLen": 0,
+          "totalSupported": 1,
+          "totalUnsupported": 0,
+          "validCount": 1
+        },
+        "firstCallCold": true,
+        "firstCallMs": 2.414,
+        "paritySha256": "0bc8e4e74874353fcc41a716d2b9e3541775bf759c29afca59115cba525fed22",
+        "rawReplySha256": "4db989204508101f1d99db40f02ea736a8dbb95f655bb7ce4f21f1a09df1de11",
+        "repeated": {
+          "maxMs": 5.188,
+          "meanMs": 3.522,
+          "medianMs": 3.727,
+          "minMs": 1.606,
+          "samplesMs": [
+            2.156,
+            2.433,
+            4.565,
+            3.727,
+            5.062,
+            5.188,
+            4.239,
+            1.606,
+            2.72
+          ]
+        },
+        "replyJsonBytes": 534,
+        "traversal": {
+          "fileInputs": 1,
+          "folderInputs": 0,
+          "scanFileCallsPerPreview": 1,
+          "scanFolderCallsPerPreview": 0,
+          "walkedFilesPerPreview": 0
+        }
+      },
+      "stageMs": {
+        "db": {
+          "connOpen": {
+            "maxMs": 2.839,
+            "meanMs": 1.286,
+            "medianMs": 0.938,
+            "minMs": 0.715,
+            "samplesMs": [
+              0.813,
+              1.125,
+              0.938,
+              2.839,
+              0.715
+            ]
+          },
+          "listDocumentOverlapRows(full, outside destination)": {
+            "maxMs": 0.033,
+            "meanMs": 0.019,
+            "medianMs": 0.016,
+            "minMs": 0.013,
+            "rows": 0,
+            "samplesMs": [
+              0.033,
+              0.017,
+              0.016,
+              0.014,
+              0.013
+            ]
+          },
+          "listLibraries(all summaries)": {
+            "maxMs": 0.059,
+            "meanMs": 0.022,
+            "medianMs": 0.013,
+            "minMs": 0.011,
+            "rows": 0,
+            "samplesMs": [
+              0.059,
+              0.015,
+              0.012,
+              0.013,
+              0.011
+            ]
+          }
+        },
+        "resolveInputs": {
+          "maxMs": 0.088,
+          "meanMs": 0.062,
+          "medianMs": 0.055,
+          "minMs": 0.053,
+          "samplesMs": [
+            0.088,
+            0.059,
+            0.055,
+            0.053,
+            0.054
+          ]
+        },
+        "scanFolder": [],
+        "serializePreviewJson": {
+          "maxMs": 0.008,
+          "meanMs": 0.002,
+          "medianMs": 0.001,
+          "minMs": 0.001,
+          "samplesMs": [
+            0.008,
+            0.002,
+            0.001,
+            0.001,
+            0.001,
+            0.001,
+            0.001,
+            0.001,
+            0.001
+          ]
+        }
+      }
+    },
+    {
+      "flow": {
+        "addReply": {
+          "addedSources": 1,
+          "libraryIdReturned": true,
+          "needsIndexing": true,
+          "skipped": 0,
+          "totalAddedDocuments": 12
+        },
+        "addSourcesConfirmMs": 58.562,
+        "committedRow": {
+          "addedSourcesReturned": 1,
+          "createdAtMatchesAddReply": true,
+          "indexRevisionInDetail": 0,
+          "libraryListedByIdCount": 1,
+          "listedIdEqualsReturnedId": true,
+          "needsIndexingReturned": true,
+          "skippedReturned": 0,
+          "sourcesInDetail": 1,
+          "totalAddedDocumentsReturned": 12,
+          "totalDocumentsInDetail": 12
+        },
+        "committedRowReadMs": 2.725,
+        "confirmationParityWithFirstPreview": true,
+        "confirmationPreviewMs": 45.467,
+        "flowScanCounts": {
+          "addSourcesFolderWalks": 1,
+          "confirmationFolderWalks": 1,
+          "indexFolderWalksPerSource": 1,
+          "previewCalls": 2,
+          "previewFolderWalks": 1,
+          "totalFolderWalks": 4
+        },
+        "indexStart": {
+          "addReplyToFirstProgressMs": 3.173,
+          "addReplyToSpawnMs": 0.009,
+          "addReplyToTerminalMs": 107.147,
+          "backendSpawnToFirstProgressMs": 3.165,
+          "cancelledByProbeAfterFirstProgress": false,
+          "distinctPhases": [
+            "preparing",
+            "indexing",
+            "complete"
+          ],
+          "firstProgressPhase": "preparing",
+          "firstProgressReportedElapsedMs": 2,
+          "progressEvents": 13,
+          "summary": {
+            "cancelled": false,
+            "completed": 12,
+            "coverageTotalDocuments": 12,
+            "elapsedMs": 106,
+            "failed": 0,
+            "indexed": 10,
+            "noText": 0,
+            "phase": "complete",
+            "removed": 0,
+            "skippedOther": 2,
+            "total": 12,
+            "unchanged": 0
+          },
+          "terminalPhase": "complete"
+        },
+        "previewCounts": {
+          "addableCount": 1,
+          "existingDocumentCount": 0,
+          "items": 1,
+          "itemsWithError": 0,
+          "itemsWithWarning": 0,
+          "newDocumentCount": 12,
+          "overlapDocumentCount": 0,
+          "overlapsLen": 0,
+          "skippedLen": 0,
+          "totalSupported": 10,
+          "totalUnsupported": 2,
+          "validCount": 1
+        },
+        "previewRequestToReplyMs": 44.715
+      },
+      "inputs": {
+        "count": 1,
+        "destination": "newLibrary",
+        "includeSubfolders": true,
+        "kinds": [
+          "folder"
+        ],
+        "roles": [
+          {
+            "isNetwork": false,
+            "kind": "folder"
+          }
+        ]
+      },
+      "name": "small_folder",
+      "populatedLibraryNames": [],
+      "preview": {
+        "calls": {
+          "first": 1,
+          "scanStageRepsPerFolder": 5,
+          "scanStageTraversals": 5,
+          "timed": 9,
+          "totalPerScenarioBeforeFlow": 11,
+          "warmup": 1
+        },
+        "counts": {
+          "addableCount": 1,
+          "existingDocumentCount": 0,
+          "items": 1,
+          "itemsWithError": 0,
+          "itemsWithWarning": 0,
+          "newDocumentCount": 12,
+          "overlapDocumentCount": 0,
+          "overlapsLen": 0,
+          "skippedLen": 0,
+          "totalSupported": 10,
+          "totalUnsupported": 2,
+          "validCount": 1
+        },
+        "firstCallCold": true,
+        "firstCallMs": 61.094,
+        "paritySha256": "7eac239863b6c45819e5c930c00c4a3d10fd67c87aecbbb96b0b978b9aba5452",
+        "rawReplySha256": "fdecb1070607a2b03f99124aa422b871d7fb7ef27b112ec86895bc288c8e1ce0",
+        "repeated": {
+          "maxMs": 73.493,
+          "meanMs": 58.861,
+          "medianMs": 57.691,
+          "minMs": 47.061,
+          "samplesMs": [
+            57.691,
+            56.675,
+            59.845,
+            47.061,
+            57.413,
+            62.265,
+            58.67,
+            73.493,
+            56.64
+          ]
+        },
+        "replyJsonBytes": 517,
+        "traversal": {
+          "fileInputs": 0,
+          "folderInputs": 1,
+          "scanFileCallsPerPreview": 0,
+          "scanFolderCallsPerPreview": 1,
+          "walkedFilesPerPreview": 12
+        }
+      },
+      "stageMs": {
+        "db": {
+          "connOpen": {
+            "maxMs": 3.756,
+            "meanMs": 2.048,
+            "medianMs": 2.048,
+            "minMs": 0.748,
+            "samplesMs": [
+              0.748,
+              0.914,
+              2.775,
+              2.048,
+              3.756
+            ]
+          },
+          "listDocumentOverlapRows(full, outside destination)": {
+            "maxMs": 0.057,
+            "meanMs": 0.026,
+            "medianMs": 0.02,
+            "minMs": 0.015,
+            "rows": 0,
+            "samplesMs": [
+              0.057,
+              0.022,
+              0.016,
+              0.02,
+              0.015
+            ]
+          },
+          "listLibraries(all summaries)": {
+            "maxMs": 0.189,
+            "meanMs": 0.057,
+            "medianMs": 0.015,
+            "minMs": 0.013,
+            "rows": 0,
+            "samplesMs": [
+              0.189,
+              0.055,
+              0.015,
+              0.013,
+              0.013
+            ]
+          }
+        },
+        "resolveInputs": {
+          "maxMs": 0.468,
+          "meanMs": 0.233,
+          "medianMs": 0.15,
+          "minMs": 0.129,
+          "samplesMs": [
+            0.468,
+            0.289,
+            0.15,
+            0.129,
+            0.13
+          ]
+        },
+        "scanFolder": [
+          {
+            "files": 12,
+            "stats": {
+              "maxMs": 58.983,
+              "meanMs": 49.047,
+              "medianMs": 48.868,
+              "minMs": 40.716,
+              "samplesMs": [
+                40.716,
+                58.983,
+                48.868,
+                53.99,
+                42.677
+              ]
+            },
+            "warnings": 0
+          }
+        ],
+        "serializePreviewJson": {
+          "maxMs": 0.008,
+          "meanMs": 0.002,
+          "medianMs": 0.001,
+          "minMs": 0.001,
+          "samplesMs": [
+            0.008,
+            0.002,
+            0.001,
+            0.001,
+            0.001,
+            0.001,
+            0.001,
+            0.001,
+            0.001
+          ]
+        }
+      }
+    },
+    {
+      "flow": null,
+      "inputs": {
+        "count": 1,
+        "destination": "newLibrary",
+        "includeSubfolders": true,
+        "kinds": [
+          "folder"
+        ],
+        "roles": [
+          {
+            "isNetwork": false,
+            "kind": "folder"
+          }
+        ]
+      },
+      "name": "mixed_tree_23k",
+      "populatedLibraryNames": [],
+      "preview": {
+        "calls": {
+          "first": 1,
+          "scanStageRepsPerFolder": 1,
+          "scanStageTraversals": 1,
+          "timed": 2,
+          "totalPerScenarioBeforeFlow": 4,
+          "warmup": 1
+        },
+        "counts": {
+          "addableCount": 1,
+          "existingDocumentCount": 0,
+          "items": 1,
+          "itemsWithError": 0,
+          "itemsWithWarning": 0,
+          "newDocumentCount": 22800,
+          "overlapDocumentCount": 0,
+          "overlapsLen": 0,
+          "skippedLen": 0,
+          "totalSupported": 15960,
+          "totalUnsupported": 6840,
+          "validCount": 1
+        },
+        "firstCallCold": true,
+        "firstCallMs": 105604.235,
+        "paritySha256": "b8007dd9355bda94e7539848d675f9be9564a83d01343ca6dac10e8ff8a630f3",
+        "rawReplySha256": "afd55170164cdaaf6d2e7e61b4b988d116e2e24dd251cae82dac31b089decdf4",
+        "repeated": {
+          "maxMs": 92283.174,
+          "meanMs": 79101.81,
+          "medianMs": 92283.174,
+          "minMs": 65920.447,
+          "samplesMs": [
+            92283.174,
+            65920.447
+          ]
+        },
+        "replyJsonBytes": 529,
+        "traversal": {
+          "fileInputs": 0,
+          "folderInputs": 1,
+          "scanFileCallsPerPreview": 0,
+          "scanFolderCallsPerPreview": 1,
+          "walkedFilesPerPreview": 22800
+        }
+      },
+      "stageMs": {
+        "db": {
+          "connOpen": {
+            "maxMs": 0.818,
+            "meanMs": 0.671,
+            "medianMs": 0.64,
+            "minMs": 0.604,
+            "samplesMs": [
+              0.818,
+              0.678,
+              0.64,
+              0.604,
+              0.616
+            ]
+          },
+          "listDocumentOverlapRows(full, outside destination)": {
+            "maxMs": 0.019,
+            "meanMs": 0.011,
+            "medianMs": 0.008,
+            "minMs": 0.008,
+            "rows": 0,
+            "samplesMs": [
+              0.019,
+              0.01,
+              0.008,
+              0.008,
+              0.008
+            ]
+          },
+          "listLibraries(all summaries)": {
+            "maxMs": 0.023,
+            "meanMs": 0.01,
+            "medianMs": 0.006,
+            "minMs": 0.006,
+            "rows": 0,
+            "samplesMs": [
+              0.023,
+              0.008,
+              0.006,
+              0.006,
+              0.006
+            ]
+          }
+        },
+        "resolveInputs": {
+          "maxMs": 0.118,
+          "meanMs": 0.067,
+          "medianMs": 0.05,
+          "minMs": 0.046,
+          "samplesMs": [
+            0.118,
+            0.075,
+            0.05,
+            0.046,
+            0.046
+          ]
+        },
+        "scanFolder": [
+          {
+            "files": 22800,
+            "stats": {
+              "maxMs": 48549.79,
+              "meanMs": 48549.79,
+              "medianMs": 48549.79,
+              "minMs": 48549.79,
+              "samplesMs": [
+                48549.79
+              ]
+            },
+            "warnings": 0
+          }
+        ],
+        "serializePreviewJson": {
+          "maxMs": 0.005,
+          "meanMs": 0.003,
+          "medianMs": 0.005,
+          "minMs": 0.002,
+          "samplesMs": [
+            0.005,
+            0.002
+          ]
+        }
+      }
+    },
+    {
+      "flow": null,
+      "inputs": {
+        "count": 3,
+        "destination": "existingLibrary",
+        "includeSubfolders": true,
+        "kinds": [
+          "file",
+          "folder"
+        ],
+        "roles": [
+          {
+            "isNetwork": false,
+            "kind": "file"
+          },
+          {
+            "isNetwork": false,
+            "kind": "file"
+          },
+          {
+            "isNetwork": false,
+            "kind": "folder"
+          }
+        ]
+      },
+      "name": "pop_small_existing_dest",
+      "populatedLibraryNames": [
+        "Synthetic Other B",
+        "Synthetic Destination",
+        "Synthetic Other A"
+      ],
+      "preview": {
+        "calls": {
+          "first": 1,
+          "scanStageRepsPerFolder": 5,
+          "scanStageTraversals": 5,
+          "timed": 9,
+          "totalPerScenarioBeforeFlow": 11,
+          "warmup": 1
+        },
+        "counts": {
+          "addableCount": 3,
+          "existingDocumentCount": 1,
+          "items": 3,
+          "itemsWithError": 0,
+          "itemsWithWarning": 0,
+          "newDocumentCount": 4,
+          "overlapDocumentCount": 1,
+          "overlapsLen": 1,
+          "skippedLen": 0,
+          "totalSupported": 4,
+          "totalUnsupported": 1,
+          "validCount": 3
+        },
+        "firstCallCold": true,
+        "firstCallMs": 53.977,
+        "paritySha256": "d0e2288dc67b9cd0b0c99e76993ed42c42246a11800f31eee1cafd42a3d89cea",
+        "rawReplySha256": "80d31fbfffce2773212f88539e705b7da0d6dd1ec6cb78bfba459d215ee8c438",
+        "repeated": {
+          "maxMs": 62.08,
+          "meanMs": 57.393,
+          "medianMs": 57.346,
+          "minMs": 53.132,
+          "samplesMs": [
+            57.346,
+            58.194,
+            62.08,
+            57.29,
+            53.132,
+            58.028,
+            61.702,
+            54.549,
+            54.22
+          ]
+        },
+        "replyJsonBytes": 1664,
+        "traversal": {
+          "fileInputs": 2,
+          "folderInputs": 1,
+          "scanFileCallsPerPreview": 2,
+          "scanFolderCallsPerPreview": 1,
+          "walkedFilesPerPreview": 3
+        }
+      },
+      "stageMs": {
+        "db": {
+          "connOpen": {
+            "maxMs": 0.642,
+            "meanMs": 0.556,
+            "medianMs": 0.527,
+            "minMs": 0.52,
+            "samplesMs": [
+              0.642,
+              0.527,
+              0.567,
+              0.525,
+              0.52
+            ]
+          },
+          "getLibrarySummary(destination)": {
+            "documents": 10260,
+            "maxMs": 8.267,
+            "meanMs": 7.457,
+            "medianMs": 7.552,
+            "minMs": 6.502,
+            "samplesMs": [
+              8.267,
+              6.502,
+              7.552,
+              7.852,
+              7.114
+            ],
+            "sources": 9
+          },
+          "listDocumentOverlapRows(full, outside destination)": {
+            "maxMs": 18.483,
+            "meanMs": 17.544,
+            "medianMs": 17.313,
+            "minMs": 17.067,
+            "rows": 12540,
+            "samplesMs": [
+              18.483,
+              17.313,
+              17.714,
+              17.144,
+              17.067
+            ]
+          },
+          "listDocumentPathKeys(destination, full)": {
+            "maxMs": 2.618,
+            "meanMs": 1.775,
+            "medianMs": 1.614,
+            "minMs": 1.214,
+            "rows": 10260,
+            "samplesMs": [
+              2.618,
+              2.137,
+              1.614,
+              1.29,
+              1.214
+            ]
+          },
+          "listLibraries(all summaries)": {
+            "maxMs": 18.057,
+            "meanMs": 16.357,
+            "medianMs": 15.97,
+            "minMs": 15.049,
+            "rows": 3,
+            "samplesMs": [
+              15.049,
+              15.97,
+              17.082,
+              18.057,
+              15.63
+            ]
+          },
+          "listSources(destination)": {
+            "maxMs": 0.068,
+            "meanMs": 0.029,
+            "medianMs": 0.019,
+            "minMs": 0.017,
+            "rows": 9,
+            "samplesMs": [
+              0.068,
+              0.024,
+              0.019,
+              0.018,
+              0.017
+            ]
+          }
+        },
+        "resolveInputs": {
+          "maxMs": 1.809,
+          "meanMs": 0.606,
+          "medianMs": 0.264,
+          "minMs": 0.226,
+          "samplesMs": [
+            1.809,
+            0.495,
+            0.264,
+            0.238,
+            0.226
+          ]
+        },
+        "scanFolder": [
+          {
+            "files": 3,
+            "stats": {
+              "maxMs": 6.447,
+              "meanMs": 4.885,
+              "medianMs": 4.716,
+              "minMs": 3.751,
+              "samplesMs": [
+                3.859,
+                5.652,
+                3.751,
+                4.716,
+                6.447
+              ]
+            },
+            "warnings": 0
+          }
+        ],
+        "serializePreviewJson": {
+          "maxMs": 0.064,
+          "meanMs": 0.011,
+          "medianMs": 0.003,
+          "minMs": 0.003,
+          "samplesMs": [
+            0.013,
+            0.004,
+            0.003,
+            0.064,
+            0.003,
+            0.003,
+            0.003,
+            0.003,
+            0.003
+          ]
+        }
+      }
+    },
+    {
+      "flow": null,
+      "inputs": {
+        "count": 3,
+        "destination": "newLibrary",
+        "includeSubfolders": true,
+        "kinds": [
+          "file",
+          "folder"
+        ],
+        "roles": [
+          {
+            "isNetwork": false,
+            "kind": "file"
+          },
+          {
+            "isNetwork": false,
+            "kind": "file"
+          },
+          {
+            "isNetwork": false,
+            "kind": "folder"
+          }
+        ]
+      },
+      "name": "pop_small_new_dest",
+      "populatedLibraryNames": [
+        "Synthetic Destination",
+        "Synthetic Other A",
+        "Synthetic Other B"
+      ],
+      "preview": {
+        "calls": {
+          "first": 1,
+          "scanStageRepsPerFolder": 5,
+          "scanStageTraversals": 5,
+          "timed": 9,
+          "totalPerScenarioBeforeFlow": 11,
+          "warmup": 1
+        },
+        "counts": {
+          "addableCount": 3,
+          "existingDocumentCount": 0,
+          "items": 3,
+          "itemsWithError": 0,
+          "itemsWithWarning": 0,
+          "newDocumentCount": 5,
+          "overlapDocumentCount": 2,
+          "overlapsLen": 2,
+          "skippedLen": 0,
+          "totalSupported": 4,
+          "totalUnsupported": 1,
+          "validCount": 3
+        },
+        "firstCallCold": true,
+        "firstCallMs": 57.323,
+        "paritySha256": "95ce11bfa30a55503d52636094c46bff0d155d805cd53683217909da25a68baf",
+        "rawReplySha256": "6f4dc75bad914266598ce0bf4109f485af81bd8970a5da240422a79143fdddba",
+        "repeated": {
+          "maxMs": 63.116,
+          "meanMs": 59.239,
+          "medianMs": 59.069,
+          "minMs": 56.734,
+          "samplesMs": [
+            56.734,
+            63.116,
+            57.682,
+            60.106,
+            59.042,
+            59.439,
+            59.069,
+            57.616,
+            60.35
+          ]
+        },
+        "replyJsonBytes": 2038,
+        "traversal": {
+          "fileInputs": 2,
+          "folderInputs": 1,
+          "scanFileCallsPerPreview": 2,
+          "scanFolderCallsPerPreview": 1,
+          "walkedFilesPerPreview": 3
+        }
+      },
+      "stageMs": {
+        "db": {
+          "connOpen": {
+            "maxMs": 2.116,
+            "meanMs": 0.966,
+            "medianMs": 0.735,
+            "minMs": 0.612,
+            "samplesMs": [
+              0.626,
+              0.612,
+              0.735,
+              2.116,
+              0.742
+            ]
+          },
+          "listDocumentOverlapRows(full, outside destination)": {
+            "maxMs": 33.062,
+            "meanMs": 31.766,
+            "medianMs": 31.763,
+            "minMs": 30.585,
+            "rows": 22800,
+            "samplesMs": [
+              33.062,
+              31.763,
+              32.044,
+              31.379,
+              30.585
+            ]
+          },
+          "listLibraries(all summaries)": {
+            "maxMs": 17.453,
+            "meanMs": 16.744,
+            "medianMs": 16.756,
+            "minMs": 16.002,
+            "rows": 3,
+            "samplesMs": [
+              17.037,
+              16.002,
+              16.475,
+              17.453,
+              16.756
+            ]
+          }
+        },
+        "resolveInputs": {
+          "maxMs": 0.614,
+          "meanMs": 0.309,
+          "medianMs": 0.243,
+          "minMs": 0.216,
+          "samplesMs": [
+            0.614,
+            0.243,
+            0.246,
+            0.227,
+            0.216
+          ]
+        },
+        "scanFolder": [
+          {
+            "files": 3,
+            "stats": {
+              "maxMs": 5.973,
+              "meanMs": 4.723,
+              "medianMs": 4.912,
+              "minMs": 3.683,
+              "samplesMs": [
+                5.973,
+                3.806,
+                5.24,
+                3.683,
+                4.912
+              ]
+            },
+            "warnings": 0
+          }
+        ],
+        "serializePreviewJson": {
+          "maxMs": 0.009,
+          "meanMs": 0.003,
+          "medianMs": 0.003,
+          "minMs": 0.002,
+          "samplesMs": [
+            0.009,
+            0.004,
+            0.003,
+            0.003,
+            0.003,
+            0.003,
+            0.002,
+            0.003,
+            0.002
+          ]
+        }
+      }
+    },
+    {
+      "flow": null,
+      "inputs": {
+        "count": 1,
+        "destination": "existingLibrary",
+        "includeSubfolders": false,
+        "kinds": [
+          "file"
+        ],
+        "roles": [
+          {
+            "isNetwork": false,
+            "kind": "file"
+          }
+        ]
+      },
+      "name": "pop_single_new_file",
+      "populatedLibraryNames": [
+        "Synthetic Other A",
+        "Synthetic Other B",
+        "Synthetic Destination"
+      ],
+      "preview": {
+        "calls": {
+          "first": 1,
+          "scanStageRepsPerFolder": 5,
+          "scanStageTraversals": 0,
+          "timed": 9,
+          "totalPerScenarioBeforeFlow": 11,
+          "warmup": 1
+        },
+        "counts": {
+          "addableCount": 1,
+          "existingDocumentCount": 0,
+          "items": 1,
+          "itemsWithError": 0,
+          "itemsWithWarning": 0,
+          "newDocumentCount": 1,
+          "overlapDocumentCount": 0,
+          "overlapsLen": 0,
+          "skippedLen": 0,
+          "totalSupported": 1,
+          "totalUnsupported": 0,
+          "validCount": 1
+        },
+        "firstCallCold": true,
+        "firstCallMs": 51.232,
+        "paritySha256": "3129d0e21efb13a122e99db53c4bbc3f2ffb249dba90936892cb3e90ee97c981",
+        "rawReplySha256": "67efcca6421d2cb2ba2be2d98b6a22c832949a94481b47bf8b2d86a3529be80d",
+        "repeated": {
+          "maxMs": 52.045,
+          "meanMs": 50.005,
+          "medianMs": 50.101,
+          "minMs": 47.926,
+          "samplesMs": [
+            51.635,
+            50.445,
+            50.101,
+            48.169,
+            52.045,
+            50.817,
+            49.473,
+            49.438,
+            47.926
+          ]
+        },
+        "replyJsonBytes": 537,
+        "traversal": {
+          "fileInputs": 1,
+          "folderInputs": 0,
+          "scanFileCallsPerPreview": 1,
+          "scanFolderCallsPerPreview": 0,
+          "walkedFilesPerPreview": 0
+        }
+      },
+      "stageMs": {
+        "db": {
+          "connOpen": {
+            "maxMs": 1.702,
+            "meanMs": 1.046,
+            "medianMs": 0.683,
+            "minMs": 0.569,
+            "samplesMs": [
+              0.683,
+              1.636,
+              1.702,
+              0.641,
+              0.569
+            ]
+          },
+          "getLibrarySummary(destination)": {
+            "documents": 10260,
+            "maxMs": 8.292,
+            "meanMs": 7.354,
+            "medianMs": 7.38,
+            "minMs": 6.47,
+            "samplesMs": [
+              8.292,
+              7.38,
+              7.423,
+              7.205,
+              6.47
+            ],
+            "sources": 9
+          },
+          "listDocumentOverlapRows(full, outside destination)": {
+            "maxMs": 18.969,
+            "meanMs": 17.25,
+            "medianMs": 17.088,
+            "minMs": 16.196,
+            "rows": 12540,
+            "samplesMs": [
+              16.196,
+              17.088,
+              17.495,
+              16.501,
+              18.969
+            ]
+          },
+          "listDocumentPathKeys(destination, full)": {
+            "maxMs": 2.438,
+            "meanMs": 1.636,
+            "medianMs": 1.333,
+            "minMs": 1.149,
+            "rows": 10260,
+            "samplesMs": [
+              2.438,
+              1.213,
+              1.149,
+              2.046,
+              1.333
+            ]
+          },
+          "listLibraries(all summaries)": {
+            "maxMs": 20.328,
+            "meanMs": 16.882,
+            "medianMs": 16.405,
+            "minMs": 14.496,
+            "rows": 3,
+            "samplesMs": [
+              16.88,
+              14.496,
+              16.405,
+              20.328,
+              16.302
+            ]
+          },
+          "listSources(destination)": {
+            "maxMs": 0.105,
+            "meanMs": 0.038,
+            "medianMs": 0.021,
+            "minMs": 0.017,
+            "rows": 9,
+            "samplesMs": [
+              0.105,
+              0.029,
+              0.021,
+              0.018,
+              0.017
+            ]
+          }
+        },
+        "resolveInputs": {
+          "maxMs": 0.15,
+          "meanMs": 0.09,
+          "medianMs": 0.078,
+          "minMs": 0.071,
+          "samplesMs": [
+            0.15,
+            0.079,
+            0.071,
+            0.078,
+            0.072
+          ]
+        },
+        "scanFolder": [],
+        "serializePreviewJson": {
+          "maxMs": 0.007,
+          "meanMs": 0.002,
+          "medianMs": 0.001,
+          "minMs": 0.001,
+          "samplesMs": [
+            0.007,
+            0.002,
+            0.001,
+            0.001,
+            0.001,
+            0.001,
+            0.001,
+            0.001,
+            0.001
+          ]
+        }
+      }
+    }
+  ],
+  "schema": 1,
+  "stageReps": 5,
+  "timedPreviewReps": 9,
+  "timedPreviewRepsBigTreeCap": 2,
+  "timedScanStageRepsBigTree": 1
+}

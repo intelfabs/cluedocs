@@ -54,7 +54,8 @@ import {
 } from "./contextMenu";
 import { descendantStageIds } from "./treeModel";
 import { IndexRunTracker } from "./indexLifecycle";
-import type { AddScopeKind } from "./sourceFlow";
+import { sourceDialogCopy, type AddScopeKind } from "./sourceFlow";
+import type { ResultsListSnapshot } from "./resultsView";
 import { clearSessionTreeViewStores } from "./treeViewState";
 import "./styles/source-flow.css";
 import "./styles/combined.css";
@@ -158,6 +159,17 @@ function toastTimeoutMs(tone: ToastMessage["tone"]): number {
   return INFO_TOAST_MS;
 }
 
+/** Insert or replace one committed library summary by id, never by name. */
+function upsertLibrarySummary(
+  libraries: readonly LibrarySummary[],
+  committed: LibrarySummary,
+): LibrarySummary[] {
+  if (!libraries.some((library) => library.id === committed.id)) {
+    return [...libraries, committed];
+  }
+  return libraries.map((library) => (library.id === committed.id ? committed : library));
+}
+
 function progressInitial(libraryId: string): IndexProgress {
   return {
     libraryId,
@@ -241,10 +253,12 @@ function prefersReducedMotion(): boolean {
 export default function App() {
   const [booting, setBooting] = useState(true);
   const [bootError, setBootError] = useState<string | null>(null);
-  const [appVersion, setAppVersion] = useState("0.4.0");
+  const [appVersion, setAppVersion] = useState("0.4.1");
   const [pdfiumAvailable, setPdfiumAvailable] = useState(true);
   const [pdfiumMessage, setPdfiumMessage] = useState("");
   const [libraries, setLibraries] = useState<LibrarySummary[]>([]);
+  /** One-shot request to bring a just-committed destination row into view. */
+  const [revealLibrary, setRevealLibrary] = useState<{ id: string; nonce: number } | null>(null);
   const [investigations, setInvestigations] = useState<Bootstrap["investigations"]>([]);
   const [activeLibrary, setActiveLibrary] = useState<LibraryDetail | null>(null);
   /** Explicit workspace scope reported by bootstrap; never inferred from a null library. */
@@ -308,6 +322,8 @@ export default function App() {
   const searchInputRef = useRef<HTMLInputElement>(null);
   const treeTriggerRef = useRef<HTMLButtonElement>(null);
   const previewRequestRef = useRef(0);
+  const closePreviewRef = useRef<() => void>(() => undefined);
+  const resultsListSnapshotsRef = useRef<Map<string, ResultsListSnapshot>>(new Map());
   const evidenceCloseTimerRef = useRef<number | null>(null);
   const evidenceOpenerRef = useRef<HTMLElement | null>(null);
   const evidenceFocusTokenRef = useRef(0);
@@ -318,6 +334,14 @@ export default function App() {
   const indexRunsRef = useRef(new IndexRunTracker());
   const startAttemptSeqRef = useRef(0);
   const refreshRequestRef = useRef(0);
+  /**
+   * Orders every library-list response, across bootstrap, sidebar sync and an
+   * optimistic commit. A response started before a newer commit or sync must
+   * never replace the newer list, even if it finishes last.
+   */
+  const libraryListRequestRef = useRef(0);
+  const libraryListAppliedRef = useRef(0);
+  const revealLibraryNonceRef = useRef(0);
   const mountedRef = useRef(true);
   /** Selection/scope epoch: any newer scope or investigation invalidates older async replies. */
   const selectionEpochRef = useRef(0);
@@ -551,6 +575,7 @@ export default function App() {
 
   const refreshAll = useCallback(async (preserveDraft: boolean) => {
     const requestId = ++refreshRequestRef.current;
+    const libraryListRequest = ++libraryListRequestRef.current;
     const epochAtStart = selectionEpochRef.current;
     if (!mountedRef.current) return;
     const isCurrentRequest = () =>
@@ -565,7 +590,13 @@ export default function App() {
       if (isCurrentRequest()) throw error;
       return;
     }
-    if (!isCurrentRequest()) return;
+    if (
+      !isCurrentRequest() ||
+      libraryListRequest < libraryListAppliedRef.current
+    ) {
+      return;
+    }
+    libraryListAppliedRef.current = libraryListRequest;
 
     setAppVersion(data.appVersion);
     setPdfiumAvailable(data.pdfiumAvailable);
@@ -634,9 +665,15 @@ export default function App() {
 
   const syncSidebar = useCallback(async () => {
     const epoch = selectionEpochRef.current;
+    const libraryListRequest = ++libraryListRequestRef.current;
+    // A commit or a newer list request may land while this bootstrap is in
+    // flight. Its stale reply must not overwrite that newer authoritative or
+    // optimistic library state.
+    const isStaleList = () => libraryListRequest < libraryListAppliedRef.current;
     try {
       const data = await api.bootstrap();
-      if (!mountedRef.current || epoch !== selectionEpochRef.current) return;
+      if (!mountedRef.current || epoch !== selectionEpochRef.current || isStaleList()) return;
+      libraryListAppliedRef.current = libraryListRequest;
       setLibraries(data.libraries);
       librariesRef.current = data.libraries;
       setInvestigations(data.investigations);
@@ -885,7 +922,19 @@ export default function App() {
       // A library id that was not in the pre-add list means the backend created
       // it and already selected it; an existing destination never retargets
       // the workspace.
-      const created = !libraries.some((library) => library.id === result.library.id);
+      const created = !librariesRef.current.some((library) => library.id === result.library.id);
+      // The commit is authoritative and already durable. Surface it by id now,
+      // before any bootstrap/index work, and invalidate every list request that
+      // started earlier. Later authoritative refreshes still reconcile normally.
+      const commitListRequest = ++libraryListRequestRef.current;
+      libraryListAppliedRef.current = commitListRequest;
+      setLibraries((current) => {
+        const next = upsertLibrarySummary(current, result.library);
+        librariesRef.current = next;
+        return next;
+      });
+      revealLibraryNonceRef.current += 1;
+      setRevealLibrary({ id: result.library.id, nonce: revealLibraryNonceRef.current });
       // From here the sources are committed. Preserve the actual result and
       // make the destination retriable with Retry indexing BEFORE any fallible
       // refresh: a failed bootstrap must never lose the committed counts, the
@@ -952,7 +1001,7 @@ export default function App() {
         );
       }
     },
-    [refreshAll, startIndexNow, addToast, libraries],
+    [refreshAll, startIndexNow, addToast],
   );
 
   /**
@@ -1326,6 +1375,11 @@ export default function App() {
         if (exportOpen) {
           event.preventDefault();
           setExportOpen(false);
+          return;
+        }
+        if (!dialogOpen && selectedHit) {
+          event.preventDefault();
+          closePreviewRef.current();
         }
         return;
       }
@@ -1355,6 +1409,7 @@ export default function App() {
     exportOpen,
     handleUndo,
     renameTarget,
+    selectedHit,
     searchBusy,
     treeDrawerOpen,
   ]);
@@ -1756,10 +1811,25 @@ export default function App() {
     }, 170);
   }, [cancelEvidenceFocusRestore, selectedHit]);
 
+  useEffect(() => {
+    closePreviewRef.current = handleClosePreview;
+  }, [handleClosePreview]);
+
   const handleOpenOriginal = useCallback(
     async (documentId: string) => {
       try {
         await api.openOriginal(documentId);
+      } catch (error) {
+        addToast(errorMessage(error), "error");
+      }
+    },
+    [addToast],
+  );
+
+  const handleRevealOriginal = useCallback(
+    async (documentId: string) => {
+      try {
+        await api.revealInFolder(documentId);
       } catch (error) {
         addToast(errorMessage(error), "error");
       }
@@ -2550,6 +2620,12 @@ export default function App() {
                             onClearDocumentFilter={() => setSelectedTreeDocumentId(null)}
                             libraryNames={libraryBadgeNames}
                             scopeLabel={isCombined ? "All libraries" : undefined}
+                            resultsSnapshot={
+                              resultsListSnapshotsRef.current.get(activeResult.stageId) ?? null
+                            }
+                            onResultsSnapshotChange={(snapshot) => {
+                              resultsListSnapshotsRef.current.set(snapshot.stageId, snapshot);
+                            }}
                           />
                         ) : activeStage ? (
                           <div className="result-loading" role="status">
@@ -2596,6 +2672,7 @@ export default function App() {
                             onClose={handleClosePreview}
                             onRetry={() => void handleSelectHit(selectedHit)}
                             onOpenOriginal={(id) => void handleOpenOriginal(id)}
+                            onRevealOriginal={(id) => void handleRevealOriginal(id)}
                             onOpenPdfPage={(id, page) => void handleOpenPdfPage(id, page)}
                             onCopyCitation={() => void handleCopyCitation()}
                             libraryNames={libraryBadgeNames}
@@ -2644,6 +2721,14 @@ export default function App() {
     );
   }
 
+  const addDialogCopy = addDialog
+    ? sourceDialogCopy({
+        scopeKind: addDialog.scopeKind,
+        libraries,
+        currentLibraryId: addDialog.libraryId,
+      })
+    : null;
+
   return (
     <div className="app-shell">
       <Sidebar
@@ -2654,8 +2739,8 @@ export default function App() {
         version={appVersion}
         activeScope={effectiveScope}
         combinedSearchable={overviewResolved?.coverage.searchable}
+        revealLibrary={revealLibrary}
         onNewInvestigation={() => handleNewInvestigation()}
-        onAddSources={() => openAddDialog("add-source")}
         onNewLibrary={() => openAddDialog("new-library")}
         onSelectLibrary={(id) => handleSelectLibrary(id)}
         onSelectAllLibraries={() => handleSelectAllLibraries()}
@@ -2847,14 +2932,8 @@ export default function App() {
 
       {addDialog && (
         <Modal
-          title={addDialog.kind === "new-library" ? "New library" : "Add sources"}
-          eyebrow={
-            addDialog.kind === "new-library"
-              ? "Create a library"
-              : isCombined
-                ? "All libraries"
-                : (scopedLibrary?.library.name ?? "New library")
-          }
+          title={addDialogCopy?.title ?? "Add files or folders"}
+          eyebrow={addDialogCopy?.eyebrow ?? ""}
           onClose={() => {
             // Once add_sources is dispatched the dialog stays until the
             // commit resolves and its result is reported.

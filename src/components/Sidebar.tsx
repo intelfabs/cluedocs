@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronRight, FolderSearch, Layers3, LockKeyhole, Plus } from "lucide-react";
 import logoUrl from "../../src-tauri/icons/128x128.png";
 import type { ActiveScope, InvestigationSummary, LibrarySummary } from "../types";
@@ -19,8 +19,19 @@ interface SidebarProps {
   activeScope?: ActiveScope;
   /** Searchable-document count for the pinned All-libraries row (combined overview). */
   combinedSearchable?: number;
+  /**
+   * One-shot request to bring a library row into view (for example right after
+   * a committed add). Scrolls with `block: "nearest"` once per nonce and never
+   * moves keyboard focus.
+   */
+  revealLibrary?: { id: string; nonce: number } | null;
   onNewInvestigation: () => void;
-  onAddSources: () => void;
+  /**
+   * @deprecated v0.4.1 — the sidebar no longer opens the generic add-source
+   * dialog. Its first action opens the create-library flow through
+   * `onNewLibrary`. Kept optional so existing callers keep compiling.
+   */
+  onAddSources?: () => void;
   onNewLibrary: () => void;
   onSelectLibrary: (id: string) => void;
   onSelectAllLibraries?: () => void;
@@ -43,8 +54,8 @@ export function Sidebar({
   version,
   activeScope,
   combinedSearchable,
+  revealLibrary,
   onNewInvestigation,
-  onAddSources,
   onNewLibrary,
   onSelectLibrary,
   onSelectAllLibraries,
@@ -58,6 +69,8 @@ export function Sidebar({
   const [expandedLibraryIds, setExpandedLibraryIds] = useState<Set<string>>(
     () => new Set(activeLibraryId ? [activeLibraryId] : []),
   );
+  const libraryRowRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const handledRevealRef = useRef<string | null>(null);
 
   // Follow active-library changes (including opening a search from another
   // library), but leave any manual collapse alone while the id stays the same.
@@ -76,6 +89,23 @@ export function Sidebar({
   useEffect(() => {
     if (combinedActive) setCombinedExpanded(true);
   }, [combinedActive]);
+
+  // Bring a freshly committed library into view once per reveal request. The
+  // row may arrive in `libraries` on a later render, so an unresolved id is
+  // left unhandled and retried when the list changes; a resolved request is
+  // never repeated for the same nonce and never steals keyboard focus.
+  useEffect(() => {
+    if (!revealLibrary) return;
+    const revealKey = `${revealLibrary.nonce}:${revealLibrary.id}`;
+    if (handledRevealRef.current === revealKey) return;
+    const row = libraryRowRefs.current.get(revealLibrary.id);
+    if (!row) return;
+    handledRevealRef.current = revealKey;
+    // jsdom has no layout engine and no scrollIntoView; real WebView2 does.
+    if (typeof row.scrollIntoView === "function") {
+      row.scrollIntoView({ block: "nearest" });
+    }
+  }, [revealLibrary, libraries]);
 
   const toggleLibraryExpanded = useCallback((libraryId: string) => {
     setExpandedLibraryIds((previous) => {
@@ -117,12 +147,22 @@ export function Sidebar({
       </div>
 
       <div className="sidebar-actions">
-        <button type="button" className="sidebar-action" onClick={onAddSources}>
-          <Plus size={15} aria-hidden="true" />
-          <span>Add source</span>
+        <button
+          type="button"
+          className="sidebar-action sidebar-action-primary"
+          onClick={onNewLibrary}
+          title="Create a new library"
+        >
+          <Plus size={16} aria-hidden="true" />
+          <span>New library</span>
         </button>
-        <button type="button" className="sidebar-action" onClick={onNewInvestigation}>
-          <Plus size={15} aria-hidden="true" />
+        <button
+          type="button"
+          className="sidebar-action"
+          onClick={onNewInvestigation}
+          title="Start a new search"
+        >
+          <Plus size={16} aria-hidden="true" />
           <span>New search</span>
         </button>
       </div>
@@ -131,23 +171,11 @@ export function Sidebar({
         <section className="sidebar-section" aria-labelledby="libraries-heading">
           <div className="sidebar-heading-row">
             <h2 id="libraries-heading">Libraries</h2>
-            <div className="sidebar-heading-actions">
-              {libraries.length > 0 && (
-                <span className="sidebar-count" title="Physical libraries">
-                  {libraries.length}
-                </span>
-              )}
-              <button
-                type="button"
-                className="sidebar-new-library"
-                onClick={onNewLibrary}
-                aria-label="New library"
-                title="New library"
-              >
-                <Plus size={12} aria-hidden="true" />
-                <span>New library</span>
-              </button>
-            </div>
+            {libraries.length > 0 && (
+              <span className="sidebar-count" title="Physical libraries">
+                {libraries.length}
+              </span>
+            )}
           </div>
           {libraries.length === 0 && !showCombined ? (
             <p className="sidebar-empty">Your libraries will appear here after you add your first source.</p>
@@ -173,7 +201,7 @@ export function Sidebar({
                         title={`${combinedExpanded ? "Collapse" : "Expand"} saved searches for All libraries`}
                         onClick={() => setCombinedExpanded((expanded) => !expanded)}
                       >
-                        <ChevronRight size={14} aria-hidden="true" />
+                        <ChevronRight size={16} aria-hidden="true" />
                       </button>
                     ) : (
                       <span className="library-disclosure-spacer" aria-hidden="true" />
@@ -254,6 +282,7 @@ export function Sidebar({
                 return (
                   <li
                     key={library.id}
+                    data-library-id={library.id}
                     className={`library-group${isContext ? " is-context" : ""}${
                       expanded && hasSearches ? " is-expanded" : ""
                     }`}
@@ -269,19 +298,24 @@ export function Sidebar({
                           title={disclosureLabel}
                           onClick={() => toggleLibraryExpanded(library.id)}
                         >
-                          <ChevronRight size={14} aria-hidden="true" />
+                          <ChevronRight size={16} aria-hidden="true" />
                         </button>
                       ) : (
                         <span className="library-disclosure-spacer" aria-hidden="true" />
                       )}
                       <button
                         type="button"
+                        ref={(node) => {
+                          if (node) libraryRowRefs.current.set(library.id, node);
+                          else libraryRowRefs.current.delete(library.id);
+                        }}
                         className={`sidebar-item library-item${isCurrentPage ? " is-selected" : ""}${
                           isContext ? " is-context" : ""
                         }`}
                         aria-current={isCurrentPage ? "page" : undefined}
                         onClick={() => onSelectLibrary(library.id)}
                         title={library.name}
+                        data-library-id={library.id}
                       >
                         <span className="sidebar-icon" aria-hidden="true">
                           <FolderSearch size={16} />
@@ -339,7 +373,7 @@ export function Sidebar({
 
       <div className="sidebar-footer">
         <div className="privacy-note">
-          <LockKeyhole size={15} aria-hidden="true" />
+          <LockKeyhole size={16} aria-hidden="true" />
           <span>Stored only on this PC. Originals are never modified.</span>
         </div>
         <div className="sidebar-version">ClueDocs {version} · MIT</div>

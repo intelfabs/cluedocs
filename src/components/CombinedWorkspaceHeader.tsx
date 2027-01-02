@@ -32,7 +32,7 @@ export function CombinedWorkspaceHeader({
           <h1 title="All libraries">All libraries</h1>
         </div>
         <div className="combined-coverage-summary" data-testid="combined-coverage-summary">
-          <BadgeCheck size={15} aria-hidden="true" />
+          <BadgeCheck size={16} aria-hidden="true" />
           {searchable > 0 ? (
             <>
               <strong>{searchable} searchable</strong>
@@ -60,8 +60,9 @@ export function CombinedWorkspaceHeader({
           className="button button-secondary"
           onClick={onAddSources}
           disabled={busy}
+          title="Add files or folders to a library"
         >
-          <FilePlus2 size={16} /> Add sources
+          <FilePlus2 size={16} aria-hidden="true" /> Add files or folders
         </button>
         <button
           type="button"

@@ -27,6 +27,10 @@ const mocks = vi.hoisted(() => ({
   getCombinedOverview: vi.fn(),
   getBlockPreview: vi.fn(),
   deleteStage: vi.fn(),
+  revealInFolder: vi.fn(),
+  openOriginal: vi.fn(),
+  openPdfPage: vi.fn(),
+  copyToClipboard: vi.fn(),
 }));
 
 vi.mock("../api", () => ({
@@ -57,8 +61,9 @@ vi.mock("../api", () => ({
     deleteStage: mocks.deleteStage,
     undoLastAction: vi.fn(),
     getBlockPreview: mocks.getBlockPreview,
-    openOriginal: vi.fn(),
-    openPdfPage: vi.fn(),
+    openOriginal: mocks.openOriginal,
+    openPdfPage: mocks.openPdfPage,
+    revealInFolder: mocks.revealInFolder,
     copyStageDocuments: vi.fn(),
     exportStage: vi.fn(),
     citationsForStage: vi.fn(),
@@ -70,7 +75,7 @@ vi.mock("../api", () => ({
   pickFileForRelink: vi.fn(),
   pickCopyDestination: vi.fn(),
   pickSaveDestination: vi.fn(),
-  copyToClipboard: vi.fn(),
+  copyToClipboard: mocks.copyToClipboard,
 }));
 
 import App from "../App";
@@ -227,7 +232,7 @@ describe("Evidence close focus restoration under reduced motion", () => {
     blockId: number,
   ): Promise<HTMLButtonElement> => {
     const opener = container.querySelector<HTMLButtonElement>(
-      `[data-testid="result-locator"][data-block-id="${blockId}"]`,
+      `[data-row-key="location-${blockId}"] .location-header`,
     );
     expect(opener, `locator for block ${blockId}`).not.toBeNull();
     await act(async () => {
@@ -242,6 +247,24 @@ describe("Evidence close focus restoration under reduced motion", () => {
       expect(preview).toBeDefined();
     });
     return opener!;
+  };
+
+  const revealLocators = async (container: HTMLElement) => {
+    // v0.4.1: "By document" is the default view. File rows start collapsed;
+    // expand each file so its matching locations become selectable.
+    await waitFor(() => {
+      expect(container.querySelectorAll('[data-testid="result-document"]')).toHaveLength(2);
+    });
+    for (const row of Array.from(
+      container.querySelectorAll<HTMLButtonElement>(
+        '[data-testid="result-document"][aria-expanded="false"]',
+      ),
+    )) {
+      fireEvent.click(row);
+    }
+    await waitFor(() => {
+      expect(container.querySelectorAll('[data-testid="result-location"]')).toHaveLength(2);
+    });
   };
 
   beforeEach(() => {
@@ -368,9 +391,7 @@ describe("Evidence close focus restoration under reduced motion", () => {
 
   it("closes immediately then retries until the opener is actually focusable", async () => {
     const { container } = render(<App />);
-    await waitFor(() => {
-      expect(container.querySelectorAll('[data-testid="result-locator"]')).toHaveLength(2);
-    });
+    await revealLocators(container);
     runQueuedFrames();
 
     const opener = await openEvidence(container, 500);
@@ -413,9 +434,7 @@ describe("Evidence close focus restoration under reduced motion", () => {
 
   it("cancels a pending retry when another hit opens, so the stale opener is not focused", async () => {
     const { container } = render(<App />);
-    await waitFor(() => {
-      expect(container.querySelectorAll('[data-testid="result-locator"]')).toHaveLength(2);
-    });
+    await revealLocators(container);
     runQueuedFrames();
 
     const openerA = await openEvidence(container, 500);
@@ -434,7 +453,7 @@ describe("Evidence close focus restoration under reduced motion", () => {
     resultsLayerHidden = false;
     await act(async () => {
       const openerB = container.querySelector<HTMLButtonElement>(
-        '[data-testid="result-locator"][data-block-id="501"]',
+        '[data-row-key="location-501"] .location-header',
       )!;
       openerB.focus();
       fireEvent.click(openerB);
@@ -452,9 +471,7 @@ describe("Evidence close focus restoration under reduced motion", () => {
 
   it("cancels a pending retry when clearEvidence runs for a tree document filter", async () => {
     const { container } = render(<App />);
-    await waitFor(() => {
-      expect(container.querySelectorAll('[data-testid="result-locator"]')).toHaveLength(2);
-    });
+    await revealLocators(container);
     runQueuedFrames();
 
     const openerA = await openEvidence(container, 500);
@@ -484,9 +501,7 @@ describe("Evidence close focus restoration under reduced motion", () => {
 
   it("cancels a pending retry on unmount", async () => {
     const { container, unmount } = render(<App />);
-    await waitFor(() => {
-      expect(container.querySelectorAll('[data-testid="result-locator"]')).toHaveLength(2);
-    });
+    await revealLocators(container);
     runQueuedFrames();
 
     const openerA = await openEvidence(container, 500);
@@ -504,5 +519,80 @@ describe("Evidence close focus restoration under reduced motion", () => {
     unmount();
     runQueuedFrames();
     expect(focusSpyA).not.toHaveBeenCalled();
+  });
+
+  it("reveals the opened hit through the narrow API and reports launch failures as a toast", async () => {
+    const { container } = render(<App />);
+    await revealLocators(container);
+    runQueuedFrames();
+
+    await openEvidence(container, 500);
+    await waitFor(() => {
+      expect(container.querySelector(".evidence-text .focus-mark")).not.toBeNull();
+    });
+    runQueuedFrames();
+
+    const revealButton = screen.getByRole("button", { name: "Show in folder" });
+    mocks.revealInFolder.mockResolvedValueOnce({
+      method: "explorer-select",
+      path: "C:\\Research\\alpha.docx",
+    });
+    await act(async () => {
+      fireEvent.click(revealButton);
+    });
+    await waitFor(() => expect(mocks.revealInFolder).toHaveBeenCalledWith("doc-a"));
+    expect(mocks.revealInFolder).toHaveBeenCalledTimes(1);
+    // Revealing never launches the document, jumps to a PDF page, or copies.
+    expect(mocks.openOriginal).not.toHaveBeenCalled();
+    expect(mocks.openPdfPage).not.toHaveBeenCalled();
+    expect(mocks.copyToClipboard).not.toHaveBeenCalled();
+    // The reading pane stays open on the same passage.
+    expect(container.querySelector(".evidence-pane")).not.toBeNull();
+    expect(container.querySelector(".evidence-text .focus-mark")).not.toBeNull();
+
+    mocks.revealInFolder.mockRejectedValueOnce(
+      "Couldn't show this file in its folder: The original file is no longer at its indexed location. Refresh the index or relink its source.",
+    );
+    await act(async () => {
+      fireEvent.click(revealButton);
+    });
+    const message = await screen.findByText(/no longer at its indexed location/);
+    const toast = message.closest(".toast");
+    expect(toast, "error toast for a failed reveal").not.toBeNull();
+    expect(toast).toHaveClass("toast-error");
+    expect(mocks.revealInFolder).toHaveBeenCalledTimes(2);
+    expect(mocks.revealInFolder).toHaveBeenLastCalledWith("doc-a");
+    expect(mocks.openOriginal).not.toHaveBeenCalled();
+    expect(mocks.openPdfPage).not.toHaveBeenCalled();
+  });
+
+  it("closes evidence on Escape, restores opener focus and preserves expanded rows and scroll", async () => {
+    const { container } = render(<App />);
+    await revealLocators(container);
+    runQueuedFrames();
+    const opener = await openEvidence(container, 500);
+    await waitFor(() => {
+      expect(container.querySelector(".evidence-text .focus-mark")).not.toBeNull();
+    });
+    runQueuedFrames();
+
+    const scroller = container.querySelector<HTMLElement>(".results-scroll");
+    expect(scroller).not.toBeNull();
+    scroller!.scrollTop = 180;
+    const focusSpy = vi.spyOn(opener, "focus");
+    await act(async () => {
+      fireEvent.keyDown(window, { key: "Escape" });
+    });
+    expect(container.querySelector(".evidence-pane")).toBeNull();
+    expect(container.querySelector<HTMLElement>(".results-scroll")).toBe(scroller);
+    expect(scroller!.scrollTop).toBe(180);
+    for (const row of screen.getAllByTestId("result-document")) {
+      expect(row).toHaveAttribute("aria-expanded", "true");
+    }
+    runQueuedFrames();
+    expect(focusSpy).toHaveBeenCalled();
+    expect(document.activeElement).toBe(opener);
+    expect(mocks.runSearch).not.toHaveBeenCalled();
+    expect(mocks.getStageView).toHaveBeenCalledTimes(1);
   });
 });

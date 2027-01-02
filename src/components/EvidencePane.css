@@ -26,3 +26,101 @@
   font-weight: 620;
   line-height: 1.45;
 }
+
+/* ---------------------------------------------------------------------- */
+/* v0.4.1 decision 4: reveal the original + compact preview toolbar       */
+/*                                                                        */
+/* Scoped to the pane here (not in the shared stylesheet). The footer      */
+/* selectors below are one class more specific than the base              */
+/* `.evidence-actions .button-primary { flex: 1 }` rules in styles.css,    */
+/* so both footer buttons size to their content instead of splitting the  */
+/* row in half.                                                           */
+/* ---------------------------------------------------------------------- */
+
+/* File path + labeled reveal control. The path keeps ellipsis/selectable
+   behavior; the control stays on the same row while there is room and
+   wraps below the path when the pane is narrow. */
+.evidence-meta .evidence-path-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  min-width: 0;
+  margin-top: 4px;
+}
+
+.evidence-meta .evidence-path-row .evidence-relpath {
+  flex: 1 1 160px;
+  min-width: 0;
+  margin-top: 0;
+  cursor: text;
+  user-select: text;
+}
+
+.evidence-meta .evidence-show-in-folder {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 0 auto;
+  min-height: 30px;
+  padding: 0 9px;
+  border: 1px solid var(--line-strong);
+  border-radius: 7px;
+  background: var(--surface-strong);
+  color: var(--ink-soft);
+  font-size: 12px;
+  font-weight: 640;
+  line-height: 1.25;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 150ms ease, border-color 150ms ease, color 150ms ease;
+}
+
+.evidence-meta .evidence-show-in-folder svg {
+  flex-shrink: 0;
+  color: var(--accent-strong);
+}
+
+.evidence-meta .evidence-show-in-folder:hover {
+  border-color: #aa9d8b;
+  background: #ffffff;
+  color: var(--ink);
+}
+
+.evidence-meta .evidence-show-in-folder:active {
+  transform: translateY(1px);
+}
+
+/* Compact, content-sized footer toolbar. It stays in normal flex flow (the
+   text scrolls in its own region above it), so a wrapped toolbar pushes the
+   reading area instead of covering the last line. */
+.evidence-pane .evidence-actions {
+  flex-wrap: wrap;
+  justify-content: flex-start;
+  gap: 8px;
+  padding: 10px 16px 12px;
+}
+
+.evidence-pane .evidence-actions .button {
+  flex: 0 0 auto;
+  height: 36px;
+  padding: 0 13px;
+  font-size: 12.4px;
+}
+
+.evidence-pane .evidence-actions .button-primary,
+.evidence-pane .evidence-actions .button-secondary {
+  flex: 0 0 auto;
+}
+
+.evidence-pane .evidence-actions .evidence-copy {
+  flex: 0 0 auto;
+  width: 36px;
+  height: 36px;
+}
+
+/* Keep a little extra breathing room below the final line of the passage
+   before the footer separator. */
+.evidence-pane .evidence-scroll {
+  padding-bottom: 20px;
+}

@@ -6,6 +6,7 @@ import {
   Copy,
   ExternalLink,
   FileSearch,
+  FolderOpen,
   LoaderCircle,
   MapPin,
 } from "lucide-react";
@@ -43,6 +44,8 @@ interface EvidencePaneProps {
   onRetry: () => void;
   onOpenOriginal: (documentId: string) => void;
   onOpenPdfPage: (documentId: string, page: number) => void;
+  /** Ask the backend to select the indexed original in File Explorer. */
+  onRevealOriginal: (documentId: string) => void;
   onCopyCitation: () => void;
   /** Display names for combined-scope owner badges. */
   libraryNames?: Record<string, string>;
@@ -57,6 +60,7 @@ export function EvidencePane({
   onRetry,
   onOpenOriginal,
   onOpenPdfPage,
+  onRevealOriginal,
   onCopyCitation,
   libraryNames,
 }: EvidencePaneProps) {
@@ -131,8 +135,19 @@ export function EvidencePane({
             {hit.document.displayName}
           </span>
         </div>
-        <div className="evidence-relpath" title={hit.document.relativePath}>
-          {hit.document.relativePath}
+        <div className="evidence-path-row">
+          <div className="evidence-relpath" title={hit.document.relativePath}>
+            {hit.document.relativePath}
+          </div>
+          <button
+            type="button"
+            className="evidence-show-in-folder"
+            title="Show the original file selected in File Explorer"
+            onClick={() => onRevealOriginal(hit.document.id)}
+          >
+            <FolderOpen size={14} aria-hidden="true" />
+            Show in folder
+          </button>
         </div>
         {(owners.length > 0 || hit.versionMismatch) && (
           <div className="evidence-owners" data-testid="evidence-owners">
@@ -236,28 +251,31 @@ export function EvidencePane({
         )}
       </div>
 
-      <footer className="evidence-actions">
+      <footer className="evidence-actions" aria-label="Preview actions">
         {page !== null && format === "pdf" && (
           <button
-            className="button button-primary"
+            type="button"
+            className="button button-primary evidence-action-primary"
             onClick={() => onOpenPdfPage(hit.document.id, page)}
           >
-            <ExternalLink size={16} /> Open PDF p.{page}
+            <ExternalLink size={16} aria-hidden="true" /> Open PDF p.{page}
           </button>
         )}
         <button
+          type="button"
           className={`button ${page !== null && format === "pdf" ? "button-secondary" : "button-primary"}`}
           onClick={() => onOpenOriginal(hit.document.id)}
         >
-          <ArrowUpRight size={16} /> Open original
+          <ArrowUpRight size={16} aria-hidden="true" /> Open original
         </button>
         <button
-          className="icon-button bordered"
+          type="button"
+          className="icon-button bordered evidence-copy"
           aria-label="Copy this citation"
           title="Copy citation"
           onClick={onCopyCitation}
         >
-          <Copy size={16} />
+          <Copy size={16} aria-hidden="true" />
         </button>
       </footer>
     </aside>

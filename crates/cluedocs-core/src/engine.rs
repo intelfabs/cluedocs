@@ -16,8 +16,8 @@ use crate::extract::ExtractorRegistry;
 use crate::model::*;
 use crate::normalize::{canonical_excerpt, normalize_for_search, CanonicalExcerpt};
 use crate::pathing::{
-    path_key, resolve_existing, scan_file, scan_folder, source_looks_available,
-    validate_destination_directory, validate_export_path, ScannedFile,
+    path_key, resolve_existing, scan_file, scan_folder, scan_folder_for_preview,
+    source_looks_available, validate_destination_directory, validate_export_path, ScannedFile,
 };
 use crate::scope::{self, ResolvedScope, ScopeSnapshot};
 use crate::search::CompiledQuery;
@@ -25,7 +25,7 @@ use crate::store::{
     self, clear_undo_for_library, coverage_for_library, delete_blocks, get_block_preview,
     get_document, get_document_by_path, get_investigation_detail, get_library_detail,
     get_library_summary, get_source, get_stage, insert_blocks_tx,
-    list_document_overlap_rows, list_document_path_keys, list_indexed_document_ids,
+    list_indexed_document_ids,
     list_investigation_summaries, list_libraries, list_non_searchable_documents, list_sources,
     list_stages, now_iso, pop_undo_snapshot, push_undo_snapshot, replace_stages_tx,
     setting_delete, setting_get, setting_set, Db, DocumentDbRow, HitBlockRow, StoredBlock,
@@ -476,25 +476,22 @@ impl Engine {
         let conn = self.db.conn()?;
         // Resolve the destination before scanning so a vanished target is
         // reported as NotFound rather than silently treated as a new library.
-        let destination = match destination_library_id {
-            Some(id) => Some(get_library_summary(&conn, id)?),
-            None => None,
-        };
+        // The preview only needs its existence here and its id below, so this
+        // is a primary-key lookup instead of a full library summary.
+        if let Some(id) = destination_library_id {
+            store::require_library_exists(&conn, id)?;
+        }
 
         let (mut response, candidates) = self.scan_preview_sources(paths, include_subfolders);
 
-        let existing_library_ids: HashSet<String> = list_libraries(&conn)?
-            .into_iter()
-            .map(|library| library.id)
-            .collect();
+        // Preview-only ID list: the summary fields list_libraries computes
+        // (coverage, counts, last index) are never read here.
+        let existing_library_ids: HashSet<String> =
+            store::list_library_ids(&conn)?.into_iter().collect();
 
         let mut destination_source_keys: HashSet<String> = HashSet::new();
-        let mut destination_document_keys: HashSet<String> = HashSet::new();
-        if let Some(destination) = &destination {
-            for source in list_sources(&conn, &destination.id)? {
-                destination_source_keys.insert(path_key(&source.path));
-            }
-            destination_document_keys.extend(list_document_path_keys(&conn, &destination.id)?);
+        if let Some(id) = destination_library_id {
+            destination_source_keys.extend(store::list_source_path_keys(&conn, id)?);
         }
 
         let items = std::mem::take(&mut response.items);
@@ -502,11 +499,24 @@ impl Engine {
         let mut addable: Vec<PreviewSourceCandidate> = Vec::new();
         let mut selected_source_keys: HashSet<String> = HashSet::new();
         let mut preview_document_keys: HashSet<String> = HashSet::new();
+        // Same set the classification loop below builds, gathered first so the
+        // destination membership probe can be narrowed to these candidates.
+        for candidate in candidates.iter().flatten() {
+            preview_document_keys.extend(candidate.document_keys.iter().cloned());
+        }
+        let destination_document_keys: HashSet<String> = match destination_library_id {
+            Some(id) => {
+                let keys: Vec<String> = preview_document_keys.iter().cloned().collect();
+                store::list_document_path_keys_among(&conn, id, &keys)?
+                    .into_iter()
+                    .collect()
+            }
+            None => HashSet::new(),
+        };
 
         for (item, candidate) in items.iter().zip(candidates.into_iter()) {
             match candidate {
                 Some(candidate) => {
-                    preview_document_keys.extend(candidate.document_keys.iter().cloned());
                     if destination_source_keys.contains(&candidate.source_key) {
                         skipped.push(PathSkip {
                             input: candidate.input.clone(),
@@ -554,17 +564,23 @@ impl Engine {
         response.new_document_count = would_add_source.len() as u32;
 
         if !would_add_source.is_empty() {
-            let excluded_library_id = destination.as_ref().map(|library| library.id.as_str());
-            let rows = list_document_overlap_rows(&conn, excluded_library_id)?;
+            // Preview-only narrowed lookup: only the candidate keys that would
+            // be added, only existing libraries; same rows and order as the
+            // full read for those keys (see list_document_overlap_rows_among).
+            let overlap_keys: Vec<String> = would_add_source.keys().cloned().collect();
+            let library_ids: Vec<String> = existing_library_ids.iter().cloned().collect();
+            let rows = store::list_document_overlap_rows_among(
+                &conn,
+                destination_library_id,
+                &library_ids,
+                &overlap_keys,
+            )?;
             let mut seen_overlaps: HashSet<(String, String)> = HashSet::new();
             for row in rows {
                 if !existing_library_ids.contains(&row.library_id) {
                     continue;
                 }
-                if destination
-                    .as_ref()
-                    .is_some_and(|library| library.id == row.library_id)
-                {
+                if destination_library_id.is_some_and(|id| id == row.library_id) {
                     continue;
                 }
                 let Some(&source_index) = would_add_source.get(&row.path_key) else {
@@ -640,7 +656,7 @@ impl Engine {
                             document_keys.push(path_key(&resolved.resolved));
                         }
                         SourceKind::Folder => {
-                            match scan_folder(
+                            match scan_folder_for_preview(
                                 &resolved.path,
                                 &resolved.display_name,
                                 include_subfolders,

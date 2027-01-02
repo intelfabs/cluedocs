@@ -563,6 +563,7 @@ const originalOffsetHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototy
 
 beforeEach(() => {
   vi.resetAllMocks();
+  window.localStorage.clear();
   Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
     configurable: true,
     writable: true,
@@ -757,13 +758,13 @@ describe("Combined search request scope and labels", () => {
     });
 
     // Combined results copy and owner badges with duplicate library names disambiguated by short id.
-    await screen.findAllByTestId("result-excerpt");
+    await screen.findAllByTestId("result-document");
     expect(document.querySelector(".result-subline")).toHaveTextContent(
       "Searched all 6 searchable documents in All libraries",
     );
     expect(document.querySelector(".result-subline")).toHaveTextContent("2 removed");
     const sharedRow = screen
-      .getAllByTestId("result-excerpt-source")
+      .getAllByTestId("result-document")
       .find((row) => row.getAttribute("data-document-name") === "shared.txt") as HTMLElement;
     expect(within(sharedRow).getAllByTestId("result-owner-badge").map((badge) => badge.textContent)).toEqual([
       "Research (lib-a)",
@@ -785,8 +786,13 @@ describe("Combined search request scope and labels", () => {
     expect(treeBadges).toContain("Research (lib-a)");
     expect(treeBadges).toContain("Research (lib-b)");
     expect(screen.getByTestId("tree-version-flag")).toHaveTextContent("Owner versions differ");
-    // Investigate the shared file's representative hit and its evidence.
+    // The default By-document group starts collapsed; expand the shared file,
+    // then open its first location to inspect the representative hit.
     fireEvent.click(sharedRow);
+    const sharedLocation = screen
+      .getAllByTestId("result-location")
+      .find((location) => location.getAttribute("data-card-document") === "doc-shared") as HTMLElement;
+    fireEvent.click(sharedLocation.querySelector(".location-header") as HTMLElement);
     await waitFor(() => expect(mocks.getBlockPreview).toHaveBeenCalledWith(3));
     const evidence = await screen.findByRole("complementary", { name: "Evidence preview" });
     expect(
@@ -820,7 +826,7 @@ describe("Combined search request scope and labels", () => {
     });
 
     await renderApp();
-    await screen.findAllByTestId("result-excerpt");
+    await screen.findAllByTestId("result-document");
     const input = screen.getByLabelText("Search query");
     fireEvent.change(input, { target: { value: "invit" } });
     const narrow = screen.getByRole("button", { name: "Find within these 4 documents" });
@@ -861,7 +867,7 @@ describe("Add sources from All libraries", () => {
     mocks.bootstrap.mockResolvedValue(combinedBootstrap());
     mocks.addSources.mockResolvedValue(addResultFor(beta, true));
     await renderApp();
-    fireEvent.click(screen.getByRole("button", { name: /Add sources/ }));
+    fireEvent.click(screen.getAllByRole("button", { name: "Add files or folders" })[0]);
     const dialog = await screen.findByRole("dialog");
     expect(within(dialog).getByRole("radio", { name: "Add to Alpha" })).not.toBeChecked();
     expect(within(dialog).getByRole("radio", { name: "Add to Beta" })).not.toBeChecked();
@@ -911,7 +917,7 @@ describe("Add sources from All libraries", () => {
       );
     mocks.addSources.mockResolvedValue(addResultFor(gamma, false));
     await renderApp();
-    fireEvent.click(screen.getByRole("button", { name: /Add sources/ }));
+    fireEvent.click(screen.getAllByRole("button", { name: "Add files or folders" })[0]);
     const dialog = await screen.findByRole("dialog");
     fireEvent.click(within(dialog).getByRole("radio", { name: "Create a new library" }));
     fireEvent.change(within(dialog).getByLabelText(/Folder or document path/i), {
@@ -1206,11 +1212,12 @@ describe("Refresh All libraries", () => {
     await waitFor(() => expect(screen.getByRole("heading", { level: 1, name: "Alpha" })).toBeInTheDocument());
     fireEvent.click(within(sidebar()).getByRole("button", { name: /^Alpha tree/ }));
     await waitFor(() => expect(mocks.openInvestigation).toHaveBeenCalledWith("inv-alpha"));
-    await screen.findAllByTestId("result-excerpt");
+    await screen.findAllByTestId("result-document");
     const input = screen.getByLabelText("Search query");
     fireEvent.change(input, { target: { value: "draft text" } });
-    // Open evidence from the physical Alpha result.
-    fireEvent.click(screen.getAllByTestId("result-excerpt-source")[0]);
+    // Open evidence from the physical Alpha result (By document, collapsed by default).
+    fireEvent.click(screen.getAllByTestId("result-document")[0]);
+    fireEvent.click(screen.getAllByTestId("result-location")[0].querySelector(".location-header") as HTMLElement);
     await screen.findByRole("complementary", { name: "Evidence preview" });
     const bootstrapBefore = mocks.bootstrap.mock.calls.length;
 
@@ -1225,7 +1232,7 @@ describe("Refresh All libraries", () => {
     expect(screen.getByLabelText("Search query")).toHaveValue("draft text");
     expect(screen.getByLabelText("Search query")).toBeEnabled();
     expect(screen.getByRole("complementary", { name: "Evidence preview" })).toBeInTheDocument();
-    expect(screen.getAllByTestId("result-excerpt").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByTestId("result-document").length).toBeGreaterThanOrEqual(1);
 
     await emitEvent("index-progress", makeProgress("lib-b", "complete", { completed: 2, total: 2 }));
     // The queue settles and reconciles exactly once against committed state.
@@ -1277,7 +1284,7 @@ describe("Stale async responses", () => {
     await flushAsync();
     // The stale combined search must not replace the newly selected library.
     expect(screen.getByRole("heading", { level: 1, name: "Alpha" })).toBeInTheDocument();
-    expect(screen.queryByTestId("result-excerpt")).toBeNull();
+    expect(screen.queryByTestId("result-document")).toBeNull();
     expect(screen.queryByRole("navigation", { name: "Search tree" })).toBeNull();
   });
 
@@ -1323,7 +1330,7 @@ describe("Stale async responses", () => {
     });
     await flushAsync();
     expect(screen.getByRole("heading", { level: 1, name: "Alpha" })).toBeInTheDocument();
-    expect(screen.queryByTestId("result-excerpt")).toBeNull();
+    expect(screen.queryByTestId("result-document")).toBeNull();
     expect(screen.queryByRole("navigation", { name: "Search tree" })).toBeNull();
   });
 
@@ -1382,7 +1389,7 @@ describe("Stale async responses", () => {
     mocks.activateLibrary.mockResolvedValue(undefined);
     mocks.undoLastAction.mockReturnValue(undo.promise);
     await renderApp();
-    await screen.findAllByTestId("result-excerpt");
+    await screen.findAllByTestId("result-document");
     fireEvent.click(screen.getByRole("button", { name: /Undo edit/ }));
     await waitFor(() => expect(mocks.undoLastAction).toHaveBeenCalledWith("inv-alpha"));
 
@@ -1400,7 +1407,7 @@ describe("Stale async responses", () => {
     });
     await flushAsync();
     expect(screen.getByRole("heading", { level: 1, name: "Beta" })).toBeInTheDocument();
-    expect(screen.queryByTestId("result-excerpt")).toBeNull();
+    expect(screen.queryByTestId("result-document")).toBeNull();
     expect(mocks.getStageView).toHaveBeenCalledTimes(1);
   });
 
@@ -1425,7 +1432,7 @@ describe("Stale async responses", () => {
     mocks.activateLibrary.mockResolvedValue(undefined);
     mocks.deleteInvestigation.mockReturnValue(deletion.promise);
     await renderApp();
-    await screen.findAllByTestId("result-excerpt");
+    await screen.findAllByTestId("result-document");
     fireEvent.click(screen.getByRole("button", { name: "Delete saved search" }));
     const dialog = screen.getByRole("dialog");
     fireEvent.click(within(dialog).getByRole("button", { name: "Delete saved search" }));
@@ -1445,7 +1452,7 @@ describe("Stale async responses", () => {
     await flushAsync();
     // The deletion's replacement view belongs to the old scope and is discarded.
     expect(screen.getByRole("heading", { level: 1, name: "Beta" })).toBeInTheDocument();
-    expect(screen.queryByTestId("result-excerpt")).toBeNull();
+    expect(screen.queryByTestId("result-document")).toBeNull();
   });
 });
 
@@ -1518,7 +1525,7 @@ describe("Combined dormancy and restoration", () => {
     expect(screen.queryByTestId("combined-home")).toBeNull();
 
     // Add a second library again (create through the source dialog).
-    fireEvent.click(within(sidebar()).getByRole("button", { name: "Add source" }));
+    fireEvent.click(within(sidebar()).getByRole("button", { name: "New library" }));
     const addDialog = await screen.findByRole("dialog");
     fireEvent.click(within(addDialog).getByRole("radio", { name: "Create a new library" }));
     fireEvent.change(within(addDialog).getByLabelText(/Folder or document path/i), {
@@ -1540,13 +1547,13 @@ describe("Combined dormancy and restoration", () => {
     expect(within(sidebar()).getByTestId("sidebar-all-libraries")).toBeInTheDocument();
     expect(within(sidebar()).getByRole("button", { name: /^Combined tree/ })).toBeInTheDocument();
     expect(screen.queryByTestId("combined-home")).toBeNull();
-    expect(screen.queryByTestId("result-excerpt")).toBeNull();
+    expect(screen.queryByTestId("result-document")).toBeNull();
     expect(mocks.getStageView).not.toHaveBeenCalled();
 
     // Opening the dormant tree later reconciles against current membership and shows results.
     fireEvent.click(within(sidebar()).getByRole("button", { name: /^Combined tree/ }));
     await waitFor(() => expect(mocks.openInvestigation).toHaveBeenCalledWith("inv-combined"));
-    await screen.findAllByTestId("result-excerpt");
+    await screen.findAllByTestId("result-document");
     expect(screen.getByRole("heading", { level: 1, name: "All libraries" })).toBeInTheDocument();
     expect(mocks.getStageView).toHaveBeenCalledWith("stage-all");
   });
@@ -1589,7 +1596,7 @@ describe("No extra calls from disclosure and presentation", () => {
       notice: null,
     });
     await renderApp();
-    await screen.findAllByTestId("result-excerpt");
+    await screen.findAllByTestId("result-document");
     await waitFor(() => expect(mocks.getStageView).toHaveBeenCalledTimes(1));
     const apiMock = api as unknown as Record<string, ReturnType<typeof vi.fn>>;
     const counts = () =>
@@ -1598,10 +1605,12 @@ describe("No extra calls from disclosure and presentation", () => {
       );
     const before = counts();
     // Tree disclosure controls and result presentation mode.
-    fireEvent.click(screen.getByRole("button", { name: "Collapse all" }));
-    fireEvent.click(screen.getByRole("button", { name: "Show active path" }));
-    fireEvent.click(screen.getByRole("button", { name: "By document" }));
-    fireEvent.click(screen.getByRole("button", { name: "Grouped excerpts" }));
+    const treeNavigation = screen.getByRole("navigation", { name: "Search tree" });
+    fireEvent.click(within(treeNavigation).getByRole("button", { name: "Collapse all" }));
+    fireEvent.click(within(treeNavigation).getByRole("button", { name: "Show active path" }));
+    const viewSwitch = screen.getByRole("group", { name: "Result view" });
+    fireEvent.click(within(viewSwitch).getByRole("button", { name: "By document" }));
+    fireEvent.click(within(viewSwitch).getByRole("button", { name: "Grouped excerpts" }));
     await flushAsync();
     expect(counts()).toEqual(before);
     expect(before.runSearch).toBe(0);
@@ -1609,7 +1618,7 @@ describe("No extra calls from disclosure and presentation", () => {
     expect(before.activateAllLibraries).toBe(0);
     expect(before.bootstrap).toBe(1);
     // Results remain visible: mode switches moved nothing back to empty.
-    expect(screen.getAllByTestId("result-excerpt").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByTestId("result-excerpt-file").length).toBeGreaterThanOrEqual(1);
   });
 });
 
@@ -1694,11 +1703,17 @@ describe("Representative and evidence safety", () => {
       notice: null,
     }));
     await renderApp();
-    await screen.findAllByTestId("result-excerpt");
+    await screen.findAllByTestId("result-document");
     const originalSharedRow = screen
-      .getAllByTestId("result-excerpt-source")
+      .getAllByTestId("result-document")
       .find((row) => row.getAttribute("data-document-name") === "shared.txt") as HTMLElement;
     fireEvent.click(originalSharedRow);
+    fireEvent.click(
+      screen
+        .getAllByTestId("result-location")
+        .find((location) => location.getAttribute("data-card-document") === "doc-shared")
+        ?.querySelector(".location-header") as HTMLElement,
+    );
     await screen.findByRole("complementary", { name: "Evidence preview" });
     await waitFor(() => expect(mocks.getBlockPreview).toHaveBeenCalledWith(3));
 
@@ -1715,7 +1730,7 @@ describe("Representative and evidence safety", () => {
     // Evidence from the old representative is gone; the new owner is shown.
     expect(screen.queryByRole("complementary", { name: "Evidence preview" })).toBeNull();
     const newSharedRow = screen
-      .getAllByTestId("result-excerpt-source")
+      .getAllByTestId("result-document")
       .find((row) => row.getAttribute("data-document-name") === "shared.txt") as HTMLElement;
     expect(
       within(newSharedRow).getAllByTestId("result-owner-badge").map((badge) => badge.textContent),
@@ -1724,6 +1739,12 @@ describe("Representative and evidence safety", () => {
     // Opening the file again previews the new representative's actual block.
     mocks.getBlockPreview.mockClear();
     fireEvent.click(newSharedRow);
+    fireEvent.click(
+      screen
+        .getAllByTestId("result-location")
+        .find((location) => location.getAttribute("data-card-document") === "doc-shared-b")
+        ?.querySelector(".location-header") as HTMLElement,
+    );
     await waitFor(() => expect(mocks.getBlockPreview).toHaveBeenCalledWith(43));
     const evidence = await screen.findByRole("complementary", { name: "Evidence preview" });
     fireEvent.click(within(evidence).getByRole("button", { name: /Open original/ }));
@@ -1751,7 +1772,7 @@ describe("Representative and evidence safety", () => {
     mocks.pickSaveDestination.mockResolvedValue("C:\\Out\\report.html");
     mocks.exportStage.mockResolvedValue({ path: "C:\\Out\\report.html", bytes: 100, rows: 5 });
     await renderApp();
-    await screen.findAllByTestId("result-excerpt");
+    await screen.findAllByTestId("result-document");
     if (screen.queryAllByTestId("tree-document").length === 0) {
       const disclosure = screen.getByRole("button", { name: /matched documents for “Signal”/ });
       if (disclosure.getAttribute("aria-expanded") === "false") fireEvent.click(disclosure);

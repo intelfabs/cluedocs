@@ -13,23 +13,27 @@ import { api, isTauriRuntime, pickFiles, pickFolder } from "../api";
 import type { AddSourcesResponse, PathPreview, PreviewSourcesResponse } from "../types";
 import type { LibrarySummary } from "../types";
 import {
+  type AddCommitSummary,
   type AddDestination,
   type AddScopeKind,
+  type SourceFeedbackPhase,
+  addCommitSummary,
   deriveProposedName,
   destinationActionLabel,
+  LONG_WAIT_MS,
+  PREVIEW_DEBOUNCE_MS,
   libraryDisplayLabels,
   libraryLabelForId,
   previewRequestKey,
   previewSignature,
   shortLibraryId,
+  sourceFeedbackCopy,
   validateLibraryName,
 } from "../sourceFlow";
-import { errorMessage, formatBytes, plural } from "../utils";
+import { errorMessage, formatBytes, formatElapsed, plural } from "../utils";
 import "../styles/source-flow.css";
 
-const PREVIEW_DEBOUNCE_MS = 280;
-
-interface AddSourcesCardProps {
+export interface AddSourcesCardProps {
   /** Every existing library, used for destination options, labels and overlap warnings. */
   libraries: LibrarySummary[];
   /**
@@ -44,6 +48,13 @@ interface AddSourcesCardProps {
   autoFocus?: boolean;
   onAdded: (result: AddSourcesResponse, includeSubfolders: boolean) => void;
   onError?: (message: string) => void;
+  /**
+   * Reports the committed summary exactly once as soon as `add_sources`
+   * resolves and before `onAdded`, so the host can show the committed row by
+   * ID before any refresh or indexing. Never called for previews, failures or
+   * a card that unmounted before the commit settled.
+   */
+  onCommitted?: (summary: AddCommitSummary) => void;
   /**
    * Reports the commit phase around the `add_sources` request itself (not
    * picking or revalidation), so the host dialog can lock dismissal once the
@@ -63,6 +74,7 @@ export function AddSourcesCard({
   autoFocus = false,
   onAdded,
   onError,
+  onCommitted,
   onAddingChange,
 }: AddSourcesCardProps) {
   const firstRun = libraries.length === 0;
@@ -77,6 +89,7 @@ export function AddSourcesCard({
 
   const [typedPath, setTypedPath] = useState("");
   const [pickedPaths, setPickedPaths] = useState<string[]>([]);
+  const [pickedKind, setPickedKind] = useState<"file" | "folder" | null>(null);
   const [includeSubfolders, setIncludeSubfolders] = useState(true);
   const [preview, setPreview] = useState<PreviewSourcesResponse | null>(null);
   const [previewKey, setPreviewKey] = useState<string | null>(null);
@@ -84,11 +97,14 @@ export function AddSourcesCard({
   const [previewTick, setPreviewTick] = useState(0);
   const [name, setName] = useState("");
   const [nameDirty, setNameDirty] = useState(false);
-  const [nameEditCount, setNameEditCount] = useState(0);
   const [needsReconfirm, setNeedsReconfirm] = useState(false);
   const [busyAction, setBusyAction] = useState<"picking" | "checking" | "adding" | null>(null);
   const [inlineError, setInlineError] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
+  // Elapsed-time feedback for the current wait (checking/rechecking/saving).
+  // It is reset at every phase start and never drives a fake percentage.
+  const [waitStartedAt, setWaitStartedAt] = useState<number | null>(null);
+  const [clockMs, setClockMs] = useState(() => Date.now());
 
   const inputRef = useRef<HTMLInputElement>(null);
   const submitLockRef = useRef(false);
@@ -134,6 +150,15 @@ export function AddSourcesCard({
     }
   }, [autoFocus]);
 
+  // Ticks only while a wait is being timed. The tick updates the elapsed
+  // display inside the busy region; the polite live region never includes it.
+  useEffect(() => {
+    if (waitStartedAt === null) return;
+    setClockMs(Date.now());
+    const timer = window.setInterval(() => setClockMs(Date.now()), 500);
+    return () => window.clearInterval(timer);
+  }, [waitStartedAt]);
+
   const paths = useMemo(() => {
     if (pickedPaths.length > 0) return pickedPaths;
     const trimmed = typedPath.trim();
@@ -144,14 +169,16 @@ export function AddSourcesCard({
     destination?.kind === "existing"
       ? libraries.find((library) => library.id === destination.libraryId)
       : undefined;
-  // Physical-library dialogs offer the destination they opened from plus
-  // create; all-libraries and new-library entries offer every existing
-  // library. If the bound library vanished, fall back to the full list so the
-  // other libraries (or create) remain reachable.
-  const optionLibraries =
-    scopeKind === "library" && !firstRun && destinationLibrary
-      ? [destinationLibrary]
-      : libraries;
+  // The physical library the single-library dialog was opened from. It stays
+  // the only existing-library option (plus create) in every destination state,
+  // so choosing "Create a new library" never silently reveals other libraries.
+  // Only if that library vanished does the picker fall back to the full list so
+  // another destination (or create) stays reachable.
+  const openedFromLibrary =
+    scopeKind === "library" && !firstRun && currentLibraryId
+      ? libraries.find((library) => library.id === currentLibraryId)
+      : undefined;
+  const optionLibraries = openedFromLibrary ? [openedFromLibrary] : libraries;
   const destinationUsable =
     destination?.kind === "create" ||
     (destination?.kind === "existing" && destinationLibrary !== undefined);
@@ -165,9 +192,11 @@ export function AddSourcesCard({
     setNeedsReconfirm(false);
   }, [requestKey]);
 
-  // Preview requests are keyed by paths + subfolders + bound destination. Every
-  // run (and every name edit / explicit re-check) invalidates older replies so
-  // a stale preview can never be displayed or committed against.
+  // Preview requests are keyed by paths + subfolders + bound destination. A
+  // run is started only when that key changes or an explicit re-check is
+  // requested; each run invalidates older replies so a stale preview can never
+  // be displayed or committed against. A name-only edit is validated locally
+  // and never starts a request: the preview does not depend on the name.
   useEffect(() => {
     requestSeqRef.current += 1;
     const seq = requestSeqRef.current;
@@ -175,6 +204,7 @@ export function AddSourcesCard({
       setPreview(null);
       setPreviewKey(null);
       setPreviewing(false);
+      setWaitStartedAt(null);
       return;
     }
     let cancelled = false;
@@ -184,6 +214,8 @@ export function AddSourcesCard({
     const destinationId = destination.kind === "existing" ? destination.libraryId : null;
     const createMode = destination.kind === "create";
     setPreviewing(true);
+    setWaitStartedAt(Date.now());
+    setClockMs(Date.now());
     setInlineError(null);
     const timer = window.setTimeout(async () => {
       try {
@@ -192,6 +224,7 @@ export function AddSourcesCard({
         setPreview(result);
         setPreviewKey(snapshotKey);
         setPreviewing(false);
+        setWaitStartedAt(null);
         if (createMode && !nameDirtyRef.current) {
           setName(deriveProposedName(result.items));
         }
@@ -200,6 +233,7 @@ export function AddSourcesCard({
         setPreview(null);
         setPreviewKey(null);
         setPreviewing(false);
+        setWaitStartedAt(null);
         setInlineError(errorMessage(error));
       }
     }, PREVIEW_DEBOUNCE_MS);
@@ -207,10 +241,10 @@ export function AddSourcesCard({
       cancelled = true;
       window.clearTimeout(timer);
     };
-    // requestKey captures paths, subfolders and destination; nameEditCount and
-    // previewTick only re-check that same key.
+    // requestKey captures paths, subfolders and destination; previewTick only
+    // re-checks that same key after an explicit "Check again".
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [requestKey, destinationUsable, nameEditCount, previewTick]);
+  }, [requestKey, destinationUsable, previewTick]);
 
   const visiblePreview = preview !== null && previewKey === requestKey ? preview : null;
   const nameFieldShown = destination?.kind === "create" && !firstRun;
@@ -237,6 +271,39 @@ export function AddSourcesCard({
     addableCount: visiblePreview ? visiblePreview.addableCount : null,
   });
 
+  // One derived phase for the reserved feedback area under the path field.
+  // Rechecking (fresh pre-commit validation) and saving (the add request) are
+  // distinct from checking (preview). Indexing is reported by the host's own
+  // card; the saving line only says that indexing follows when needed.
+  const feedbackPhase: SourceFeedbackPhase = adding
+    ? "saving"
+    : checking
+      ? "rechecking"
+      : picking
+        ? "picking"
+        : previewing && paths.length > 0
+          ? "checking"
+          : "idle";
+  const feedback = sourceFeedbackCopy({
+    phase: feedbackPhase,
+    paths,
+    knownKind: pickedKind,
+    destinationLabel: destination?.kind === "existing" ? destinationText : null,
+    creating: destination?.kind === "create",
+    firstRun,
+    hasPreview: visiblePreview !== null,
+  });
+  const elapsedMs =
+    waitStartedAt !== null && feedback.tone === "busy" && feedback.longWaitHint !== null
+      ? Math.max(0, clockMs - waitStartedAt)
+      : 0;
+  const showLongWait = feedback.tone === "busy" && elapsedMs >= LONG_WAIT_MS;
+  const showDefaultDestinationNote =
+    scopeKind === "library" &&
+    !firstRun &&
+    destination?.kind === "existing" &&
+    destinationLibrary !== undefined;
+
   const canAdd =
     paths.length > 0 &&
     destinationReady &&
@@ -252,10 +319,12 @@ export function AddSourcesCard({
     setInlineError(null);
     if (clean.length === 1) {
       setPickedPaths([]);
+      setPickedKind(null);
       setTypedPath(clean[0]);
     } else {
       setTypedPath("");
       setPickedPaths(clean);
+      setPickedKind(null);
     }
   }, []);
 
@@ -291,6 +360,7 @@ export function AddSourcesCard({
     setNameDirty(false);
     setTypedPath("");
     setPickedPaths([]);
+    setPickedKind(null);
     setPreview(null);
     setPreviewKey(null);
     setNeedsReconfirm(false);
@@ -308,6 +378,8 @@ export function AddSourcesCard({
     if (!liveRef.current || submitLockRef.current || pickerLockRef.current) return false;
     submitLockRef.current = true;
     setBusyAction("adding");
+    setWaitStartedAt(Date.now());
+    setClockMs(Date.now());
     notifyAdding(true);
     setInlineError(null);
     try {
@@ -321,6 +393,7 @@ export function AddSourcesCard({
       // never report into the closed dialog.
       if (!liveRef.current) return false;
       resetCommittedDraft();
+      onCommitted?.(addCommitSummary(result, subfolders, true));
       onAdded(result, subfolders);
       return true;
     } catch (error) {
@@ -332,7 +405,10 @@ export function AddSourcesCard({
     } finally {
       submitLockRef.current = false;
       notifyAdding(false);
-      if (liveRef.current) setBusyAction(null);
+      if (liveRef.current) {
+        setBusyAction(null);
+        setWaitStartedAt(null);
+      }
     }
   };
 
@@ -381,6 +457,8 @@ export function AddSourcesCard({
     const destinationIdAtClick = destAtClick.kind === "existing" ? destAtClick.libraryId : null;
     submitLockRef.current = true;
     setBusyAction("checking");
+    setWaitStartedAt(Date.now());
+    setClockMs(Date.now());
     setInlineError(null);
     try {
       let fresh: PreviewSourcesResponse;
@@ -412,6 +490,8 @@ export function AddSourcesCard({
       setNeedsReconfirm(false);
       if (!liveRef.current) return;
       setBusyAction("adding");
+      setWaitStartedAt(Date.now());
+      setClockMs(Date.now());
       // From this synchronous point the add request is dispatched: the host
       // may lock dialog dismissal until the request settles and reports.
       notifyAdding(true);
@@ -432,6 +512,7 @@ export function AddSourcesCard({
       );
       if (!liveRef.current) return;
       resetCommittedDraft();
+      onCommitted?.(addCommitSummary(result, subAtClick, destAtClick.kind === "create"));
       onAdded(result, subAtClick);
     } catch (error) {
       if (!liveRef.current) return;
@@ -441,7 +522,10 @@ export function AddSourcesCard({
     } finally {
       submitLockRef.current = false;
       notifyAdding(false);
-      if (liveRef.current) setBusyAction(null);
+      if (liveRef.current) {
+        setBusyAction(null);
+        setWaitStartedAt(null);
+      }
     }
   };
 
@@ -449,6 +533,8 @@ export function AddSourcesCard({
     if (pickerLockRef.current || submitLockRef.current) return;
     pickerLockRef.current = true;
     setBusyAction("picking");
+    setWaitStartedAt(Date.now());
+    setClockMs(Date.now());
     let selected: string | null = null;
     try {
       selected = await pickFolder();
@@ -456,6 +542,7 @@ export function AddSourcesCard({
       pickerLockRef.current = false;
       if (liveRef.current) {
         setBusyAction(null);
+        setWaitStartedAt(null);
         setInlineError(errorMessage(error));
       }
       return;
@@ -463,6 +550,7 @@ export function AddSourcesCard({
     pickerLockRef.current = false;
     if (!liveRef.current) return;
     setBusyAction(null);
+    setWaitStartedAt(null);
     if (!selected) {
       // Cancelling the native picker is a no-op and writes nothing.
       return;
@@ -477,6 +565,7 @@ export function AddSourcesCard({
     // an explicit confirmation decide whether it is added.
     setTypedPath("");
     setPickedPaths([selected]);
+    setPickedKind("folder");
   };
 
   const chooseFiles = async () => {
@@ -490,14 +579,17 @@ export function AddSourcesCard({
       if (selected.length > 0) {
         setTypedPath("");
         setPickedPaths(selected);
+        setPickedKind("file");
         setInlineError(null);
         setNeedsReconfirm(false);
       }
       setBusyAction(null);
+      setWaitStartedAt(null);
     } catch (error) {
       pickerLockRef.current = false;
       if (!liveRef.current) return;
       setBusyAction(null);
+      setWaitStartedAt(null);
       setInlineError(errorMessage(error));
     }
   };
@@ -507,11 +599,12 @@ export function AddSourcesCard({
     nameDirtyRef.current = true;
     setNameDirty(true);
     setName(value);
-    setNeedsReconfirm(false);
     setInlineError(null);
-    // Invalidates any in-flight preview reply and re-checks the same preview
-    // key without replacing the typed name.
-    setNameEditCount((count) => count + 1);
+    // Name validation is local. A name-only edit neither starts nor
+    // invalidates a preview request (the preview does not depend on the name);
+    // a late reply may fill the preview but never replaces the typed name
+    // because nameDirtyRef guards the derived-name update. A pending
+    // "review and confirm again" warning stays up: the name is not material.
   };
 
   const chooseDestination = (next: AddDestination | null) => {
@@ -569,7 +662,7 @@ export function AddSourcesCard({
   return (
     <div
       className={`source-card ${dragging ? "is-dragging" : ""}`}
-      aria-busy={busy ? "true" : undefined}
+      data-feedback-phase={feedbackPhase}
       onDragOver={(event) => {
         if (!isTauriRuntime()) {
           event.preventDefault();
@@ -589,7 +682,11 @@ export function AddSourcesCard({
       }}
     >
       {!firstRun && (
-        <fieldset className="destination-picker" disabled={busy}>
+        <fieldset
+          className="destination-picker"
+          disabled={busy}
+          aria-describedby={showDefaultDestinationNote ? "source-destination-default" : undefined}
+        >
           <legend className="field-label">Destination</legend>
           <div className="destination-options">
             {optionLibraries.map((library) => {
@@ -643,7 +740,15 @@ export function AddSourcesCard({
           </div>
           {destination === null && (
             <p className="field-help destination-hint" role="note">
-              Choose an existing library or create a new one before adding sources.
+              Choose an existing library or create a new one before adding sources. All libraries
+              never guesses a destination.
+            </p>
+          )}
+          {showDefaultDestinationNote && destinationLibrary && (
+            <p id="source-destination-default" className="field-help source-destination-default">
+              <strong>{labels.get(destinationLibrary.id) ?? destinationLibrary.name}</strong> is
+              selected for this add. Choose <strong>Create a new library</strong> to put these
+              files or folders in a separate library instead.
             </p>
           )}
           {destination?.kind === "existing" && destinationLibrary === undefined && (
@@ -710,7 +815,10 @@ export function AddSourcesCard({
             disabled={pickedPaths.length > 0 || busy}
             onChange={(event) => {
               if (busy) return;
-              if (pickedPaths.length > 0) setPickedPaths([]);
+              if (pickedPaths.length > 0) {
+                setPickedPaths([]);
+                setPickedKind(null);
+              }
               setTypedPath(event.target.value);
             }}
             onKeyDown={(event) => {
@@ -736,6 +844,7 @@ export function AddSourcesCard({
               onClick={() => {
                 setTypedPath("");
                 setPickedPaths([]);
+                setPickedKind(null);
                 setPreview(null);
                 setPreviewKey(null);
                 setInlineError(null);
@@ -753,8 +862,49 @@ export function AddSourcesCard({
           disabled={!canAdd}
         >
           {adding ? <LoaderCircle size={17} className="spin" /> : <FilePlus2 size={17} />}
-          {adding ? "Adding…" : actionLabel}
+          {adding ? "Saving…" : actionLabel}
         </button>
+      </div>
+      {/* Reserved status area directly under the path field. The busy region is
+          aria-busy; its visible text stays put while the polite live region
+          outside it announces phase changes only (never elapsed ticks). */}
+      <div className="source-feedback-slot">
+        <div
+          className={`source-feedback${feedback.tone ? ` is-${feedback.tone}` : ""}`}
+          data-phase={feedback.phase}
+          aria-busy={feedback.tone === "busy" ? "true" : undefined}
+        >
+          {feedback.message && (
+            <>
+              <div className="source-feedback-head">
+                {feedback.tone === "busy" ? (
+                  <LoaderCircle size={16} className="spin source-feedback-icon" aria-hidden="true" />
+                ) : (
+                  <Check size={16} className="source-feedback-icon" aria-hidden="true" />
+                )}
+                <span className="source-feedback-message">{feedback.message}</span>
+              </div>
+              {feedback.tone === "busy" && (
+                <div className="source-feedback-bar" aria-hidden="true">
+                  <span className="source-feedback-bar-fill" />
+                </div>
+              )}
+              {feedback.detail && (
+                <span className="source-feedback-detail">{feedback.detail}</span>
+              )}
+              {showLongWait && feedback.longWaitHint && (
+                <div className="source-feedback-long">
+                  <strong>Elapsed {formatElapsed(elapsedMs)}</strong>
+                  {" · "}
+                  <span>{feedback.longWaitHint}</span>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+        <p className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+          {feedback.announcement}
+        </p>
       </div>
       {pickedPaths.length > 0 && (
         <div className="picked-paths" aria-label="Selected files">
@@ -808,25 +958,6 @@ export function AddSourcesCard({
           ? "Choosing a folder adds it right away and creates your first library. Typed or pasted paths, dropped items, and chosen files preview before you confirm."
           : "Choose a folder or files, type or paste a path, or drop items. Nothing is added until you review the preview and confirm the destination."}
       </p>
-
-      {busy && (
-        <div className="source-preview preview-loading" role="status">
-          <LoaderCircle size={16} className="spin" />
-          {picking
-            ? "Waiting for the native picker…"
-            : adding
-              ? destination?.kind === "create"
-                ? "Creating the library and adding its sources…"
-                : "Adding the sources to the library…"
-              : "Checking the destination and your sources again…"}
-        </div>
-      )}
-
-      {previewing && paths.length > 0 && (
-        <div className="source-preview preview-loading" role="status">
-          <LoaderCircle size={16} className="spin" /> Checking path and counting documents…
-        </div>
-      )}
 
       {visiblePreview && (
         <div className="source-preview" aria-live="polite">

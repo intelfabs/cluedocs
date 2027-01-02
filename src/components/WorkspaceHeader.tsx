@@ -50,7 +50,7 @@ export function WorkspaceHeader({
             onClick={onRename}
             disabled={busy}
           >
-            <Pencil size={15} />
+            <Pencil size={16} aria-hidden="true" />
           </button>
           <button
             className="icon-button subtle danger-hover"
@@ -59,11 +59,16 @@ export function WorkspaceHeader({
             onClick={onDelete}
             disabled={busy}
           >
-            <Trash2 size={15} />
+            <Trash2 size={16} aria-hidden="true" />
           </button>
         </div>
-        <button className="coverage-link" onClick={onOpenDetails}>
-          <BadgeCheck size={15} aria-hidden="true" />
+        <button
+          type="button"
+          className="coverage-link"
+          onClick={onOpenDetails}
+          title="Open sources and coverage"
+        >
+          <BadgeCheck size={16} aria-hidden="true" />
           {coverage.searchable > 0 ? (
             <>
               <strong>{coverage.searchable} searchable</strong>
@@ -80,10 +85,17 @@ export function WorkspaceHeader({
         </button>
       </div>
       <div className="workspace-actions">
-        <button className="button button-secondary" onClick={onAddSources} disabled={busy}>
-          <FilePlus2 size={16} /> Add sources
+        <button
+          type="button"
+          className="button button-secondary"
+          onClick={onAddSources}
+          disabled={busy}
+          title={`Add files or folders to ${summary.name}`}
+        >
+          <FilePlus2 size={16} aria-hidden="true" /> Add files or folders
         </button>
         <button
+          type="button"
           className={`button ${waiting > 0 ? "button-primary" : "button-secondary"}`}
           onClick={onRefresh}
           disabled={busy || summary.sourceCount === 0}
@@ -94,9 +106,9 @@ export function WorkspaceHeader({
           }
         >
           {indexingThisLibrary ? (
-            <LoaderCircle size={16} className="spin" />
+            <LoaderCircle size={16} className="spin" aria-hidden="true" />
           ) : (
-            <RefreshCw size={16} />
+            <RefreshCw size={16} aria-hidden="true" />
           )}
           {indexingThisLibrary ? "Indexing…" : refreshLabel}
           {waiting > 0 && !indexingThisLibrary && (
@@ -109,7 +121,7 @@ export function WorkspaceHeader({
           title="Sources & coverage"
           onClick={onOpenDetails}
         >
-          <Database size={17} />
+          <Database size={16} aria-hidden="true" />
         </button>
       </div>
     </header>

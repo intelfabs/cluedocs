@@ -23,5 +23,8 @@ export default defineConfig({
     environment: "jsdom",
     setupFiles: "./src/test/setup.ts",
     css: true,
+    // Ignore generated benchmark/rollback copies under target/. Vitest only
+    // discovers real project tests in src/ and tests/.
+    exclude: ["**/node_modules/**", "**/dist/**", "**/target/**"],
   },
 });

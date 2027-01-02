@@ -244,16 +244,25 @@ export function IndexProgressCard({
           <div className="index-card-controls">
             {running && phase !== "preparing" && (
               <button
-                className="button button-quiet button-small"
+                type="button"
+                className="button button-primary button-small"
                 onClick={() => onPause(!paused)}
               >
-                {paused ? <Play size={14} /> : <Pause size={14} />}
+                {paused ? (
+                  <Play size={16} aria-hidden="true" />
+                ) : (
+                  <Pause size={16} aria-hidden="true" />
+                )}
                 {paused ? "Resume" : "Pause"}
               </button>
             )}
             {running && (
-              <button className="button button-quiet button-small" onClick={onCancel}>
-                <CircleStop size={14} /> Cancel
+              <button
+                type="button"
+                className="button button-quiet button-small"
+                onClick={onCancel}
+              >
+                <CircleStop size={16} aria-hidden="true" /> Cancel
               </button>
             )}
             {!running && (
@@ -263,7 +272,7 @@ export function IndexProgressCard({
                 title="Dismiss"
                 onClick={onDismiss}
               >
-                <X size={16} />
+                <X size={16} aria-hidden="true" />
               </button>
             )}
           </div>

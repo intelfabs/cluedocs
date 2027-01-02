@@ -153,6 +153,127 @@
   line-height: 1.45;
 }
 
+/* Decision 5: reserved, always-visible feedback area directly under the path
+   field. The busy state is an indeterminate bar (no percentage or invented
+   stage); contrast comes from the rust accent on the warm surface. */
+.source-feedback-slot {
+  margin: 8px 0 2px;
+}
+
+.source-feedback {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 6px;
+  min-height: 42px;
+}
+
+.source-feedback.is-busy,
+.source-feedback.is-ready {
+  padding: 8px 10px;
+  border: 1px solid #d8c6aa;
+  border-radius: 9px;
+  background: var(--surface-strong);
+}
+
+.source-feedback.is-busy {
+  border-color: #c9ae86;
+  box-shadow: inset 3px 0 0 var(--accent-strong);
+}
+
+.source-feedback.is-ready {
+  border-color: #ddd3c4;
+  background: var(--surface-soft);
+}
+
+.source-feedback-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.source-feedback-icon {
+  flex-shrink: 0;
+  color: var(--accent-strong);
+}
+
+.source-feedback.is-ready .source-feedback-icon {
+  color: #2f5d43;
+}
+
+.source-feedback-message {
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 650;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.source-feedback.is-ready .source-feedback-message {
+  color: var(--ink-soft);
+  font-weight: 600;
+}
+
+.source-feedback-detail {
+  color: var(--ink-soft);
+  font-size: 12px;
+  line-height: 1.4;
+  padding-left: 24px;
+}
+
+.source-feedback-bar {
+  position: relative;
+  height: 5px;
+  margin-left: 24px;
+  border-radius: 999px;
+  background: #e3d4bd;
+  overflow: hidden;
+}
+
+.source-feedback-bar-fill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -38%;
+  width: 38%;
+  border-radius: 999px;
+  background: var(--accent-strong);
+  animation: source-feedback-slide 1.15s ease-in-out infinite;
+}
+
+@keyframes source-feedback-slide {
+  from {
+    left: -38%;
+  }
+
+  to {
+    left: 100%;
+  }
+}
+
+.source-feedback-long {
+  padding-left: 24px;
+  color: var(--ink-soft);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.source-feedback-long strong {
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+  font-weight: 650;
+}
+
+.source-destination-default {
+  margin-top: 6px;
+}
+
+.source-destination-default strong {
+  color: var(--ink);
+  font-weight: 650;
+}
+
 /* Preview counts, overlaps and skipped sources */
 .source-preview .preview-total {
   display: flex;
@@ -281,5 +402,17 @@
 @media (prefers-reduced-motion: reduce) {
   .destination-option {
     transition: none;
+  }
+
+  /* Static reduced-motion alternative: the indeterminate bar rests as a fixed
+     accent segment and the spinner holds still. Nothing implies a percentage. */
+  .source-feedback-bar-fill {
+    left: 0;
+    width: 30%;
+    animation: none !important;
+  }
+
+  .source-feedback .spin {
+    animation: none !important;
   }
 }
