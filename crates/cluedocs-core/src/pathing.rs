@@ -1184,10 +1184,17 @@ mod tests {
             if !make_junction(&junction, other_dir.path()) {
                 continue;
             }
-            assert_eq!(
-                physical_file_key_for_path(&junction.join("inside.txt")),
-                None,
-                "a junction landing on another local volume must not borrow this volume's GUID"
+            let via_junction = physical_file_key_for_path(&junction.join("inside.txt"));
+            let target_key =
+                physical_file_key_for_path(&other_dir.path().join("inside.txt"));
+            // The input path's volume API may already resolve through the
+            // junction to the target volume. In that case the key is valid
+            // only if it is exactly the target file's key; otherwise it must
+            // be refused. It may never pair this path's volume with a foreign
+            // file ID.
+            assert!(
+                via_junction.is_none() || (target_key.is_some() && via_junction == target_key),
+                "a junction must either be refused or identify its actual target file"
             );
             // Remove the link before the target directory is dropped.
             let _ = fs::remove_dir(&junction);
