@@ -24,6 +24,8 @@ const mocks = vi.hoisted(() => ({
   newInvestigationDraft: vi.fn(),
   runSearch: vi.fn(),
   activateLibrary: vi.fn(),
+  activateAllLibraries: vi.fn(),
+  getCombinedOverview: vi.fn(),
   getBlockPreview: vi.fn(),
   deleteStage: vi.fn(),
 }));
@@ -40,6 +42,8 @@ vi.mock("../api", () => ({
     renameLibrary: vi.fn(),
     deleteLibrary: vi.fn(),
     activateLibrary: mocks.activateLibrary,
+    activateAllLibraries: vi.fn(),
+    getCombinedOverview: vi.fn(),
     removeSource: vi.fn(),
     relinkSource: vi.fn(),
     listNonSearchable: vi.fn().mockResolvedValue([]),
@@ -71,7 +75,8 @@ vi.mock("../api", () => ({
 }));
 
 import App from "../App";
-import { pickFolder } from "../api";
+import { api, pickFolder } from "../api";
+import { clearSessionTreeViewStores } from "../treeViewState";
 
 const coverage = {
   searchable: 9,
@@ -114,6 +119,7 @@ function emptyBootstrap(): Bootstrap {
     pdfiumMessage: "",
     libraries: [],
     investigations: [],
+    activeScope: { kind: "empty" },
     activeLibrary: null,
     activeInvestigation: null,
     indexStatus: { running: false, libraryId: null, lastProgress: null },
@@ -174,6 +180,7 @@ function treeInvestigation(): InvestigationDetail {
     id: "inv-1",
     libraryId: "lib-1",
     libraryName: "First Research",
+    ownerKind: "library",
     name: "Campaign wording",
     stages: [
       stageRecord("stage-speech", 1, "speech", 2, null),
@@ -215,6 +222,7 @@ describe("App flows", () => {
     const after: Bootstrap = {
       ...emptyBootstrap(),
       libraries: [library],
+      activeScope: { kind: "library", library_id: "lib-1" },
       activeLibrary: libraryDetail,
     };
     mocks.bootstrap.mockResolvedValueOnce(first).mockResolvedValue(after);
@@ -266,12 +274,14 @@ describe("App flows", () => {
           id: inv.id,
           libraryId: inv.libraryId,
           libraryName: inv.libraryName,
+          ownerKind: "library" as const,
           name: inv.name,
           searchCount: inv.stages.length,
           createdAt: inv.createdAt,
           updatedAt: inv.updatedAt,
         },
       ],
+      activeScope: { kind: "library", library_id: "lib-1" },
       activeLibrary: { ...libraryDetail, coverage },
       activeInvestigation: inv,
     };
@@ -307,6 +317,7 @@ describe("App flows", () => {
       id: inv.id,
       libraryId: inv.libraryId,
       libraryName: inv.libraryName,
+      ownerKind: "library" as const,
       name: inv.name,
       searchCount: inv.stages.length,
       createdAt: inv.createdAt,
@@ -316,6 +327,7 @@ describe("App flows", () => {
       ...emptyBootstrap(),
       libraries: [{ ...library, coverage }],
       investigations: [summary],
+      activeScope: { kind: "library", library_id: "lib-1" },
       activeLibrary: { ...libraryDetail, coverage },
       activeInvestigation: inv,
     };
@@ -375,12 +387,14 @@ describe("App flows", () => {
           id: inv.id,
           libraryId: inv.libraryId,
           libraryName: inv.libraryName,
+          ownerKind: "library" as const,
           name: inv.name,
           searchCount: inv.stages.length,
           createdAt: inv.createdAt,
           updatedAt: inv.updatedAt,
         },
       ],
+      activeScope: { kind: "library", library_id: "lib-1" },
       activeLibrary: { ...libraryDetail, coverage },
       activeInvestigation: inv,
     };
@@ -444,6 +458,7 @@ describe("App flows", () => {
     await waitFor(() => expect(mocks.runSearch).toHaveBeenCalledTimes(1));
     expect(mocks.runSearch).toHaveBeenCalledWith({
       investigationId: "inv-1",
+      ownerKind: "library",
       libraryId: "lib-1",
       query: "letter",
       mode: "exact",
@@ -460,6 +475,7 @@ describe("App flows", () => {
     const bootstrap: Bootstrap = {
       ...emptyBootstrap(),
       libraries: [{ ...library, coverage }],
+      activeScope: { kind: "library", library_id: "lib-1" },
       activeLibrary: { ...libraryDetail, coverage },
       activeInvestigation: null,
     };
@@ -489,6 +505,7 @@ describe("App flows", () => {
     await waitFor(() => expect(mocks.runSearch).toHaveBeenCalledTimes(1));
     expect(mocks.runSearch).toHaveBeenCalledWith({
       investigationId: null,
+      ownerKind: "library",
       libraryId: "lib-1",
       query: "speech",
       mode: "exact",
@@ -577,12 +594,14 @@ describe("App flows", () => {
             id: inv.id,
             libraryId: inv.libraryId,
             libraryName: inv.libraryName,
+            ownerKind: "library" as const,
             name: inv.name,
             searchCount: inv.stages.length,
             createdAt: inv.createdAt,
             updatedAt: inv.updatedAt,
           },
         ],
+        activeScope: { kind: "library", library_id: "lib-1" },
         activeLibrary: { ...libraryDetail, coverage },
         activeInvestigation: inv,
       };
@@ -612,10 +631,60 @@ describe("App flows", () => {
       const { container } = render(<App />);
       const card = await screen.findByTestId("result-excerpt");
       expect(screen.getAllByTestId("result-excerpt")).toHaveLength(1);
-      expect(screen.getByText("Found in 4 documents")).toBeInTheDocument();
-      expect(screen.getByText("Sources (4)")).toBeInTheDocument();
+      // Approved grouped multi-document card (plan §4): one heading for the
+      // shared passage, then one full-width file row per distinct document.
+      expect(card).toHaveAttribute("data-card-layout", "many-documents");
+      expect(card).toHaveAttribute("data-document-count", "4");
+      expect(within(card).getByTestId("result-excerpt-heading")).toHaveTextContent(
+        "Same passage in 4 documents",
+      );
+      expect(within(card).queryByText("Found in 4 documents")).toBeNull();
+      expect(within(card).queryByText("Sources (4)")).toBeNull();
       const sources = within(card).getAllByTestId("result-excerpt-source");
       expect(sources).toHaveLength(4);
+      // Four selectable file rows in first-appearance order, each carrying the
+      // full filename including its extension as real text.
+      expect(sources.map((source) => source.getAttribute("data-document-name"))).toEqual(names);
+      expect(
+        sources.map(
+          (source) => source.querySelector('[data-testid="result-file-name"]')?.textContent,
+        ),
+      ).toEqual(names);
+      const fileItems = within(card).getAllByTestId("result-file-item");
+      expect(fileItems.map((item) => item.getAttribute("data-document-name"))).toEqual(names);
+      // Four selectable locators, one under each file row, keeping block ids.
+      const locators = within(card).getAllByTestId("result-locator");
+      expect(locators).toHaveLength(4);
+      expect(locators.map((locator) => locator.getAttribute("data-document-name"))).toEqual(names);
+      expect(locators.map((locator) => locator.getAttribute("data-locator-label"))).toEqual([
+        "Paragraph 38",
+        "Paragraph 39",
+        "Paragraph 40",
+        "Paragraph 41",
+      ]);
+      expect(locators.map((locator) => locator.getAttribute("data-block-id"))).toEqual([
+        "500",
+        "501",
+        "502",
+        "503",
+      ]);
+      // Each file row owns its locator as a sibling control, never a nested button.
+      for (const [index, item] of fileItems.entries()) {
+        expect(item.querySelectorAll('[data-testid="result-excerpt-source"]')).toHaveLength(1);
+        expect(item.querySelectorAll('[data-testid="result-locator"]')).toHaveLength(1);
+        expect(
+          item.querySelector(
+            '[data-testid="result-excerpt-source"] [data-testid="result-locator"]',
+          ),
+        ).toBeNull();
+        expect(
+          item.querySelector(
+            '[data-testid="result-locator"] [data-testid="result-excerpt-source"]',
+          ),
+        ).toBeNull();
+        expect(item.querySelector('[data-testid="result-excerpt-source"]')).toBe(sources[index]);
+        expect(item.querySelector('[data-testid="result-locator"]')).toBe(locators[index]);
+      }
 
       // The third duplicate source opens its exact block, document, and occurrence.
       fireEvent.click(sources[2]);
@@ -694,5 +763,455 @@ describe("App flows", () => {
       else delete (HTMLElement.prototype as unknown as Record<string, unknown>).scrollIntoView;
       window.localStorage.clear();
     }
+  });
+
+  it("keeps tree disclosure and result-mode changes view-only: no extra API work and only an explicit mode choice writes", async () => {
+    const clientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight");
+    const clientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+    const offsetHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetHeight");
+    const scrollIntoView = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = vi.fn();
+    Object.defineProperty(HTMLElement.prototype, "clientHeight", {
+      configurable: true,
+      get(this: HTMLElement) {
+        return this.classList?.contains("results-scroll") ? 4000 : 0;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+      configurable: true,
+      get(this: HTMLElement) {
+        return this.classList?.contains("results-scroll") ? 900 : 0;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, "offsetHeight", {
+      configurable: true,
+      get(this: HTMLElement) {
+        if (!this.classList?.contains("result-virtual-row")) return 0;
+        if (this.querySelector(".excerpt-card")) return 220;
+        if (this.querySelector(".doc-group")) return 56;
+        if (this.querySelector(".location-card")) return 110;
+        return 0;
+      },
+    });
+    const setItem = vi.spyOn(Storage.prototype, "setItem");
+    try {
+      const documents = [
+        makeDocument("doc-1", "brief.txt", { format: "txt", extension: "txt" }),
+        makeDocument("doc-2", "appendix.pdf", { format: "pdf", extension: "pdf" }),
+      ];
+      const groups = documents.map((document, index) =>
+        makeDocumentGroup(document, [
+          makeLocation(
+            300 + index,
+            [
+              makeOccurrence({
+                excerptKey: 12,
+                rawStart: index * 10,
+                rawEnd: index * 10 + "evidence".length,
+                matchedText: "evidence",
+                contextBefore: "Before ",
+                contextAfter: " after.",
+              }),
+            ],
+            { locatorLabel: `Paragraph ${index + 1}` },
+          ),
+        ]),
+      );
+      const grouped: StageResult = makeStageResult(groups, {
+        query: "evidence",
+        stageId: "stage-post",
+        investigationId: "inv-1",
+        scopeKind: "documents",
+        scopeDocumentCount: 2,
+        removedDocumentCount: 0,
+      });
+      const inv: InvestigationDetail = {
+        ...treeInvestigation(),
+        stages: [
+          stageRecord("stage-speech", 1, "speech", 2, null),
+          stageRecord("stage-post", 2, "post", 2, "stage-speech"),
+          stageRecord("stage-record", 3, "record", 1, "stage-post"),
+        ],
+        activeStageId: "stage-post",
+      };
+      const bootstrap: Bootstrap = {
+        ...emptyBootstrap(),
+        libraries: [{ ...library, coverage }],
+        investigations: [
+          {
+            id: inv.id,
+            libraryId: inv.libraryId,
+            libraryName: inv.libraryName,
+            ownerKind: "library" as const,
+            name: inv.name,
+            searchCount: inv.stages.length,
+            createdAt: inv.createdAt,
+            updatedAt: inv.updatedAt,
+          },
+        ],
+        activeScope: { kind: "library", library_id: "lib-1" },
+        activeLibrary: { ...libraryDetail, coverage },
+        activeInvestigation: inv,
+      };
+      mocks.bootstrap.mockResolvedValue(bootstrap);
+      mocks.getStageView.mockResolvedValue({
+        investigation: inv,
+        stageResult: grouped,
+        notice: null,
+      });
+
+      render(<App />);
+      await screen.findByTestId("result-excerpt");
+      await waitFor(() => expect(mocks.getStageView).toHaveBeenCalledTimes(1));
+
+      // Every API method exposed by the mocked module is counted, so any extra
+      // search, stage-view, activation, bootstrap, indexing or saved-search
+      // write shows up as a difference.
+      const apiMock = api as unknown as Record<string, ReturnType<typeof vi.fn>>;
+      const callCounts = () =>
+        Object.fromEntries(
+          Object.entries(apiMock).map(([name, fn]) => [name, fn.mock.calls.length]),
+        );
+      const before = callCounts();
+      expect(before.getStageView).toBe(1);
+      expect(before.bootstrap).toBe(1);
+      expect(before.setActiveStage).toBe(0);
+      expect(before.runSearch).toBe(0);
+      expect(before.newInvestigationDraft).toBe(0);
+      expect(Object.keys(before).length).toBeGreaterThan(20);
+      expect(setItem).not.toHaveBeenCalled();
+
+      const tree = screen.getByRole("navigation", { name: "Search tree" });
+      const stepButton = (query: string): HTMLButtonElement => {
+        const button = Array.from(
+          tree.querySelectorAll<HTMLButtonElement>('[data-testid="tree-step"]'),
+        ).find((candidate) => candidate.querySelector(".tree-query")?.textContent === query);
+        if (!button) throw new Error(`Tree branch not found: ${query}`);
+        return button;
+      };
+      const branchDisclosure = (query: string): HTMLButtonElement => {
+        const disclosure = stepButton(query)
+          .closest(".tree-row")
+          ?.querySelector<HTMLButtonElement>(".tree-branch-disclosure");
+        if (!disclosure) throw new Error(`Branch disclosure not found: ${query}`);
+        return disclosure;
+      };
+      const docsDisclosure = (query: string): HTMLButtonElement => {
+        const disclosure = (
+          stepButton(query).closest(".tree-step") as HTMLElement
+        ).querySelector<HTMLButtonElement>(".tree-doc-disclosure");
+        if (!disclosure) throw new Error(`Document disclosure not found: ${query}`);
+        return disclosure;
+      };
+
+      // First open (plan §5): root + the active row's ancestors only. The
+      // active search's own child branch is closed; its documents are listed.
+      expect(stepButton("post")).toHaveAttribute("aria-current", "true");
+      expect(branchDisclosure("speech")).toHaveAttribute("aria-expanded", "true");
+      expect(branchDisclosure("post")).toHaveAttribute("aria-expanded", "false");
+      expect(() => stepButton("record")).toThrow();
+      expect(docsDisclosure("post")).toHaveAttribute("aria-expanded", "true");
+      expect(screen.getAllByTestId("tree-document")).toHaveLength(2);
+
+      // Branch disclosure opens the active search's children only: no result,
+      // selection or draft change.
+      fireEvent.click(branchDisclosure("post"));
+      expect(stepButton("record")).toBeInTheDocument();
+      expect(stepButton("post")).toHaveAttribute("aria-current", "true");
+      expect(screen.getAllByTestId("result-excerpt")).toHaveLength(1);
+
+      // Closing an ancestor hides the active subtree while results, active id
+      // and draft stay; reopening restores the previous branch disclosures.
+      fireEvent.click(branchDisclosure("speech"));
+      expect(() => stepButton("post")).toThrow();
+      expect(() => stepButton("record")).toThrow();
+      expect(screen.getAllByTestId("result-excerpt")).toHaveLength(1);
+      expect(screen.getByLabelText("Search query")).toHaveValue("");
+      fireEvent.click(branchDisclosure("speech"));
+      expect(stepButton("post")).toHaveAttribute("aria-current", "true");
+      expect(stepButton("record")).toBeInTheDocument();
+
+      // The active search's matched-document disclosure is independent of its
+      // child-search disclosure and of the results list.
+      fireEvent.click(docsDisclosure("post"));
+      expect(docsDisclosure("post")).toHaveAttribute("aria-expanded", "false");
+      expect(screen.queryAllByTestId("tree-document")).toHaveLength(0);
+      expect(stepButton("record")).toBeInTheDocument();
+      expect(screen.getByTestId("result-excerpt")).toBeInTheDocument();
+      fireEvent.click(docsDisclosure("post"));
+      expect(screen.getAllByTestId("tree-document")).toHaveLength(2);
+
+      // Collapse all / Show active path are secondary view controls only.
+      fireEvent.click(screen.getByRole("button", { name: "Collapse all" }));
+      expect(tree.querySelectorAll('[data-testid="tree-step"]')).toHaveLength(0);
+      fireEvent.click(screen.getByRole("button", { name: "Show active path" }));
+      expect(stepButton("post")).toHaveAttribute("aria-current", "true");
+      expect(branchDisclosure("speech")).toHaveAttribute("aria-expanded", "true");
+      expect(() => stepButton("record")).toThrow();
+      // Document disclosure preferences survive the branch view controls.
+      expect(docsDisclosure("post")).toHaveAttribute("aria-expanded", "true");
+      expect(screen.getAllByTestId("tree-document")).toHaveLength(2);
+
+      expect(callCounts()).toEqual(before);
+      expect(setItem).not.toHaveBeenCalled();
+
+      // Result presentation: only the explicit mode choice writes the local
+      // preference; expanding/collapsing By document headers does not.
+      const segmented = screen.getByRole("group", { name: "Result view" });
+      fireEvent.click(within(segmented).getByRole("button", { name: "By document" }));
+      expect(setItem).toHaveBeenCalledTimes(1);
+      expect(setItem).toHaveBeenLastCalledWith("cluedocs.results.view.v1", "by-document");
+      const headers = () => screen.getAllByTestId("result-document");
+      expect(headers()).toHaveLength(2);
+      expect(headers()[0]).toHaveAttribute("aria-expanded", "true");
+      fireEvent.click(headers()[0]);
+      expect(headers()[0]).toHaveAttribute("aria-expanded", "false");
+      expect(setItem).toHaveBeenCalledTimes(1);
+      fireEvent.click(headers()[0]);
+      expect(headers()[0]).toHaveAttribute("aria-expanded", "true");
+      expect(setItem).toHaveBeenCalledTimes(1);
+      fireEvent.click(within(segmented).getByRole("button", { name: "Grouped excerpts" }));
+      expect(setItem).toHaveBeenCalledTimes(2);
+      expect(setItem).toHaveBeenLastCalledWith("cluedocs.results.view.v1", "grouped");
+      expect(screen.getByTestId("result-excerpt")).toBeInTheDocument();
+
+      // No search, stage-view, activation, bootstrap, indexing or saved-search
+      // write was issued by any disclosure or presentation interaction.
+      expect(callCounts()).toEqual(before);
+      expect(mocks.getBlockPreview).not.toHaveBeenCalled();
+      expect(screen.getAllByTestId("result-excerpt")).toHaveLength(1);
+    } finally {
+      setItem.mockRestore();
+      for (const [name, descriptor] of [
+        ["clientHeight", clientHeight],
+        ["clientWidth", clientWidth],
+        ["offsetHeight", offsetHeight],
+      ] as const) {
+        if (descriptor) Object.defineProperty(HTMLElement.prototype, name, descriptor);
+        else delete (HTMLElement.prototype as unknown as Record<string, unknown>)[name];
+      }
+      if (scrollIntoView) HTMLElement.prototype.scrollIntoView = scrollIntoView;
+      else delete (HTMLElement.prototype as unknown as Record<string, unknown>).scrollIntoView;
+      window.localStorage.clear();
+    }
+  });
+
+  it("restores independent tree disclosure state when switching investigations A→B→A with no extra API calls", async () => {
+    clearSessionTreeViewStores();
+    const record = (
+      id: string,
+      investigationId: string,
+      position: number,
+      query: string,
+      parentStageId: string | null,
+    ) => ({
+      id,
+      investigationId,
+      position,
+      query,
+      mode: "exact" as const,
+      matchCase: false,
+      scopeKind: parentStageId ? ("documents" as const) : ("library" as const),
+      parentStageId,
+      scopePreviousStageId: parentStageId,
+      scopeDocumentCount: parentStageId ? 2 : 9,
+      timestamp: "2026-12-27T00:00:00.000Z",
+      matchedDocumentCount: 0,
+      matchedLocationCount: 0,
+      totalOccurrences: 0,
+      removedDocumentCount: 0,
+      formatBreakdown: [],
+      libraryIndexRevision: 1,
+    });
+    const stageResultFor = (
+      stageId: string,
+      investigationId: string,
+      query: string,
+    ): StageResult => ({
+      stageId,
+      investigationId,
+      query,
+      mode: "exact",
+      matchCase: false,
+      scopeKind: "library",
+      scopeDocumentCount: 9,
+      matchedDocumentCount: 0,
+      matchedLocationCount: 0,
+      totalOccurrences: 0,
+      removedDocumentCount: 9,
+      formatBreakdown: [],
+      groups: [],
+    });
+    const invA: InvestigationDetail = {
+      id: "inv-tree-a",
+      libraryId: "lib-1",
+      libraryName: "First Research",
+      ownerKind: "library",
+      name: "Alpha tree",
+      stages: [
+        record("stage-a1", "inv-tree-a", 1, "alpha one", null),
+        record("stage-a2", "inv-tree-a", 2, "alpha two", "stage-a1"),
+        record("stage-a3", "inv-tree-a", 3, "alpha three", "stage-a2"),
+      ],
+      activeStageId: "stage-a2",
+      undoAvailable: false,
+      refreshNote: null,
+      createdAt: "2026-12-27T00:00:00.000Z",
+      updatedAt: "2026-12-27T00:00:00.000Z",
+    };
+    const invB: InvestigationDetail = {
+      id: "inv-tree-b",
+      libraryId: "lib-1",
+      libraryName: "First Research",
+      ownerKind: "library",
+      name: "Beta tree",
+      stages: [
+        record("stage-b1", "inv-tree-b", 1, "beta one", null),
+        record("stage-b2", "inv-tree-b", 2, "beta two", "stage-b1"),
+        record("stage-b3", "inv-tree-b", 3, "beta three", "stage-b2"),
+      ],
+      activeStageId: "stage-b1",
+      undoAvailable: false,
+      refreshNote: null,
+      createdAt: "2026-12-27T00:00:00.000Z",
+      updatedAt: "2026-12-27T00:00:00.000Z",
+    };
+    const results: Record<string, StageResult> = {
+      "stage-a2": stageResultFor("stage-a2", "inv-tree-a", "alpha two"),
+      "stage-b1": stageResultFor("stage-b1", "inv-tree-b", "beta one"),
+    };
+    const summaryA = {
+      id: invA.id,
+      libraryId: invA.libraryId,
+      libraryName: invA.libraryName,
+      ownerKind: "library" as const,
+      name: invA.name,
+      searchCount: invA.stages.length,
+      createdAt: invA.createdAt,
+      updatedAt: invA.updatedAt,
+    };
+    const summaryB = {
+      id: invB.id,
+      libraryId: invB.libraryId,
+      libraryName: invB.libraryName,
+      ownerKind: "library" as const,
+      name: invB.name,
+      searchCount: invB.stages.length,
+      createdAt: invB.createdAt,
+      updatedAt: invB.updatedAt,
+    };
+    let activeId: "inv-tree-a" | "inv-tree-b" = "inv-tree-a";
+    mocks.bootstrap.mockImplementation(async () => ({
+      ...emptyBootstrap(),
+      libraries: [{ ...library, coverage }],
+      activeScope: { kind: "library", library_id: "lib-1" },
+      investigations: [summaryA, summaryB],
+      activeLibrary: { ...libraryDetail, coverage },
+      activeInvestigation: activeId === "inv-tree-a" ? invA : invB,
+    }));
+    vi.mocked(api.openInvestigation).mockImplementation(async (id: string) => {
+      activeId = id === "inv-tree-b" ? "inv-tree-b" : "inv-tree-a";
+      return activeId === "inv-tree-a" ? invA : invB;
+    });
+    mocks.getStageView.mockImplementation(async (stageId: string) => ({
+      investigation: stageId.startsWith("stage-a") ? invA : invB,
+      stageResult: results[stageId],
+      notice: null,
+    }));
+
+    render(<App />);
+    await screen.findByRole("navigation", { name: "Search tree" });
+    // The tree pane can be replaced when the investigation changes, so always
+    // query the live DOM rather than holding an earlier element reference.
+    const treeRoot = () => screen.getByRole("navigation", { name: "Search tree" });
+    const stepButton = (query: string): HTMLButtonElement | undefined =>
+      Array.from(
+        treeRoot().querySelectorAll<HTMLButtonElement>('[data-testid="tree-step"]'),
+      ).find((candidate) => candidate.querySelector(".tree-query")?.textContent === query);
+    const branchDisclosure = (button: HTMLButtonElement): HTMLButtonElement => {
+      const disclosure = button
+        .closest(".tree-row")
+        ?.querySelector<HTMLButtonElement>(".tree-branch-disclosure");
+      if (!disclosure) throw new Error("Branch disclosure not found");
+      return disclosure;
+    };
+    const apiMock = api as unknown as Record<string, ReturnType<typeof vi.fn>>;
+    const callCounts = () =>
+      Object.fromEntries(
+        Object.entries(apiMock).map(([name, fn]) => [name, fn.mock.calls.length]),
+      );
+
+    // First open of A: active row and its ancestors are revealed; A's own child
+    // branch is closed.
+    await waitFor(() => expect(stepButton("alpha two")).toBeDefined());
+    expect(stepButton("alpha two")).toHaveAttribute("aria-current", "true");
+    expect(branchDisclosure(stepButton("alpha two")!)).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+    expect(stepButton("alpha three")).toBeUndefined();
+
+    // Disclosure is view-only: no API call of any kind.
+    const beforeToggle = callCounts();
+    fireEvent.click(branchDisclosure(stepButton("alpha two")!));
+    expect(stepButton("alpha three")).toBeDefined();
+    expect(branchDisclosure(stepButton("alpha two")!)).toHaveAttribute("aria-expanded", "true");
+    expect(stepButton("alpha two")).toHaveAttribute("aria-current", "true");
+    expect(callCounts()).toEqual(beforeToggle);
+
+    const sidebar = screen.getByRole("complementary", { name: "ClueDocs navigation" });
+
+    // Switch to B: its tree starts from its own first-open state. A's open
+    // branch is not inherited.
+    fireEvent.click(within(sidebar).getByRole("button", { name: /^Beta tree/ }));
+    await waitFor(() => expect(stepButton("beta one")).toBeDefined());
+    expect(stepButton("alpha two")).toBeUndefined();
+    expect(stepButton("beta two")).toBeUndefined();
+    const afterSwitchToB = callCounts();
+    expect(afterSwitchToB.openInvestigation).toBe(1);
+    expect(afterSwitchToB.bootstrap).toBe(2);
+    expect(afterSwitchToB.getStageView).toBe(2);
+    expect(afterSwitchToB.activateLibrary).toBe(0);
+    expect(afterSwitchToB.setActiveStage).toBe(0);
+    expect(afterSwitchToB.runSearch).toBe(0);
+
+    // Open a branch in B; toggling adds no API calls.
+    fireEvent.click(branchDisclosure(stepButton("beta one")!));
+    expect(stepButton("beta two")).toBeDefined();
+    expect(stepButton("beta three")).toBeUndefined();
+    expect(callCounts()).toEqual(afterSwitchToB);
+
+    // Back to A: exactly the disclosure left behind is restored, without any
+    // call beyond the explicit open (one bootstrap + one stage view).
+    fireEvent.click(within(sidebar).getByRole("button", { name: /^Alpha tree/ }));
+    await waitFor(() => expect(stepButton("alpha two")).toBeDefined());
+    expect(stepButton("beta one")).toBeUndefined();
+    expect(stepButton("alpha two")).toHaveAttribute("aria-current", "true");
+    expect(branchDisclosure(stepButton("alpha two")!)).toHaveAttribute("aria-expanded", "true");
+    expect(stepButton("alpha three")).toBeDefined();
+    const afterBackToA = callCounts();
+    expect(afterBackToA.openInvestigation).toBe(2);
+    expect(afterBackToA.bootstrap).toBe(3);
+    expect(afterBackToA.getStageView).toBe(3);
+
+    // A's own disclosure still toggles without any API work; B's state is untouched.
+    fireEvent.click(branchDisclosure(stepButton("alpha two")!));
+    expect(stepButton("alpha three")).toBeUndefined();
+    fireEvent.click(branchDisclosure(stepButton("alpha two")!));
+    expect(stepButton("alpha three")).toBeDefined();
+    expect(callCounts()).toEqual(afterBackToA);
+
+    // Back to B: B's own open branch survived A's turn.
+    fireEvent.click(within(sidebar).getByRole("button", { name: /^Beta tree/ }));
+    await waitFor(() => expect(stepButton("beta one")).toBeDefined());
+    expect(stepButton("beta two")).toBeDefined();
+    expect(stepButton("alpha two")).toBeUndefined();
+    const finalCounts = callCounts();
+    expect(finalCounts.openInvestigation).toBe(3);
+    expect(finalCounts.bootstrap).toBe(4);
+    expect(finalCounts.getStageView).toBe(4);
+    expect(finalCounts.setActiveStage).toBe(0);
+    expect(finalCounts.runSearch).toBe(0);
+    expect(finalCounts.newInvestigationDraft).toBe(0);
   });
 });

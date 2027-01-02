@@ -2,13 +2,18 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use chrono::{SecondsFormat, Utc};
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::{ClueDocsError, Result};
 use crate::model::*;
-use crate::pathing::modified_iso;
+use crate::pathing::{modified_iso, physical_file_key_for_path};
+use crate::scope;
+
+/// Current database schema version. Version 3 introduced owned/combined
+/// investigation ownership, stage scope snapshots, and physical file keys.
+pub const SCHEMA_VERSION: i64 = 3;
 
 pub fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
@@ -51,6 +56,9 @@ impl Db {
 
 fn migrate(conn: &Connection) -> Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version > SCHEMA_VERSION {
+        return Err(unsupported_schema_error());
+    }
     if version < 1 {
         conn.execute_batch(
             r#"
@@ -193,6 +201,206 @@ fn migrate(conn: &Connection) -> Result<()> {
             "#,
         )?;
     }
+    // Re-read the version after the earlier blocks: a fresh install has just
+    // moved 0 -> 1 -> 2 and now needs the v3 ownership rebuild, while an
+    // already-current database must not run it again.
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version > SCHEMA_VERSION {
+        return Err(unsupported_schema_error());
+    }
+    if version < SCHEMA_VERSION {
+        migrate_v3(conn)?;
+    }
+    Ok(())
+}
+
+fn unsupported_schema_error() -> ClueDocsError {
+    ClueDocsError::message(
+        "The saved workspace uses a newer database format than this version of ClueDocs supports. Update ClueDocs and try again.",
+    )
+}
+
+fn integrity_error() -> ClueDocsError {
+    ClueDocsError::message(
+        "The schema upgrade was rolled back because the saved data failed its integrity check.",
+    )
+}
+
+const INVESTIGATIONS_V3_TABLE: &str = r#"
+CREATE TABLE investigations_v3 (
+    id TEXT PRIMARY KEY,
+    library_id TEXT REFERENCES libraries(id) ON DELETE CASCADE,
+    owner_kind TEXT NOT NULL
+        CHECK (owner_kind IN ('library', 'all_libraries')),
+    name TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    refresh_note TEXT,
+    active_stage_id TEXT,
+    CONSTRAINT investigations_owner_check CHECK (
+        (owner_kind = 'library' AND library_id IS NOT NULL)
+        OR (owner_kind = 'all_libraries' AND library_id IS NULL)
+    )
+);
+"#;
+
+/// v2 -> v3. Rebuilds the `investigations` parent table that `stages` and
+/// `undo_stack` reference, adds the stage scope-snapshot columns, and adds the
+/// physical document key. No extraction, reindex, revision bump, or timestamp
+/// write happens here; the only data backfill is the new snapshot/key columns.
+fn migrate_v3(conn: &Connection) -> Result<()> {
+    // Must be outside a transaction: PRAGMA foreign_keys is a no-op inside one.
+    conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+
+    let result = migrate_v3_in(conn);
+
+    // Always restore the connection setting, including after an error/rollback.
+    let restored = conn.execute_batch("PRAGMA foreign_keys = ON;");
+    result?;
+    restored?;
+
+    // Defensive read-only check after commit with enforcement back on.
+    let violations: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_foreign_key_check",
+        [],
+        |row| row.get(0),
+    )?;
+    if violations != 0 {
+        return Err(integrity_error());
+    }
+    Ok(())
+}
+
+fn migrate_v3_in(conn: &Connection) -> Result<()> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+
+    tx.execute_batch(INVESTIGATIONS_V3_TABLE)?;
+    tx.execute_batch(
+        r#"
+        INSERT INTO investigations_v3
+            (id, library_id, owner_kind, name, created_at, updated_at,
+             refresh_note, active_stage_id)
+        SELECT id, library_id, 'library', name, created_at, updated_at,
+               refresh_note, active_stage_id
+        FROM investigations;
+
+        DROP TABLE investigations;
+        ALTER TABLE investigations_v3 RENAME TO investigations;
+
+        CREATE INDEX idx_investigations_library
+            ON investigations(library_id, updated_at DESC, id DESC);
+        CREATE INDEX idx_investigations_owner
+            ON investigations(owner_kind, library_id, updated_at DESC, id DESC);
+
+        ALTER TABLE stages ADD COLUMN scope_member_ids_json TEXT NOT NULL DEFAULT '[]';
+        ALTER TABLE stages ADD COLUMN scope_member_revisions_json TEXT NOT NULL DEFAULT '[]';
+        ALTER TABLE stages ADD COLUMN scope_document_state_digest TEXT NOT NULL DEFAULT '';
+
+        ALTER TABLE documents ADD COLUMN physical_file_key TEXT;
+        CREATE INDEX idx_documents_physical_key
+            ON documents(physical_file_key)
+            WHERE physical_file_key IS NOT NULL;
+        "#,
+    )?;
+
+    backfill_stage_member_vectors(&tx)?;
+    // Metadata only. Never reads file content; failures leave NULL.
+    backfill_document_physical_keys(&tx)?;
+    // Recompute digests over the migrated rows, including new physical keys.
+    backfill_matching_stage_digests(&tx)?;
+
+    // foreign_key_check reports rows; it does not raise an error by itself.
+    let violations: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM pragma_foreign_key_check",
+        [],
+        |row| row.get(0),
+    )?;
+    if violations != 0 {
+        return Err(integrity_error());
+    }
+
+    tx.execute_batch("PRAGMA user_version = 3;")?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn backfill_stage_member_vectors(tx: &Transaction<'_>) -> Result<()> {
+    // Every migrated investigation is single-library, so each historical stage
+    // has exactly one member: its owner library, at the saved stage revision.
+    tx.execute(
+        "UPDATE stages
+         SET scope_member_ids_json = json_array(
+                 (SELECT i.library_id FROM investigations i WHERE i.id = stages.investigation_id)
+             ),
+             scope_member_revisions_json = json_array(library_index_revision)",
+        [],
+    )?;
+    Ok(())
+}
+
+fn backfill_document_physical_keys(tx: &Transaction<'_>) -> Result<()> {
+    let rows: Vec<(String, String)> = {
+        let mut statement = tx.prepare("SELECT id, path FROM documents ORDER BY id")?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (id, path) in rows {
+        // Any metadata/attribute failure means "identity unknown" (NULL); it
+        // must never make an otherwise valid index unopenable.
+        if let Some(key) = physical_file_key_for_path(Path::new(&path)) {
+            tx.execute(
+                "UPDATE documents SET physical_file_key = ?1 WHERE id = ?2",
+                params![key, id],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn backfill_matching_stage_digests(tx: &Transaction<'_>) -> Result<()> {
+    let investigations: Vec<(String, String)> = {
+        let mut statement = tx.prepare(
+            "SELECT id, library_id FROM investigations WHERE library_id IS NOT NULL ORDER BY id",
+        )?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (investigation_id, library_id) in investigations {
+        let revision: Option<i64> = tx
+            .query_row(
+                "SELECT index_revision FROM libraries WHERE id = ?1",
+                [&library_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(revision) = revision else {
+            continue;
+        };
+        let stages: Vec<(String, i64)> = {
+            let mut statement = tx.prepare(
+                "SELECT id, library_index_revision FROM stages
+                 WHERE investigation_id = ?1 ORDER BY id",
+            )?;
+            let rows = statement
+                .query_map([&investigation_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        if !stages.iter().any(|(_, saved)| *saved == revision) {
+            continue;
+        }
+        // Only stages whose saved revision matches the current owner revision
+        // get a digest. A historical mismatch stays empty and visibly
+        // non-matching so a later combined read cannot trust it.
+        let digest = scope::document_state_digest(tx, std::slice::from_ref(&library_id))?;
+        for (stage_id, saved_revision) in stages {
+            if saved_revision == revision {
+                tx.execute(
+                    "UPDATE stages SET scope_document_state_digest = ?1 WHERE id = ?2",
+                    params![digest, stage_id],
+                )?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -218,6 +426,39 @@ pub fn setting_delete(conn: &Connection, key: &str) -> Result<()> {
     Ok(())
 }
 
+pub const SETTING_LAST_ACTIVE_LIBRARY_ID: &str = "last_active_library_id";
+pub const SETTING_LAST_ACTIVE_INVESTIGATION_ID: &str = "last_active_investigation_id";
+pub const SETTING_LAST_ACTIVE_SCOPE_KIND: &str = "last_active_scope_kind";
+pub const SCOPE_KIND_EMPTY: &str = "empty";
+pub const SCOPE_KIND_LIBRARY: &str = "library";
+pub const SCOPE_KIND_ALL_LIBRARIES: &str = "all_libraries";
+
+pub fn active_scope_kind(conn: &Connection) -> Result<Option<String>> {
+    setting_get(conn, SETTING_LAST_ACTIVE_SCOPE_KIND)
+}
+
+/// Write the explicit home-scope kind and the library pointer mirror.
+/// `last_active_scope_kind` is authoritative; the library pointer is deleted
+/// for All-libraries and empty scopes. The active-investigation pointer is
+/// managed separately by its callers.
+pub fn write_active_scope(conn: &Connection, scope: &ActiveScope) -> Result<()> {
+    match scope {
+        ActiveScope::Empty => {
+            setting_set(conn, SETTING_LAST_ACTIVE_SCOPE_KIND, SCOPE_KIND_EMPTY)?;
+            setting_delete(conn, SETTING_LAST_ACTIVE_LIBRARY_ID)?;
+        }
+        ActiveScope::Library { library_id } => {
+            setting_set(conn, SETTING_LAST_ACTIVE_SCOPE_KIND, SCOPE_KIND_LIBRARY)?;
+            setting_set(conn, SETTING_LAST_ACTIVE_LIBRARY_ID, library_id)?;
+        }
+        ActiveScope::AllLibraries => {
+            setting_set(conn, SETTING_LAST_ACTIVE_SCOPE_KIND, SCOPE_KIND_ALL_LIBRARIES)?;
+            setting_delete(conn, SETTING_LAST_ACTIVE_LIBRARY_ID)?;
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct StageRow {
     pub id: String,
@@ -238,6 +479,12 @@ pub struct StageRow {
     pub removed_document_count: u32,
     pub format_breakdown: Vec<FormatCount>,
     pub library_index_revision: i64,
+    /// JSON array of sorted member library IDs at the snapshot.
+    pub scope_member_ids_json: String,
+    /// JSON array of the matching library index revisions, parallel to the IDs.
+    pub scope_member_revisions_json: String,
+    /// SHA-256 hex digest of the member document state at the snapshot.
+    pub scope_document_state_digest: String,
 }
 
 impl StageRow {
@@ -285,6 +532,12 @@ pub struct StageUndoSnapshot {
     pub removed_document_count: u32,
     pub format_breakdown_json: String,
     pub library_index_revision: i64,
+    #[serde(default)]
+    pub scope_member_ids_json: String,
+    #[serde(default)]
+    pub scope_member_revisions_json: String,
+    #[serde(default)]
+    pub scope_document_state_digest: String,
 }
 
 fn stage_row_from_db(row: &rusqlite::Row<'_>) -> rusqlite::Result<StageRow> {
@@ -312,13 +565,17 @@ fn stage_row_from_db(row: &rusqlite::Row<'_>) -> rusqlite::Result<StageRow> {
         removed_document_count: row.get(16)?,
         format_breakdown: serde_json::from_str(&breakdown_json).unwrap_or_default(),
         library_index_revision: row.get(17)?,
+        scope_member_ids_json: row.get(18)?,
+        scope_member_revisions_json: row.get(19)?,
+        scope_document_state_digest: row.get(20)?,
     })
 }
 
 const STAGE_COLUMNS: &str = "id, investigation_id, position, query, mode, scope_kind, \
     scope_document_ids_json, match_case, scope_previous_stage_id, matched_document_ids_json, \
     scope_document_count, timestamp, matched_document_count, matched_location_count, \
-    format_breakdown_json, total_occurrences, removed_document_count, library_index_revision";
+    format_breakdown_json, total_occurrences, removed_document_count, library_index_revision, \
+    scope_member_ids_json, scope_member_revisions_json, scope_document_state_digest";
 
 pub fn list_stages(conn: &Connection, investigation_id: &str) -> Result<Vec<StageRow>> {
     let mut statement = conn.prepare(&format!(
@@ -347,8 +604,10 @@ pub fn insert_stage(conn: &Connection, stage: &StageRow) -> Result<()> {
             scope_previous_stage_id, scope_document_ids_json, scope_document_count,
             timestamp, matched_document_ids_json, matched_document_count,
             matched_location_count, total_occurrences, removed_document_count,
-            format_breakdown_json, library_index_revision
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+            format_breakdown_json, library_index_revision,
+            scope_member_ids_json, scope_member_revisions_json, scope_document_state_digest
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
+                   ?19, ?20, ?21)",
         params![
             stage.id,
             stage.investigation_id,
@@ -368,6 +627,9 @@ pub fn insert_stage(conn: &Connection, stage: &StageRow) -> Result<()> {
             stage.removed_document_count,
             serde_json::to_string(&stage.format_breakdown)?,
             stage.library_index_revision,
+            stage.scope_member_ids_json,
+            stage.scope_member_revisions_json,
+            stage.scope_document_state_digest,
         ],
     )?;
     Ok(())
@@ -393,6 +655,9 @@ fn snapshot_to_row(snapshot: &StageUndoSnapshot) -> Result<StageRow> {
         removed_document_count: snapshot.removed_document_count,
         format_breakdown: serde_json::from_str(&snapshot.format_breakdown_json)?,
         library_index_revision: snapshot.library_index_revision,
+        scope_member_ids_json: snapshot.scope_member_ids_json.clone(),
+        scope_member_revisions_json: snapshot.scope_member_revisions_json.clone(),
+        scope_document_state_digest: snapshot.scope_document_state_digest.clone(),
     })
 }
 
@@ -416,6 +681,9 @@ fn row_to_snapshot(stage: &StageRow) -> Result<StageUndoSnapshot> {
         removed_document_count: stage.removed_document_count,
         format_breakdown_json: serde_json::to_string(&stage.format_breakdown)?,
         library_index_revision: stage.library_index_revision,
+        scope_member_ids_json: stage.scope_member_ids_json.clone(),
+        scope_member_revisions_json: stage.scope_member_revisions_json.clone(),
+        scope_document_state_digest: stage.scope_document_state_digest.clone(),
     })
 }
 
@@ -469,7 +737,56 @@ pub fn pop_undo_snapshot(
             "There's no earlier search edit to undo in this saved search.",
         ));
     };
-    let snapshots: Vec<StageUndoSnapshot> = serde_json::from_str(&json)?;
+    let mut snapshots: Vec<StageUndoSnapshot> = serde_json::from_str(&json)?;
+    // Old JSON predates the snapshot fields. Normalize only in memory at
+    // restore time; the stored undo rows are never rewritten by migration.
+    let owner: Option<(String, Option<String>)> = tx
+        .query_row(
+            "SELECT owner_kind, library_id FROM investigations WHERE id = ?1",
+            [investigation_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let (owner_kind, owner_library_id) = match owner {
+        Some((kind, library_id)) => (OwnerKind::from_db(&kind), library_id),
+        None => (OwnerKind::Library, None),
+    };
+    let (current_revision, current_digest) = if owner_kind == OwnerKind::Library {
+        if let Some(library_id) = owner_library_id.as_deref() {
+            let revision: Option<i64> = tx
+                .query_row(
+                    "SELECT index_revision FROM libraries WHERE id = ?1",
+                    [library_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let needs_digest = revision.is_some()
+                && snapshots.iter().any(|snapshot| {
+                    snapshot_has_no_snapshot_fields(snapshot)
+                        && Some(snapshot.library_index_revision) == revision
+                });
+            let digest = if needs_digest {
+                let members = vec![library_id.to_string()];
+                Some(scope::document_state_digest(&tx, &members)?)
+            } else {
+                None
+            };
+            (revision, digest)
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
+    for snapshot in &mut snapshots {
+        normalize_undo_snapshot_fields(
+            snapshot,
+            owner_kind,
+            owner_library_id.as_deref(),
+            current_revision,
+            current_digest.as_deref(),
+        );
+    }
     let rows: Vec<StageRow> = snapshots
         .iter()
         .map(snapshot_to_row)
@@ -487,17 +804,74 @@ pub fn pop_undo_snapshot(
     Ok(rows)
 }
 
+fn snapshot_has_no_snapshot_fields(snapshot: &StageUndoSnapshot) -> bool {
+    snapshot.scope_member_ids_json.is_empty()
+        && snapshot.scope_member_revisions_json.is_empty()
+        && snapshot.scope_document_state_digest.is_empty()
+}
+
+/// Fill the snapshot columns of a legacy undo snapshot that predates them.
+/// Only a single-library owner is ever filled, and only from the restored
+/// investigation's stored owner; a combined owner is never inferred from
+/// missing fields. The digest is filled only when the current owner revision
+/// equals the snapshot's saved revision, so a stale restore stays visibly
+/// non-matching and goes through normal revalidation.
+pub fn normalize_undo_snapshot_fields(
+    snapshot: &mut StageUndoSnapshot,
+    owner_kind: OwnerKind,
+    owner_library_id: Option<&str>,
+    current_revision: Option<i64>,
+    current_digest: Option<&str>,
+) {
+    if !snapshot_has_no_snapshot_fields(snapshot) {
+        return;
+    }
+    if owner_kind != OwnerKind::Library {
+        return;
+    }
+    let Some(library_id) = owner_library_id.filter(|id| !id.is_empty()) else {
+        return;
+    };
+    snapshot.scope_member_ids_json =
+        serde_json::to_string(&vec![library_id.to_string()]).unwrap_or_default();
+    snapshot.scope_member_revisions_json =
+        serde_json::to_string(&vec![snapshot.library_index_revision]).unwrap_or_default();
+    if current_revision == Some(snapshot.library_index_revision) {
+        if let Some(digest) = current_digest {
+            snapshot.scope_document_state_digest = digest.to_string();
+        }
+    }
+}
+
 pub fn clear_undo_history(conn: &Connection) -> Result<()> {
     conn.execute("DELETE FROM undo_stack", [])?;
     Ok(())
 }
 
+/// Clear undo for the library's own single-library investigations and for
+/// every combined investigation, because every current library is part of
+/// every All-libraries scope. Single investigations in other libraries are
+/// untouched.
 pub fn clear_undo_for_library(conn: &Connection, library_id: &str) -> Result<()> {
     conn.execute(
         "DELETE FROM undo_stack WHERE investigation_id IN (
-             SELECT id FROM investigations WHERE library_id = ?1
+             SELECT id FROM investigations
+             WHERE (owner_kind = 'library' AND library_id = ?1)
+                OR owner_kind = 'all_libraries'
          )",
         [library_id],
+    )?;
+    Ok(())
+}
+
+/// Clear undo for every combined investigation. Used when membership changes
+/// (a library is created or removed) and every combined scope is affected.
+pub fn clear_undo_for_combined(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "DELETE FROM undo_stack WHERE investigation_id IN (
+             SELECT id FROM investigations WHERE owner_kind = 'all_libraries'
+         )",
+        [],
     )?;
     Ok(())
 }
@@ -531,13 +905,15 @@ pub fn clear_stages(conn: &mut Connection, investigation_id: &str) -> Result<()>
 pub fn insert_investigation(
     conn: &Connection,
     id: &str,
-    library_id: &str,
+    owner_kind: OwnerKind,
+    library_id: Option<&str>,
     name: &str,
     timestamp: &str,
 ) -> Result<()> {
     conn.execute(
-        "INSERT INTO investigations(id, library_id, name, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)",
-        params![id, library_id, name, timestamp],
+        "INSERT INTO investigations(id, library_id, owner_kind, name, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+        params![id, library_id, owner_kind.as_str(), name, timestamp],
     )?;
     Ok(())
 }
@@ -558,37 +934,91 @@ pub fn delete_investigation(conn: &Connection, id: &str) -> Result<()> {
     Ok(())
 }
 
+fn summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<InvestigationSummary> {
+    let owner_kind: String = row.get(2)?;
+    Ok(InvestigationSummary {
+        id: row.get(0)?,
+        library_id: row.get(1)?,
+        owner_kind: OwnerKind::from_db(&owner_kind),
+        library_name: row.get(3)?,
+        name: row.get(4)?,
+        search_count: row.get(5)?,
+        created_at: row.get(6)?,
+        updated_at: row.get(7)?,
+    })
+}
+
+const SUMMARY_SELECT: &str = "SELECT i.id, i.library_id, i.owner_kind,
+        CASE WHEN i.owner_kind = 'all_libraries' THEN 'All libraries'
+             ELSE COALESCE(l.name, 'Deleted library') END,
+        i.name,
+        (SELECT COUNT(*) FROM stages s WHERE s.investigation_id = i.id),
+        i.created_at, i.updated_at
+     FROM investigations i
+     LEFT JOIN libraries l ON l.id = i.library_id";
+
 pub fn list_investigation_summaries(conn: &Connection) -> Result<Vec<InvestigationSummary>> {
-    let mut statement = conn.prepare(
-        "SELECT i.id, i.library_id, COALESCE(l.name, 'Deleted library'), i.name,
-                (SELECT COUNT(*) FROM stages s WHERE s.investigation_id = i.id),
-                i.created_at, i.updated_at
-         FROM investigations i
-         LEFT JOIN libraries l ON l.id = i.library_id
+    // Combined summaries are dormant while fewer than two real libraries
+    // exist; their rows stay intact and become visible again when membership
+    // is restored.
+    let library_count: i64 = conn.query_row("SELECT COUNT(*) FROM libraries", [], |row| row.get(0))?;
+    let mut statement = conn.prepare(&format!(
+        "{SUMMARY_SELECT}
          WHERE EXISTS (SELECT 1 FROM stages s WHERE s.investigation_id = i.id)
-         ORDER BY i.updated_at DESC, i.id DESC",
-    )?;
+           AND (i.owner_kind = 'library' OR ?1 >= 2)
+         ORDER BY i.updated_at DESC, i.id DESC"
+    ))?;
     let rows = statement
-        .query_map([], |row| {
-            Ok(InvestigationSummary {
-                id: row.get(0)?,
-                library_id: row.get(1)?,
-                library_name: row.get(2)?,
-                name: row.get(3)?,
-                search_count: row.get(4)?,
-                created_at: row.get(5)?,
-                updated_at: row.get(6)?,
-            })
-        })?
+        .query_map([library_count], summary_from_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
 }
 
-pub fn investigation_library_id(conn: &Connection, id: &str) -> Result<String> {
+/// Every summary of one owner, including dormant combined rows. Used for
+/// sibling selection when deleting an active saved search.
+pub fn list_investigation_summaries_for_owner(
+    conn: &Connection,
+    owner_kind: OwnerKind,
+    library_id: Option<&str>,
+) -> Result<Vec<InvestigationSummary>> {
+    let rows = match owner_kind {
+        OwnerKind::Library => {
+            let mut statement = conn.prepare(&format!(
+                "{SUMMARY_SELECT}
+                 WHERE EXISTS (SELECT 1 FROM stages s WHERE s.investigation_id = i.id)
+                   AND i.owner_kind = 'library' AND i.library_id = ?1
+                 ORDER BY i.updated_at DESC, i.id DESC"
+            ))?;
+            let rows = statement
+                .query_map([library_id.unwrap_or_default()], summary_from_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        }
+        OwnerKind::AllLibraries => {
+            let mut statement = conn.prepare(&format!(
+                "{SUMMARY_SELECT}
+                 WHERE EXISTS (SELECT 1 FROM stages s WHERE s.investigation_id = i.id)
+                   AND i.owner_kind = 'all_libraries'
+                 ORDER BY i.updated_at DESC, i.id DESC"
+            ))?;
+            let rows = statement
+                .query_map([], summary_from_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        }
+    };
+    Ok(rows)
+}
+
+/// The stored owner of an investigation. Never inferred from active state.
+pub fn investigation_owner(conn: &Connection, id: &str) -> Result<(OwnerKind, Option<String>)> {
     conn.query_row(
-        "SELECT library_id FROM investigations WHERE id = ?1",
+        "SELECT owner_kind, library_id FROM investigations WHERE id = ?1",
         [id],
-        |row| row.get(0),
+        |row| {
+            let owner_kind: String = row.get(0)?;
+            Ok((OwnerKind::from_db(&owner_kind), row.get(1)?))
+        },
     )
     .optional()?
     .ok_or(ClueDocsError::NotFound)
@@ -605,21 +1035,24 @@ pub fn investigation_name(conn: &Connection, id: &str) -> Result<String> {
 pub fn get_investigation_detail(conn: &Connection, id: &str) -> Result<InvestigationDetail> {
     let row = conn
         .query_row(
-            "SELECT i.id, i.library_id, COALESCE(l.name, 'Deleted library'), i.name,
-                    i.created_at, i.updated_at, i.refresh_note, i.active_stage_id
+            "SELECT i.id, i.library_id, i.owner_kind,
+                    CASE WHEN i.owner_kind = 'all_libraries' THEN 'All libraries'
+                         ELSE COALESCE(l.name, 'Deleted library') END,
+                    i.name, i.created_at, i.updated_at, i.refresh_note, i.active_stage_id
              FROM investigations i LEFT JOIN libraries l ON l.id = i.library_id
              WHERE i.id = ?1",
             [id],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
                     row.get::<_, String>(4)?,
                     row.get::<_, String>(5)?,
-                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, String>(6)?,
                     row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Option<String>>(8)?,
                 ))
             },
         )
@@ -628,19 +1061,20 @@ pub fn get_investigation_detail(conn: &Connection, id: &str) -> Result<Investiga
     let stages = list_stages(conn, id)?;
     let records: Vec<StageRecord> = stages.iter().map(StageRow::record).collect();
     let active_stage_id = row
-        .7
+        .8
         .filter(|active| records.iter().any(|stage| &stage.id == active));
     Ok(InvestigationDetail {
         id: row.0,
         library_id: row.1,
-        library_name: row.2,
-        name: row.3,
+        owner_kind: OwnerKind::from_db(&row.2),
+        library_name: row.3,
+        name: row.4,
         stages: records,
         active_stage_id,
         undo_available: undo_available(conn, id)?,
-        refresh_note: row.6,
-        created_at: row.4,
-        updated_at: row.5,
+        refresh_note: row.7,
+        created_at: row.5,
+        updated_at: row.6,
     })
 }
 
@@ -691,6 +1125,9 @@ pub struct DocumentDbRow {
     pub indexed_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    /// Stable local file identity (`winvol1:`/`unix1:` namespaced), or None
+    /// when the platform could not supply one. Never a content hash.
+    pub physical_file_key: Option<String>,
 }
 
 impl DocumentDbRow {
@@ -718,9 +1155,9 @@ impl DocumentDbRow {
     }
 }
 
-const DOC_COLUMNS: &str = "id, library_id, source_id, path, path_key, relative_path, display_name, \
+pub(crate) const DOC_COLUMNS: &str = "id, library_id, source_id, path, path_key, relative_path, display_name, \
     format, extension, size_bytes, modified_ns, status, status_detail, page_count, block_count, \
-    text_chars, extractor_version, extracted_at, indexed_at, created_at, updated_at";
+    text_chars, extractor_version, extracted_at, indexed_at, created_at, updated_at, physical_file_key";
 
 fn format_from_db(value: Option<String>) -> Option<Format> {
     match value.as_deref() {
@@ -757,6 +1194,7 @@ pub fn doc_row_from_db(row: &rusqlite::Row<'_>) -> rusqlite::Result<DocumentDbRo
         indexed_at: row.get(18)?,
         created_at: row.get(19)?,
         updated_at: row.get(20)?,
+        physical_file_key: row.get(21)?,
     })
 }
 
@@ -786,6 +1224,69 @@ pub fn list_documents_for_source(conn: &Connection, source_id: &str) -> Result<V
     ))?;
     let rows = statement
         .query_map([source_id], doc_row_from_db)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// Minimal existing-document metadata used only to report preview overlaps.
+/// Read-only: it never touches source rows, blocks, revisions, or file contents.
+#[derive(Debug, Clone)]
+pub struct DocumentOverlapRow {
+    pub id: String,
+    pub library_id: String,
+    pub path_key: String,
+    pub display_name: String,
+    pub status: DocumentStatus,
+}
+
+fn overlap_row_from_db(row: &rusqlite::Row<'_>) -> rusqlite::Result<DocumentOverlapRow> {
+    let status: String = row.get(4)?;
+    Ok(DocumentOverlapRow {
+        id: row.get(0)?,
+        library_id: row.get(1)?,
+        path_key: row.get(2)?,
+        display_name: row.get(3)?,
+        status: DocumentStatus::from_db(&status),
+    })
+}
+
+/// Lists documents outside the excluded library (or all documents when no
+/// library is excluded), ordered deterministically by `(library_id, id)`.
+pub fn list_document_overlap_rows(
+    conn: &Connection,
+    excluded_library_id: Option<&str>,
+) -> Result<Vec<DocumentOverlapRow>> {
+    match excluded_library_id {
+        Some(library_id) => {
+            let mut statement = conn.prepare(
+                "SELECT id, library_id, path_key, display_name, status
+                 FROM documents WHERE library_id <> ?1
+                 ORDER BY library_id ASC, id ASC",
+            )?;
+            let rows = statement
+                .query_map([library_id], overlap_row_from_db)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        }
+        None => {
+            let mut statement = conn.prepare(
+                "SELECT id, library_id, path_key, display_name, status
+                 FROM documents ORDER BY library_id ASC, id ASC",
+            )?;
+            let rows = statement
+                .query_map([], overlap_row_from_db)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        }
+    }
+}
+
+/// The resolved document `path_key`s already known in one library.
+pub fn list_document_path_keys(conn: &Connection, library_id: &str) -> Result<Vec<String>> {
+    let mut statement =
+        conn.prepare("SELECT path_key FROM documents WHERE library_id = ?1")?;
+    let rows = statement
+        .query_map([library_id], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
 }
@@ -1084,4 +1585,276 @@ pub fn load_document_summaries(conn: &Connection, ids: &[String]) -> Result<Hash
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LEGACY_V2_SHAPE: &str = r#"
+        CREATE TABLE libraries (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            index_revision INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE documents (
+            id TEXT PRIMARY KEY,
+            library_id TEXT NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
+            source_id TEXT NOT NULL,
+            path TEXT NOT NULL,
+            path_key TEXT NOT NULL,
+            relative_path TEXT NOT NULL,
+            display_name TEXT NOT NULL,
+            format TEXT,
+            extension TEXT NOT NULL DEFAULT '',
+            size_bytes INTEGER NOT NULL DEFAULT 0,
+            modified_ns INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL,
+            status_detail TEXT,
+            page_count INTEGER,
+            block_count INTEGER NOT NULL DEFAULT 0,
+            text_chars INTEGER NOT NULL DEFAULT 0,
+            extractor_version INTEGER NOT NULL DEFAULT 0,
+            extracted_at TEXT,
+            indexed_at TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE investigations (
+            id TEXT PRIMARY KEY,
+            library_id TEXT NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            refresh_note TEXT,
+            active_stage_id TEXT
+        );
+        CREATE TABLE stages (
+            id TEXT PRIMARY KEY,
+            investigation_id TEXT NOT NULL REFERENCES investigations(id) ON DELETE CASCADE,
+            position INTEGER NOT NULL,
+            query TEXT NOT NULL,
+            mode TEXT NOT NULL,
+            match_case INTEGER NOT NULL,
+            scope_kind TEXT NOT NULL,
+            scope_previous_stage_id TEXT,
+            scope_document_ids_json TEXT NOT NULL,
+            scope_document_count INTEGER NOT NULL,
+            timestamp TEXT NOT NULL,
+            matched_document_ids_json TEXT NOT NULL,
+            matched_document_count INTEGER NOT NULL,
+            matched_location_count INTEGER NOT NULL,
+            total_occurrences INTEGER NOT NULL,
+            removed_document_count INTEGER NOT NULL,
+            format_breakdown_json TEXT NOT NULL,
+            library_index_revision INTEGER NOT NULL
+        );
+        CREATE TABLE undo_stack (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            investigation_id TEXT NOT NULL REFERENCES investigations(id) ON DELETE CASCADE,
+            before_json TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        INSERT INTO libraries(id, name, created_at, updated_at, index_revision)
+            VALUES ('L1', 'Library A', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', 0);
+        INSERT INTO investigations(id, library_id, name, created_at, updated_at, active_stage_id)
+            VALUES ('I1', 'L1', 'Saved search', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', 'S1');
+        INSERT INTO stages(id, investigation_id, position, query, mode, match_case, scope_kind,
+            scope_document_ids_json, scope_document_count, timestamp, matched_document_ids_json,
+            matched_document_count, matched_location_count, total_occurrences, removed_document_count,
+            format_breakdown_json, library_index_revision)
+            VALUES ('S1', 'I1', 1, 'alpha', 'exact', 0, 'library', '["d1"]', 1,
+                    '2026-01-01T00:00:00.000Z', '[]', 0, 0, 0, 0, '[]', 0);
+        PRAGMA user_version = 2;
+    "#;
+
+    fn legacy_connection() -> (tempfile::TempDir, Connection) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("cluedocs.sqlite3");
+        {
+            let setup = Connection::open(&path).expect("open setup connection");
+            setup.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+            setup.execute_batch(LEGACY_V2_SHAPE).unwrap();
+            // Deliberate orphan with foreign-key enforcement off: v3 must detect it.
+            setup
+                .execute_batch(
+                    "INSERT INTO stages(id, investigation_id, position, query, mode, match_case,
+                        scope_kind, scope_document_ids_json, scope_document_count, timestamp,
+                        matched_document_ids_json, matched_document_count, matched_location_count,
+                        total_occurrences, removed_document_count, format_breakdown_json,
+                        library_index_revision)
+                     VALUES ('S-orphan', 'ghost-investigation', 2, 'beta', 'exact', 0, 'library',
+                             '[]', 0, '2026-01-01T00:00:00.000Z', '[]', 0, 0, 0, 0, '[]', 0);",
+                )
+                .unwrap();
+        }
+        let conn = Connection::open(&path).expect("open migrate connection");
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        (dir, conn)
+    }
+
+    fn table_columns(conn: &Connection, table: &str) -> Vec<String> {
+        let mut statement = conn
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .unwrap();
+        statement
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn v3_migration_failure_rolls_back_and_restores_foreign_keys_on_the_same_connection() {
+        let (_dir, conn) = legacy_connection();
+        let error = migrate(&conn).expect_err("orphan stage must abort the upgrade");
+        assert!(error
+            .to_string()
+            .contains("rolled back because the saved data failed its integrity check"));
+
+        // The connection is left as v2 with enforcement restored and no partial v3 DDL.
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 2);
+        let foreign_keys: i64 = conn
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(foreign_keys, 1, "foreign_keys must be restored after a failed migration");
+        assert!(!table_columns(&conn, "investigations").contains(&"owner_kind".to_string()));
+        assert!(!table_columns(&conn, "stages").contains(&"scope_member_ids_json".to_string()));
+        assert!(!table_columns(&conn, "documents").contains(&"physical_file_key".to_string()));
+        let stage_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM stages", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(stage_rows, 2, "v2 rows are still readable after rollback");
+
+        // Once the bad row is repaired, the same connection upgrades cleanly and
+        // keeps enforcement on: deleting the library now cascades.
+        conn.execute("DELETE FROM stages WHERE id = 'S-orphan'", []).unwrap();
+        migrate(&conn).expect("repaired database upgrades");
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let foreign_keys: i64 = conn
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(foreign_keys, 1, "foreign_keys must be restored after a successful migration");
+        let (owner_kind, library_id): (String, Option<String>) = conn
+            .query_row(
+                "SELECT owner_kind, library_id FROM investigations WHERE id = 'I1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(owner_kind, "library");
+        assert_eq!(library_id.as_deref(), Some("L1"));
+        let (member_ids, member_revisions): (String, String) = conn
+            .query_row(
+                "SELECT scope_member_ids_json, scope_member_revisions_json FROM stages WHERE id = 'S1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(member_ids, r#"["L1"]"#);
+        assert_eq!(member_revisions, "[0]");
+
+        conn.execute("DELETE FROM libraries WHERE id = 'L1'", []).unwrap();
+        let remaining_investigations: i64 = conn
+            .query_row("SELECT COUNT(*) FROM investigations", [], |row| row.get(0))
+            .unwrap();
+        let remaining_stages: i64 = conn
+            .query_row("SELECT COUNT(*) FROM stages", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(remaining_investigations, 0, "restored FK enforcement cascades");
+        assert_eq!(remaining_stages, 0);
+    }
+
+    const LEGACY_UNDO_SNAPSHOT_JSON: &str = r#"{
+        "id":"S1","investigation_id":"I1","position":1,"query":"alpha","mode":"exact",
+        "match_case":false,"scope_kind":"library","parent_stage_id":null,
+        "scope_document_ids_json":"[\"d1\"]","scope_document_count":1,
+        "timestamp":"2026-01-01T00:00:00.000Z","matched_document_ids_json":"[]",
+        "matched_document_count":0,"matched_location_count":0,"total_occurrences":0,
+        "removed_document_count":0,"format_breakdown_json":"[]","library_index_revision":4
+    }"#;
+
+    #[test]
+    fn legacy_stage_undo_snapshot_deserializes_with_default_snapshot_fields() {
+        let snapshot: StageUndoSnapshot =
+            serde_json::from_str(LEGACY_UNDO_SNAPSHOT_JSON).expect("old undo JSON parses");
+        assert_eq!(snapshot.id, "S1");
+        assert_eq!(snapshot.library_index_revision, 4);
+        assert!(snapshot.scope_member_ids_json.is_empty());
+        assert!(snapshot.scope_member_revisions_json.is_empty());
+        assert!(snapshot.scope_document_state_digest.is_empty());
+    }
+
+    #[test]
+    fn legacy_snapshot_normalization_fills_scalar_member_only_when_revision_matches() {
+        let legacy: StageUndoSnapshot =
+            serde_json::from_str(LEGACY_UNDO_SNAPSHOT_JSON).expect("old undo JSON parses");
+
+        // Current owner revision equals the saved revision: derive member
+        // vector and fill the digest from the current owner document state.
+        let mut matching = legacy.clone();
+        normalize_undo_snapshot_fields(
+            &mut matching,
+            OwnerKind::Library,
+            Some("L1"),
+            Some(4),
+            Some("digest-1"),
+        );
+        assert_eq!(matching.scope_member_ids_json, r#"["L1"]"#);
+        assert_eq!(matching.scope_member_revisions_json, "[4]");
+        assert_eq!(matching.scope_document_state_digest, "digest-1");
+
+        // Revision differs: member vector is still derived from the restored
+        // owner/saved revision, but the digest stays empty so normal
+        // revalidation runs.
+        let mut stale = legacy.clone();
+        normalize_undo_snapshot_fields(
+            &mut stale,
+            OwnerKind::Library,
+            Some("L1"),
+            Some(5),
+            Some("digest-1"),
+        );
+        assert_eq!(stale.scope_member_ids_json, r#"["L1"]"#);
+        assert_eq!(stale.scope_member_revisions_json, "[4]");
+        assert!(stale.scope_document_state_digest.is_empty());
+
+        // A combined owner is never inferred from missing fields.
+        let mut combined = legacy.clone();
+        normalize_undo_snapshot_fields(
+            &mut combined,
+            OwnerKind::AllLibraries,
+            None,
+            Some(4),
+            Some("digest-1"),
+        );
+        assert!(combined.scope_member_ids_json.is_empty());
+        assert!(combined.scope_member_revisions_json.is_empty());
+        assert!(combined.scope_document_state_digest.is_empty());
+
+        // Genuinely stored snapshot fields (combined) are left exactly as-is.
+        let mut stored = legacy;
+        stored.scope_member_ids_json = r#"["L1","L2"]"#.to_string();
+        stored.scope_member_revisions_json = "[4,6]".to_string();
+        stored.scope_document_state_digest = "stored-digest".to_string();
+        let before = stored.clone();
+        normalize_undo_snapshot_fields(
+            &mut stored,
+            OwnerKind::Library,
+            Some("L1"),
+            Some(4),
+            Some("other-digest"),
+        );
+        assert_eq!(stored.scope_member_ids_json, before.scope_member_ids_json);
+        assert_eq!(stored.scope_member_revisions_json, before.scope_member_revisions_json);
+        assert_eq!(stored.scope_document_state_digest, "stored-digest");
+    }
 }

@@ -1,5 +1,5 @@
 import type { ComponentProps } from "react";
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { Sidebar } from "../components/Sidebar";
 import type {
@@ -45,14 +45,20 @@ function makeLibrary(
 
 function makeInvestigation(
   id: string,
-  libraryId: string,
+  libraryId: string | null,
   name: string,
-  options: { libraryName?: string; searchCount?: number; updatedAt?: string } = {},
+  options: {
+    libraryName?: string;
+    searchCount?: number;
+    updatedAt?: string;
+    ownerKind?: InvestigationSummary["ownerKind"];
+  } = {},
 ): InvestigationSummary {
   return {
     id,
     libraryId,
-    libraryName: options.libraryName ?? "Research",
+    libraryName: options.libraryName ?? (libraryId === null ? "All libraries" : "Research"),
+    ownerKind: options.ownerKind ?? (libraryId === null ? "all_libraries" : "library"),
     name,
     searchCount: options.searchCount ?? 3,
     createdAt: "2026-12-27T00:00:00.000Z",
@@ -64,6 +70,7 @@ function renderSidebar(overrides: Partial<SidebarProps> = {}) {
   const callbacks = {
     onNewInvestigation: vi.fn(),
     onAddSources: vi.fn(),
+    onNewLibrary: vi.fn(),
     onSelectLibrary: vi.fn(),
     onSelectInvestigation: vi.fn(),
   };
@@ -180,6 +187,47 @@ describe("Sidebar", () => {
     expect(onSelectLibrary).toHaveBeenCalledWith("lib-beta");
   });
 
+  it("places an accessible New library action beside the Libraries heading and invokes it", () => {
+    const onNewLibrary = vi.fn();
+    renderSidebar({ onNewLibrary });
+    const sidebar = sidebarElement();
+    const newLibrary = within(sidebar).getByRole("button", { name: "New library" });
+    const heading = within(sidebar).getByRole("heading", { name: "Libraries" });
+
+    expect(newLibrary).toHaveAttribute("aria-label", "New library");
+    expect(newLibrary).toHaveAttribute("title", "New library");
+    expect(newLibrary).toHaveTextContent("New library");
+    expect(newLibrary.closest(".sidebar-heading-row")).not.toBeNull();
+    expect(newLibrary.closest(".sidebar-heading-row")?.contains(heading)).toBe(true);
+    expect(newLibrary.querySelector("svg")).toHaveAttribute("aria-hidden", "true");
+    expect(sidebar.querySelector(".sidebar-actions")?.contains(newLibrary)).toBe(false);
+
+    fireEvent.click(newLibrary);
+    expect(onNewLibrary).toHaveBeenCalledTimes(1);
+
+    // The action stays available during first-run so a named library can be
+    // created without using the folder shortcut.
+    cleanup();
+    render(
+      <Sidebar
+        libraries={[]}
+        investigations={[]}
+        activeLibraryId={null}
+        activeInvestigationId={null}
+        version="0.2.1"
+        onNewInvestigation={vi.fn()}
+        onAddSources={vi.fn()}
+        onNewLibrary={onNewLibrary}
+        onSelectLibrary={vi.fn()}
+        onSelectInvestigation={vi.fn()}
+      />,
+    );
+    fireEvent.click(
+      within(sidebarElement()).getByRole("button", { name: "New library" }),
+    );
+    expect(onNewLibrary).toHaveBeenCalledTimes(2);
+  });
+
   it("starts with only the active library expanded and toggles disclosure without selecting", () => {
     const alpha = makeLibrary("lib-alpha", "Research");
     const beta = makeLibrary("lib-beta", "Research");
@@ -239,6 +287,7 @@ describe("Sidebar", () => {
       version: "0.2.1",
       onNewInvestigation: vi.fn(),
       onAddSources: vi.fn(),
+      onNewLibrary: vi.fn(),
       onSelectLibrary: vi.fn(),
       onSelectInvestigation: vi.fn(),
     };
@@ -300,6 +349,7 @@ describe("Sidebar", () => {
         version="0.2.1"
         onNewInvestigation={vi.fn()}
         onAddSources={vi.fn()}
+        onNewLibrary={vi.fn()}
         onSelectLibrary={vi.fn()}
         onSelectInvestigation={vi.fn()}
       />,
@@ -366,6 +416,7 @@ describe("Sidebar", () => {
     const callbacks = {
       onNewInvestigation: vi.fn(),
       onAddSources: vi.fn(),
+      onNewLibrary: vi.fn(),
       onSelectLibrary: vi.fn(),
       onSelectInvestigation: vi.fn(),
     };

@@ -3,6 +3,16 @@ export type SourceKind = "folder" | "file";
 export type SourceStatus = "available" | "missing" | "inaccessible";
 export type SearchMode = "exact" | "prefix";
 export type ScopeKind = "library" | "documents";
+/** Investigation/request ownership: one physical library or the live combined scope. */
+export type OwnerKind = "library" | "all_libraries";
+/**
+ * Explicit workspace scope reported by bootstrap. Tagged on `kind`.
+ * The library variant keeps the Rust serde field name `library_id`.
+ */
+export type ActiveScope =
+  | { kind: "empty" }
+  | { kind: "library"; library_id: string }
+  | { kind: "all_libraries" };
 export type DocumentStatus =
   | "pending"
   | "indexed"
@@ -119,8 +129,10 @@ export interface StageRecord {
 
 export interface InvestigationSummary {
   id: string;
-  libraryId: string;
+  /** `null` for an All-libraries investigation; never a fake member ID. */
+  libraryId: string | null;
   libraryName: string;
+  ownerKind: OwnerKind;
   name: string;
   searchCount: number;
   createdAt: string;
@@ -129,8 +141,10 @@ export interface InvestigationSummary {
 
 export interface InvestigationDetail {
   id: string;
-  libraryId: string;
+  /** `null` for an All-libraries investigation; never a fake member ID. */
+  libraryId: string | null;
   libraryName: string;
+  ownerKind: OwnerKind;
   name: string;
   stages: StageRecord[];
   activeStageId: string | null;
@@ -169,6 +183,10 @@ export interface DocumentHitGroup {
   occurrenceCount: number;
   locationCount: number;
   locations: LocationHitGroup[];
+  /** All owning libraries of this document identity, supplied in combined scope only. */
+  ownerLibraryIds?: string[];
+  /** True when the owning libraries disagree about the indexed version of this document. */
+  versionMismatch?: boolean;
 }
 
 export interface StageResult {
@@ -254,6 +272,38 @@ export interface PreviewSourcesResponse {
   totalSupported: number;
   totalUnsupported: number;
   validCount: number;
+  /** Distinct valid sources add_sources would actually register for the previewed destination. */
+  addableCount: number;
+  /** Distinct documents the addable sources would newly insert into the destination. */
+  newDocumentCount: number;
+  /** Distinct documents discovered by the preview that the destination already knows. */
+  existingDocumentCount: number;
+  /** Distinct existing documents in other libraries that the addable sources would add. */
+  overlapDocumentCount: number;
+  /** Known overlap rows behind overlapDocumentCount, one per library + document. */
+  overlaps: PreviewOverlap[];
+  /** Every previewed input that will not register a source, with its reason. */
+  skipped: PathSkip[];
+}
+
+export interface PathSkip {
+  input: string;
+  reason: string;
+}
+
+export interface PreviewOverlap {
+  /** The previewed input whose addable source would add the matching file. */
+  input: string;
+  /** The resolved source path of that addable source. */
+  resolvedPath: string;
+  /** Display name of the existing document in the other library. */
+  displayName: string;
+  /** Library that already owns the matching document. */
+  libraryId: string;
+  /** Document row already present in that library. */
+  documentId: string;
+  /** Current status of that existing document row. */
+  status: DocumentStatus;
 }
 
 export interface AddSourcesResponse {
@@ -294,6 +344,36 @@ export interface IndexStatus {
   lastProgress: IndexProgress | null;
 }
 
+export interface CombinedOwnerStatus {
+  libraryId: string;
+  documentId: string;
+  status: DocumentStatus;
+}
+
+export interface CombinedDocumentStatus {
+  representativeDocumentId: string;
+  displayName: string;
+  relativePath: string;
+  status: DocumentStatus;
+  versionMismatch: boolean;
+  /** All owner rows of the identity, sorted by library ID then document ID. */
+  owners: CombinedOwnerStatus[];
+}
+
+export interface CombinedOverview {
+  /** Current real member library IDs, sorted ascending. */
+  memberLibraryIds: string[];
+  libraryCount: number;
+  /** Groups whose selected coverage status is indexed (not owner rows). */
+  searchableDocuments: number;
+  sourceRegistrations: number;
+  distinctSourcePaths: number;
+  pathFallbackDocuments: number;
+  coverage: CoverageSummary;
+  /** Groups with differing owner statuses or an indexed version mismatch. */
+  mixedStatuses: CombinedDocumentStatus[];
+}
+
 export interface Bootstrap {
   appVersion: string;
   dataDir: string;
@@ -301,6 +381,10 @@ export interface Bootstrap {
   pdfiumMessage: string;
   libraries: LibrarySummary[];
   investigations: InvestigationSummary[];
+  /** Explicit home scope; use `activeScope`, not nullability of `activeLibrary`. */
+  activeScope: ActiveScope;
+  /** Present only while `activeScope.kind === "all_libraries"`; omitted otherwise. */
+  combinedOverview?: CombinedOverview | null;
   activeLibrary: LibraryDetail | null;
   activeInvestigation: InvestigationDetail | null;
   indexStatus: IndexStatus;
@@ -313,12 +397,16 @@ export interface CopiedFile {
   bytes: number;
   sha256: string;
   verified: boolean;
+  /** Combined copies only: all owning library IDs of the representative, sorted. */
+  ownerLibraryIds?: string[];
 }
 
 export interface CopyIssue {
   documentId: string | null;
   name: string;
   reason: string;
+  /** Combined copies only: all owning library IDs of the affected representative, sorted. */
+  ownerLibraryIds?: string[];
 }
 
 export interface CopyReport {
@@ -344,7 +432,10 @@ export type SearchTarget =
 
 export interface SearchRequest {
   investigationId: string | null;
-  libraryId: string;
+  /** Combined owner: `"all_libraries"` with `libraryId: null`. Omit for legacy single requests. */
+  ownerKind?: OwnerKind | null;
+  /** Physical library ID for single-library requests; `null`/omitted for combined. */
+  libraryId?: string | null;
   query: string;
   mode: SearchMode;
   matchCase: boolean;

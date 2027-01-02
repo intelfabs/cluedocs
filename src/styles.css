@@ -195,23 +195,11 @@ input:focus-visible,
 }
 
 .boot-mark {
-  width: 42px;
-  height: 42px;
+  width: 46px;
+  height: 46px;
   border-radius: 11px;
-  background: #22352d;
-  box-shadow: inset 9px 0 0 #f6efdf;
-  position: relative;
-}
-
-.boot-mark::after {
-  content: "";
-  position: absolute;
-  width: 16px;
-  height: 16px;
-  right: 4px;
-  bottom: 5px;
-  border: 4px solid #dd6847;
-  border-radius: 50%;
+  box-shadow: 0 1px 4px rgba(30, 42, 35, 0.16);
+  flex-shrink: 0;
 }
 
 /* ---------------------------------------------------------------------- */

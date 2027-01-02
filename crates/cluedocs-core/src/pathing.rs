@@ -55,6 +55,357 @@ mod win_attr {
     }
 }
 
+/// Attribute-only Win32 file identity. It opens a handle with
+/// `FILE_READ_ATTRIBUTES` (never `GENERIC_READ`) and asks for `FileIdInfo`
+/// (128-bit file ID plus volume serial). No file content is read.
+#[cfg(windows)]
+mod win_identity {
+    use std::ffi::c_void;
+    use std::fs;
+    use std::path::Path;
+
+    type Handle = *mut c_void;
+
+    #[repr(C)]
+    struct FileIdInfo {
+        _volume_serial_number: u64,
+        file_id: [u8; 16],
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileW(
+            file_name: *const u16,
+            desired_access: u32,
+            share_mode: u32,
+            security_attributes: *const c_void,
+            creation_disposition: u32,
+            flags_and_attributes: u32,
+            template_file: Handle,
+        ) -> Handle;
+        fn GetFileInformationByHandleEx(
+            file: Handle,
+            information_class: i32,
+            information: *mut c_void,
+            buffer_size: u32,
+        ) -> i32;
+        fn GetFinalPathNameByHandleW(
+            file: Handle,
+            file_path: *mut u16,
+            file_path_length: u32,
+            flags: u32,
+        ) -> u32;
+        fn CloseHandle(object: Handle) -> i32;
+        fn GetDriveTypeW(root_path_name: *const u16) -> u32;
+        fn GetVolumePathNameW(
+            file_name: *const u16,
+            volume_path_name: *mut u16,
+            buffer_length: u32,
+        ) -> i32;
+        fn GetVolumeNameForVolumeMountPointW(
+            volume_mount_point: *const u16,
+            volume_name: *mut u16,
+            buffer_length: u32,
+        ) -> i32;
+    }
+
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const FILE_SHARE_READ_WRITE_DELETE: u32 = 0x7;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_ID_INFO_CLASS: i32 = 18;
+    const DRIVE_REMOVABLE: u32 = 2;
+    const DRIVE_FIXED: u32 = 3;
+    const INVALID_HANDLE_VALUE: Handle = -1isize as Handle;
+    const MAX_VOLUME_PATH: usize = 1024;
+    const MAX_VOLUME_NAME: usize = 128;
+    const MAX_FINAL_PATH: usize = 32_768;
+
+    /// Closes the attribute handle on every return path.
+    struct OwnedHandle(Handle);
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            // SAFETY: the handle came from a successful CreateFileW call and
+            // is closed exactly once here.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    fn wide_null(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// Builds the `\\?\` (or `\\?\UNC\`) form so long local paths work with
+    /// the attribute APIs. Returns None for relative, device, or unknown shapes.
+    fn verbatim_path(path: &Path) -> Option<String> {
+        let raw = path.as_os_str().to_string_lossy().replace('/', "\\");
+        if raw.is_empty() {
+            return None;
+        }
+        if raw.starts_with(r"\\?\") {
+            return Some(raw);
+        }
+        if let Some(rest) = raw.strip_prefix(r"\\") {
+            // Device namespace paths (\\.\...) are not document locations and
+            // must not be treated as UNC shares.
+            if rest.starts_with(".\\") {
+                return None;
+            }
+            return Some(format!(r"\\?\UNC\{rest}"));
+        }
+        let bytes = raw.as_bytes();
+        if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\'
+        {
+            return Some(format!(r"\\?\{raw}"));
+        }
+        None
+    }
+
+    fn normalize_volume_guid(raw: &str) -> Option<String> {
+        let mut value = raw.trim().to_ascii_lowercase();
+        if let Some(rest) = value.strip_prefix(r"\\?\") {
+            value = rest.to_string();
+        }
+        while value.ends_with('\\') {
+            value.pop();
+        }
+        if !value.starts_with("volume{") || !value.ends_with('}') {
+            return None;
+        }
+        Some(value)
+    }
+
+    /// Resolves the volume GUID that contains `path` and accepts it only when
+    /// it is a local fixed/removable volume. Used for the final path of an
+    /// already-opened handle, so remote targets and other-volume targets are
+    /// judged by where the open actually landed rather than by the input text.
+    fn local_volume_guid_for_path(path: &str) -> Option<String> {
+        if super::is_network_path(path) {
+            return None;
+        }
+        let wide = wide_null(path);
+        let mut volume_path = [0u16; MAX_VOLUME_PATH];
+        // SAFETY: wide is null-terminated and the buffer is sized for the API.
+        let ok = unsafe {
+            GetVolumePathNameW(
+                wide.as_ptr(),
+                volume_path.as_mut_ptr(),
+                volume_path.len() as u32,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let root_len = volume_path.iter().position(|&unit| unit == 0)?;
+        let root = String::from_utf16_lossy(&volume_path[..root_len]);
+        let root = root.strip_prefix(r"\\?\").unwrap_or(&root).to_string();
+        if super::is_network_path(&root) {
+            return None;
+        }
+        let root_wide = wide_null(&root);
+        // SAFETY: root_wide is null-terminated.
+        let drive_type = unsafe { GetDriveTypeW(root_wide.as_ptr()) };
+        if drive_type != DRIVE_FIXED && drive_type != DRIVE_REMOVABLE {
+            return None;
+        }
+        let mut volume_name = [0u16; MAX_VOLUME_NAME];
+        // SAFETY: root_wide is null-terminated and ends with a backslash.
+        let ok = unsafe {
+            GetVolumeNameForVolumeMountPointW(
+                root_wide.as_ptr(),
+                volume_name.as_mut_ptr(),
+                volume_name.len() as u32,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let name_len = volume_name.iter().position(|&unit| unit == 0)?;
+        let raw_name = String::from_utf16_lossy(&volume_name[..name_len]);
+        normalize_volume_guid(&raw_name)
+    }
+
+    /// True only when the opened handle's final path resolves to the same
+    /// local volume as the requested path's volume GUID. A link or junction
+    /// reached through a parent directory can redirect the open to another
+    /// local volume or to a UNC/remote target; both are refused.
+    fn final_path_volume_matches(handle: Handle, expected_volume: &str) -> bool {
+        let mut buffer = [0u16; MAX_FINAL_PATH];
+        // SAFETY: buffer is sized and handle is valid.
+        let len = unsafe {
+            GetFinalPathNameByHandleW(handle, buffer.as_mut_ptr(), buffer.len() as u32, 0)
+        };
+        if len == 0 || len as usize >= buffer.len() {
+            return false;
+        }
+        let final_path = String::from_utf16_lossy(&buffer[..len as usize]);
+        match local_volume_guid_for_path(&final_path) {
+            Some(guid) => guid == expected_volume,
+            None => false,
+        }
+    }
+
+    pub fn physical_file_key(path: &Path, metadata: &fs::Metadata) -> Option<String> {
+        // Never open a known cloud placeholder: obtaining its identity must not
+        // trigger a recall/download.
+        if super::win_attr::is_cloud_placeholder(metadata) {
+            return None;
+        }
+        // A path that is itself a reparse point (file symlink, directory
+        // junction, mount point, cloud placeholder) names a link, not a file.
+        // Opening it would follow the link to a target that may live on
+        // another local volume or on a remote share, so no physical identity
+        // is claimed: the caller falls back to the path namespace instead.
+        // Hard links are ordinary files and are unaffected.
+        let link_metadata = fs::symlink_metadata(path).ok()?;
+        if super::win_attr::is_reparse_point(&link_metadata)
+            || super::win_attr::is_reparse_point(metadata)
+        {
+            return None;
+        }
+        let raw_display = path.as_os_str().to_string_lossy().replace('/', "\\");
+        // Known network shares are rejected before any API call. Mapped network
+        // drives are rejected below through GetDriveTypeW.
+        if super::is_network_path(&raw_display) {
+            return None;
+        }
+        let verbatim = verbatim_path(path)?;
+        let verbatim_wide = wide_null(&verbatim);
+
+        // The volume mount root that contains this exact path.
+        let mut volume_path = [0u16; MAX_VOLUME_PATH];
+        // SAFETY: buffers are sized and null-terminated as the API requires.
+        let ok = unsafe {
+            GetVolumePathNameW(
+                verbatim_wide.as_ptr(),
+                volume_path.as_mut_ptr(),
+                volume_path.len() as u32,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let root_len = volume_path.iter().position(|&unit| unit == 0)?;
+        let root = String::from_utf16_lossy(&volume_path[..root_len]);
+        let root = root.strip_prefix(r"\\?\").unwrap_or(&root).to_string();
+        if super::is_network_path(&root) {
+            return None;
+        }
+        let root_wide = wide_null(&root);
+        // SAFETY: root_wide is null-terminated.
+        let drive_type = unsafe { GetDriveTypeW(root_wide.as_ptr()) };
+        // Only local volumes get physical keys (fixed disks and removable
+        // local media). Remote, CD-ROM, RAM disk, and unknown types return None.
+        if drive_type != DRIVE_FIXED && drive_type != DRIVE_REMOVABLE {
+            return None;
+        }
+
+        // Namespace by the volume GUID, not just the 32/64-bit serial, so two
+        // local volumes with coincident serials can never collide.
+        let mut volume_name = [0u16; MAX_VOLUME_NAME];
+        // SAFETY: root_wide is null-terminated and ends with a backslash.
+        let ok = unsafe {
+            GetVolumeNameForVolumeMountPointW(
+                root_wide.as_ptr(),
+                volume_name.as_mut_ptr(),
+                volume_name.len() as u32,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let name_len = volume_name.iter().position(|&unit| unit == 0)?;
+        let raw_name = String::from_utf16_lossy(&volume_name[..name_len]);
+        let normalized_volume = normalize_volume_guid(&raw_name)?;
+
+        // Attribute-only open: no GENERIC_READ, no data access. The input
+        // itself is not a reparse point, but a parent directory may still be a
+        // junction; the final-path check below handles that.
+        // SAFETY: verbatim_wide is null-terminated; all other pointers are null.
+        let handle = unsafe {
+            CreateFileW(
+                verbatim_wide.as_ptr(),
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ_WRITE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            return None;
+        }
+        let handle = OwnedHandle(handle);
+        // The requested path's volume GUID must describe where the open
+        // actually landed. A parent-directory junction to another local volume
+        // or to a remote share is refused rather than paired with this
+        // volume's GUID.
+        if !final_path_volume_matches(handle.0, &normalized_volume) {
+            return None;
+        }
+        let mut info = FileIdInfo {
+            _volume_serial_number: 0,
+            file_id: [0u8; 16],
+        };
+        // SAFETY: handle is valid and info is a correctly sized FILE_ID_INFO.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                handle.0,
+                FILE_ID_INFO_CLASS,
+                &mut info as *mut FileIdInfo as *mut c_void,
+                std::mem::size_of::<FileIdInfo>() as u32,
+            )
+        };
+        if ok == 0 {
+            // No weaker 64-bit fallback: without the full 128-bit identity the
+            // key is unknown (None). The guard still closes the handle.
+            return None;
+        }
+        use std::fmt::Write as _;
+        let mut file_id_hex = String::with_capacity(32);
+        for byte in info.file_id {
+            let _ = write!(&mut file_id_hex, "{byte:02x}");
+        }
+        Some(format!("winvol1:{normalized_volume}|{file_id_hex}"))
+    }
+}
+
+/// Returns a stable identity for the local file or directory behind `path`, or
+/// `None` when the platform cannot supply a reliable one (remote volume,
+/// cloud placeholder, unsupported file system, or any API failure).
+///
+/// The key is evidence of physical identity, not a content hash: hard links and
+/// path aliases resolve to the same key; a copy at another path does not. No
+/// file content is ever read.
+pub fn physical_file_key(path: &Path, metadata: &fs::Metadata) -> Option<String> {
+    #[cfg(windows)]
+    {
+        win_identity::physical_file_key(path, metadata)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = path;
+        Some(format!("unix1:{:x}:{:x}", metadata.dev(), metadata.ino()))
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (path, metadata);
+        None
+    }
+}
+
+/// Convenience wrapper for callers that do not already hold metadata (the
+/// migration backfill). Any metadata failure yields `None`, never an error.
+pub fn physical_file_key_for_path(path: &Path) -> Option<String> {
+    let metadata = fs::metadata(path).ok()?;
+    physical_file_key(path, &metadata)
+}
+
 pub fn path_key(path: &str) -> String {
     if cfg!(windows) {
         path.replace('/', "\\").to_lowercase()
@@ -323,6 +674,9 @@ pub struct ScannedFile {
     pub modified_ns: i64,
     pub pre_status: Option<DocumentStatus>,
     pub pre_detail: Option<String>,
+    /// Physical identity probed from the same metadata as the scan. `None`
+    /// means unknown (never a claim of a new file or of equality).
+    pub physical_file_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -380,6 +734,7 @@ fn make_scanned(
 
     ScannedFile {
         path_key: path_key(&resolved),
+        physical_file_key: physical_file_key(path, metadata),
         path: resolved,
         relative_path,
         display_name,
@@ -627,5 +982,255 @@ mod tests {
     fn rejects_relative_paths() {
         let error = resolve_existing("relative\\folder").unwrap_err().to_string();
         assert!(error.contains("not a full path"));
+    }
+
+    #[test]
+    fn physical_file_key_matches_hardlink_alias_on_local_volume() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let original = dir.path().join("original.txt");
+        let alias = dir.path().join("alias.txt");
+        fs::write(&original, "same bytes for both names\n").unwrap();
+        match fs::hard_link(&original, &alias) {
+            Ok(()) => {}
+            Err(error) => {
+                // Only skip the alias check on a file system that cannot create
+                // hard links at all; the rest of the identity checks still run.
+                eprintln!("hard links unavailable on this test volume: {error}");
+                return;
+            }
+        }
+        let original_key = physical_file_key_for_path(&original).expect("local key");
+        let alias_key = physical_file_key_for_path(&alias).expect("local key");
+        assert_eq!(original_key, alias_key, "hard links share one physical identity");
+        let metadata = fs::metadata(&original).unwrap();
+        assert_eq!(physical_file_key(&original, &metadata).as_deref(), Some(original_key.as_str()));
+    }
+
+    #[test]
+    fn physical_file_key_differs_for_a_copy_at_another_path() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let first = dir.path().join("first.txt");
+        let second_dir = dir.path().join("nested");
+        fs::create_dir_all(&second_dir).unwrap();
+        let second = second_dir.join("first.txt");
+        fs::write(&first, "identical bytes\n").unwrap();
+        fs::write(&second, "identical bytes\n").unwrap();
+        let first_key = physical_file_key_for_path(&first).expect("local key");
+        let second_key = physical_file_key_for_path(&second).expect("local key");
+        assert_ne!(
+            first_key, second_key,
+            "identical bytes at another path are a different physical file"
+        );
+    }
+
+    #[test]
+    fn physical_file_key_is_none_for_missing_or_unopenable_file() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let missing = dir.path().join("never-created.txt");
+        assert_eq!(physical_file_key_for_path(&missing), None);
+        // A relative path cannot be resolved for the attribute APIs.
+        let relative = Path::new("relative\\no-such-file.txt");
+        if let Ok(metadata) = fs::metadata(relative) {
+            assert_eq!(physical_file_key(relative, &metadata), None);
+        }
+        // A directory is not a supported document: point at a missing child.
+        let missing_child = dir.path().join("missing-dir").join("file.txt");
+        assert_eq!(physical_file_key_for_path(&missing_child), None);
+    }
+
+    #[test]
+    fn physical_file_key_namespaces_do_not_collide_with_path_key() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let file = dir.path().join("namespaced.txt");
+        fs::write(&file, "namespace check\n").unwrap();
+        let key = physical_file_key_for_path(&file).expect("local key");
+        let path = simplify_verbatim(&dunce::canonicalize(&file).unwrap());
+        assert_ne!(key, path_key(&path));
+        assert!(!key.is_empty());
+        if cfg!(windows) {
+            assert!(key.starts_with("winvol1:volume{"), "unexpected key shape: {key}");
+            let (_, tail) = key.rsplit_once('|').expect("key has a file id separator");
+            assert_eq!(tail.len(), 32, "128-bit file id is 32 hex digits");
+            assert!(tail
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+            assert!(!tail.contains(&path_key(&path)));
+        } else if cfg!(unix) {
+            assert!(key.starts_with("unix1:"), "unexpected key shape: {key}");
+        }
+    }
+
+    #[cfg(windows)]
+    fn make_junction(link: &Path, target: &Path) -> bool {
+        match std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+        {
+            Ok(output) => output.status.success() && fs::symlink_metadata(link).is_ok(),
+            Err(_) => false,
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn physical_file_key_rejects_file_symlink_inputs() {
+        use std::os::windows::fs::symlink_file;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let target = dir.path().join("target.txt");
+        let link = dir.path().join("link.txt");
+        fs::write(&target, "symlink target\n").unwrap();
+        if let Err(error) = symlink_file(&target, &link) {
+            // Creating file symlinks needs Developer Mode or an elevated token.
+            eprintln!("file symlinks unavailable on this machine; skipping: {error}");
+            return;
+        }
+        let target_key = physical_file_key_for_path(&target).expect("local key for the real file");
+        // Callers commonly hand over followed metadata; the link path must still be refused.
+        let followed = fs::metadata(&link).unwrap();
+        assert_eq!(
+            physical_file_key(&link, &followed),
+            None,
+            "a symlink input must not claim the target's identity"
+        );
+        assert_eq!(physical_file_key_for_path(&link), None);
+        assert_eq!(
+            physical_file_key_for_path(&target).as_deref(),
+            Some(target_key.as_str()),
+            "the real target keeps its local physical key"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn physical_file_key_rejects_a_directory_junction_input_itself() {
+        let real = tempfile::tempdir().expect("real dir");
+        let links = tempfile::tempdir().expect("link parent");
+        fs::write(real.path().join("inside.txt"), "junction target\n").unwrap();
+        let junction = links.path().join("junction");
+        if !make_junction(&junction, real.path()) {
+            eprintln!("directory junctions unavailable; skipping");
+            return;
+        }
+        // Even metadata obtained by following the link describes the target;
+        // the path itself is still a reparse point and must be refused.
+        let followed = fs::metadata(&junction).unwrap();
+        assert_eq!(
+            physical_file_key(&junction, &followed),
+            None,
+            "a junction path itself must not borrow its target's identity"
+        );
+        assert_eq!(physical_file_key_for_path(&junction), None);
+        assert!(physical_file_key_for_path(&real.path().join("inside.txt")).is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn physical_file_key_accepts_same_volume_directory_junction_for_its_target() {
+        let real = tempfile::tempdir().expect("real dir");
+        let links = tempfile::tempdir().expect("link parent");
+        fs::write(real.path().join("inside.txt"), "junction target\n").unwrap();
+        let junction = links.path().join("junction");
+        if !make_junction(&junction, real.path()) {
+            eprintln!("directory junctions unavailable; skipping");
+            return;
+        }
+        let via_target =
+            physical_file_key_for_path(&real.path().join("inside.txt")).expect("local key");
+        let via_junction = physical_file_key_for_path(&junction.join("inside.txt"));
+        // The leaf is an ordinary file and the resolved target is on the same
+        // local volume as the requested path, so the identity is verified.
+        assert_eq!(
+            via_junction.as_deref(),
+            Some(via_target.as_str()),
+            "a same-volume junction reaches the same file on the same volume"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn physical_file_key_rejects_junction_to_another_volume_or_remote_target() {
+        let links = tempfile::tempdir().expect("link parent");
+        let mut tested_cross_volume = false;
+
+        // Cross-local-volume junction: only possible on a machine that has a
+        // second local volume. The opened handle lands on a different volume
+        // GUID than the requested path, so the identity must be refused.
+        for letter in b'D'..=b'Z' {
+            let root = format!("{}:\\", letter as char);
+            if !Path::new(&root).is_dir() {
+                continue;
+            }
+            let other_dir = match tempfile::Builder::new()
+                .prefix("cluedocs-cross-volume")
+                .tempdir_in(&root)
+            {
+                Ok(dir) => dir,
+                Err(_) => continue,
+            };
+            fs::write(other_dir.path().join("inside.txt"), "other volume\n").unwrap();
+            let junction = links.path().join("cross-volume");
+            if !make_junction(&junction, other_dir.path()) {
+                continue;
+            }
+            assert_eq!(
+                physical_file_key_for_path(&junction.join("inside.txt")),
+                None,
+                "a junction landing on another local volume must not borrow this volume's GUID"
+            );
+            // Remove the link before the target directory is dropped.
+            let _ = fs::remove_dir(&junction);
+            tested_cross_volume = true;
+            break;
+        }
+        if !tested_cross_volume {
+            eprintln!("no second local volume available; cross-volume junction case skipped");
+        }
+
+        // Remote (UNC) target through a junction: typically refused by mklink
+        // itself; when the OS allows creating one, the opened target must be
+        // refused because its final path is a network path.
+        let local = tempfile::tempdir().expect("local target");
+        fs::write(local.path().join("inside.txt"), "local target\n").unwrap();
+        let local_text = local.path().to_string_lossy().replace('/', "\\");
+        let without_prefix = local_text.strip_prefix(r"\\?\").unwrap_or(&local_text);
+        // Skip "C:" so the admin-share form names the same folder on C$.
+        if let Some(rest) = without_prefix.get(2..) {
+            let unc_target = format!(r"\\localhost\C$\{rest}");
+            let remote_junction = links.path().join("remote-target");
+            if make_junction(&remote_junction, Path::new(&unc_target)) {
+                assert_eq!(
+                    physical_file_key_for_path(&remote_junction.join("inside.txt")),
+                    None,
+                    "a junction to a UNC/remote target must never receive a local physical key"
+                );
+                let _ = fs::remove_dir(&remote_junction);
+            } else {
+                eprintln!("junction to a UNC target refused by the OS; remote-target case skipped");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn physical_file_key_rejects_network_shaped_inputs_before_any_open() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let local = dir.path().join("local.txt");
+        fs::write(&local, "local\n").unwrap();
+        let metadata = fs::metadata(&local).unwrap();
+        for raw in [
+            r"\\server\share\doc.txt",
+            r"\\?\UNC\server\share\doc.txt",
+            r"\\.\C:\doc.txt",
+        ] {
+            assert_eq!(
+                physical_file_key(Path::new(raw), &metadata),
+                None,
+                "network/device-shaped input {raw} must never yield a local physical key"
+            );
+        }
+        // The control: the same metadata with the real local path still works.
+        assert!(physical_file_key(&local, &metadata).is_some());
     }
 }

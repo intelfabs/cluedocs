@@ -1,11 +1,20 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import { useVirtualizer, type ReactVirtualizer } from "@tanstack/react-virtual";
 import {
+  Check,
   ChevronDown,
   ChevronRight,
   FileSearch,
   Filter,
   LoaderCircle,
+  MapPin,
   Pencil,
   SearchX,
 } from "lucide-react";
@@ -20,8 +29,8 @@ import type {
 import {
   estimateExcerptRowHeight,
   projectExcerptGroups,
+  type ExcerptFileGroup,
   type ExcerptGroup,
-  type ExcerptSource,
 } from "../excerptGroups";
 import {
   readResultsViewPreference,
@@ -29,16 +38,20 @@ import {
   type ResultsView,
 } from "../resultsView";
 import {
+  compactFileName,
+  folderPathLabel,
+  formatTileLabel,
+  libraryOwnerLabels,
+} from "../resultCards";
+import {
   FORMAT_LABEL,
-  formatBytes,
-  formatDate,
-  fileStem,
   modeLabel,
   parentStageIdOf,
   plural,
   resultHeadline,
 } from "../utils";
 import type { SelectedHit } from "./EvidencePane";
+import "./ResultsList.css";
 
 interface ResultsListProps {
   result: StageResult;
@@ -51,7 +64,21 @@ interface ResultsListProps {
   controlsDisabled: boolean;
   documentFilter?: DocumentHitGroup | null;
   onClearDocumentFilter?: () => void;
+  /** Optional display names for combined-scope owner ids. */
+  libraryNames?: Record<string, string>;
+  /** Set to "All libraries" when this result belongs to the combined scope. */
+  scopeLabel?: string | null;
 }
+
+/** Extra owner metadata carried from a hit group into the evidence pane. */
+type HitOwners = { ownerLibraryIds?: string[]; versionMismatch?: boolean };
+
+type OccurrencePicker = (
+  document: DocumentSummary,
+  location: LocationHitGroup,
+  occurrence: Occurrence,
+  owners?: HitOwners,
+) => void;
 
 export type ResultRow =
   | { type: "group"; groupIndex: number; group: DocumentHitGroup }
@@ -125,6 +152,10 @@ interface VirtualResultsProps {
  * component by view + projected excerpt set, so a view switch or a changed
  * result/filter mounts fresh rows with a fresh measurement cache instead of
  * reusing heights from the previous model.
+ *
+ * Row heights include the trailing card gap: gap rows carry it as bottom
+ * padding on the measured `.result-virtual-row`, joined card segments carry
+ * none, so measured heights always match the rendered geometry.
  */
 function VirtualResults({ rows, scrollRef, children }: VirtualResultsProps) {
   const virtualizer = useVirtualizer<HTMLDivElement, HTMLDivElement>({
@@ -132,9 +163,9 @@ function VirtualResults({ rows, scrollRef, children }: VirtualResultsProps) {
     getScrollElement: () => scrollRef.current,
     estimateSize: (index) => {
       const row = rows[index];
-      if (!row) return 88;
-      if (row.type === "group") return 48;
-      if (row.type === "location") return 88;
+      if (!row) return 98;
+      if (row.type === "group") return 66;
+      if (row.type === "location") return 102;
       return estimateExcerptRowHeight(row.excerpt);
     },
     // Rows shift index whenever a document expands or collapses. Key the
@@ -147,11 +178,365 @@ function VirtualResults({ rows, scrollRef, children }: VirtualResultsProps) {
     overscan: 6,
   });
 
+  // Expansion/collapse keeps the same row identity but can change a row's
+  // height (a joined header loses its trailing gap, the peek row disappears).
+  // Re-read every mounted row's real height whenever the row model changes so
+  // gaps stay correct even when no ResizeObserver notification arrives (the
+  // library's manual measureElement returns the cached size, so push the
+  // measured height through resizeItem instead of relying on it).
+  useEffect(() => {
+    const host = scrollRef.current;
+    if (!host) return;
+    host
+      .querySelectorAll<HTMLElement>(".result-virtual-row[data-row-key]")
+      .forEach((element) => {
+        const index = Number(element.getAttribute("data-index"));
+        if (!Number.isInteger(index) || index < 0) return;
+        const measured = element.offsetHeight;
+        if (measured > 0) virtualizer.resizeItem(index, measured);
+      });
+  }, [rows, scrollRef, virtualizer]);
+
   return (
     <div className="results-scroll" ref={scrollRef}>
       <div className="results-virtual" style={{ height: `${virtualizer.getTotalSize()}px` }}>
         {children(virtualizer)}
       </div>
+    </div>
+  );
+}
+
+function occurrenceIsFocused(
+  selectedHit: SelectedHit | null,
+  blockId: number,
+  occurrence: Occurrence,
+): boolean {
+  return (
+    selectedHit?.blockId === blockId &&
+    selectedHit.focusStart === occurrence.rawStart &&
+    selectedHit.focusEnd === occurrence.rawEnd
+  );
+}
+
+function sourceIsFocused(selectedHit: SelectedHit | null, source: ExcerptFileGroup["sources"][number]) {
+  return source.occurrences.some((occurrence) =>
+    occurrenceIsFocused(selectedHit, source.location.blockId, occurrence),
+  );
+}
+
+function fileIsFocused(selectedHit: SelectedHit | null, file: ExcerptFileGroup): boolean {
+  return file.sources.some((source) => sourceIsFocused(selectedHit, source));
+}
+
+interface FileIdentityProps {
+  document: DocumentSummary;
+  ownerLibraryIds?: string[];
+  versionMismatch?: boolean;
+  libraryNames?: Record<string, string>;
+}
+
+/**
+ * Shared file identity for grouped file rows and By document headers: fixed
+ * neutral format tile, full semibold filename including its extension, quieter
+ * folder path, separate owner badges (combined scope only) and the version
+ * mismatch flag when the backend supplies one.
+ */
+function FileIdentity({
+  document,
+  ownerLibraryIds,
+  versionMismatch,
+  libraryNames,
+}: FileIdentityProps) {
+  const displayName = document.displayName;
+  const compact = compactFileName(displayName);
+  const extreme = compact !== displayName;
+  const folder = folderPathLabel(document.relativePath, displayName);
+  const owners = libraryOwnerLabels(ownerLibraryIds, libraryNames);
+  const formatLabel = formatTileLabel(document.format);
+  return (
+    <span className="result-file-identity" data-testid="result-file-identity">
+      <span
+        className="result-format-tile"
+        data-format={document.format ?? "unknown"}
+        aria-hidden="true"
+      >
+        {formatLabel}
+      </span>
+      <span className="result-file-text">
+        <span className="sr-only">{formatLabel} file: </span>
+        <span
+          className={`result-file-name${extreme ? " is-extreme" : ""}`}
+          data-testid="result-file-name"
+          data-full-name={displayName}
+        >
+          {extreme ? (
+            <>
+              <span className="result-file-name-compact" aria-hidden="true">
+                {compact}
+              </span>
+              <span className="result-file-name-full sr-only">{displayName}</span>
+            </>
+          ) : (
+            displayName
+          )}
+        </span>
+        {(folder || owners.length > 0 || versionMismatch) && (
+          <span className="result-file-subline">
+            {folder && (
+              <span className="result-file-folder" data-testid="result-file-folder">
+                {folder}
+              </span>
+            )}
+            {owners.map((owner) => (
+              <span
+                className="result-owner-badge"
+                data-testid="result-owner-badge"
+                data-library-id={owner.id}
+                key={owner.id}
+              >
+                {owner.label}
+              </span>
+            ))}
+            {versionMismatch && (
+              <span className="result-version-flag" data-testid="result-version-flag">
+                Owner versions differ
+              </span>
+            )}
+          </span>
+        )}
+      </span>
+    </span>
+  );
+}
+
+interface LocatorControlsProps {
+  file: ExcerptFileGroup;
+  selectedHit: SelectedHit | null;
+  onSelectOccurrence: OccurrencePicker;
+}
+
+/**
+ * Every selectable location and repeated occurrence of one excerpt inside one
+ * file. The locator button opens the first occurrence at its location; each
+ * additional same-key occurrence at that location gets its own control so no
+ * evidence is lost. These are sibling controls of the file row, never nested
+ * inside its button.
+ */
+function LocatorControls({ file, selectedHit, onSelectOccurrence }: LocatorControlsProps) {
+  return (
+    <div
+      className="result-locator-list"
+      role="group"
+      aria-label={`Matches in ${file.document.displayName}`}
+    >
+      {file.sources.map((source) => {
+        const { location, occurrence } = source;
+        const locatorFocused = occurrenceIsFocused(selectedHit, location.blockId, occurrence);
+        const owners: HitOwners = {
+          ownerLibraryIds: file.ownerLibraryIds,
+          versionMismatch: file.versionMismatch,
+        };
+        return (
+          <span className="result-locator-group" key={`${file.document.id}-${location.blockId}`}>
+            <button
+              type="button"
+              className={`result-locator${locatorFocused ? " is-selected" : ""}`}
+              data-testid="result-locator"
+              data-document-name={file.document.displayName}
+              data-locator-label={location.locatorLabel}
+              data-block-id={location.blockId}
+              aria-current={locatorFocused ? "true" : undefined}
+              onClick={() => onSelectOccurrence(file.document, location, occurrence, owners)}
+            >
+              <MapPin size={12} aria-hidden="true" />
+              <span className="result-locator-label">{location.locatorLabel}</span>
+              {locatorFocused && (
+                <Check className="result-current-mark" size={12} aria-hidden="true" />
+              )}
+            </button>
+            {source.occurrences.slice(1).map((extra) => {
+              const extraFocused = occurrenceIsFocused(selectedHit, location.blockId, extra);
+              return (
+                <button
+                  type="button"
+                  key={`${location.blockId}-${extra.indexAtLocation}-${extra.rawStart}`}
+                  className={`result-occurrence${extraFocused ? " is-focused" : ""}`}
+                  data-testid="result-occurrence"
+                  data-document-name={file.document.displayName}
+                  data-locator-label={location.locatorLabel}
+                  data-block-id={location.blockId}
+                  data-occurrence-index={extra.indexAtLocation}
+                  aria-label={`${location.locatorLabel}, match ${extra.indexAtLocation}`}
+                  aria-current={extraFocused ? "true" : undefined}
+                  onClick={() => onSelectOccurrence(file.document, location, extra, owners)}
+                >
+                  <span className="result-occurrence-label">
+                    Match {extra.indexAtLocation}
+                  </span>
+                  {extraFocused && (
+                    <Check className="result-current-mark" size={12} aria-hidden="true" />
+                  )}
+                </button>
+              );
+            })}
+          </span>
+        );
+      })}
+    </div>
+  );
+}
+
+interface GroupedFileRowProps extends LocatorControlsProps {
+  libraryNames?: Record<string, string>;
+}
+
+/** Full-width file row: opens this file's first applicable hit. */
+function GroupedFileRow({
+  file,
+  selectedHit,
+  libraryNames,
+  onSelectOccurrence,
+}: GroupedFileRowProps) {
+  const focused = fileIsFocused(selectedHit, file);
+  const first = file.sources[0];
+  if (!first) return null;
+  return (
+    <button
+      type="button"
+      className={`result-file-row excerpt-source${focused ? " is-selected" : ""}`}
+      data-testid="result-excerpt-source"
+      data-document-name={file.document.displayName}
+      data-locator-label={first.location.locatorLabel}
+      data-file-row="grouped"
+      aria-current={focused ? "true" : undefined}
+      onClick={() =>
+        onSelectOccurrence(file.document, first.location, first.occurrence, {
+          ownerLibraryIds: file.ownerLibraryIds,
+          versionMismatch: file.versionMismatch,
+        })
+      }
+    >
+      <FileIdentity
+        document={file.document}
+        ownerLibraryIds={file.ownerLibraryIds}
+        versionMismatch={file.versionMismatch}
+        libraryNames={libraryNames}
+      />
+      {focused && (
+        <span className="result-row-cue" aria-hidden="true">
+          <Check size={13} />
+          <span>Selected</span>
+        </span>
+      )}
+    </button>
+  );
+}
+
+interface GroupedExcerptCardProps {
+  excerpt: ExcerptGroup;
+  selectedHit: SelectedHit | null;
+  libraryNames?: Record<string, string>;
+  onSelectOccurrence: OccurrencePicker;
+}
+
+/**
+ * One grouped excerpt card.
+ * - One document: its file row (and every selectable locator/occurrence) sits
+ *   above the passage.
+ * - Several documents: "Same passage in N documents", then the passage, then
+ *   one full-width file row per distinct document in first-appearance order.
+ * The representative passage action is always kept.
+ */
+function GroupedExcerptCard({
+  excerpt,
+  selectedHit,
+  libraryNames,
+  onSelectOccurrence,
+}: GroupedExcerptCardProps) {
+  const files = excerpt.files;
+  const manyDocuments = files.length > 1;
+  const passageFocused = occurrenceIsFocused(
+    selectedHit,
+    excerpt.location.blockId,
+    excerpt.occurrence,
+  );
+  const excerptFocused = excerpt.sources.some((source) =>
+    sourceIsFocused(selectedHit, source),
+  );
+  const sharedProps = { selectedHit, libraryNames, onSelectOccurrence };
+
+  const passage = (
+    <button
+      type="button"
+      className={`excerpt-passage${passageFocused ? " is-focused" : ""}`}
+      aria-current={passageFocused ? "true" : undefined}
+      onClick={() =>
+        onSelectOccurrence(excerpt.document, excerpt.location, excerpt.occurrence, {
+          ownerLibraryIds: excerpt.ownerLibraryIds,
+          versionMismatch: excerpt.versionMismatch,
+        })
+      }
+    >
+      <span className="snippet-text excerpt-text">
+        {excerpt.occurrence.contextBefore}
+        <mark>{excerpt.occurrence.matchedText}</mark>
+        {excerpt.occurrence.contextAfter}
+      </span>
+      {passageFocused && (
+        <Check className="result-current-mark excerpt-passage-cue" size={15} aria-hidden="true" />
+      )}
+    </button>
+  );
+
+  return (
+    <div
+      className={`excerpt-card${excerptFocused ? " is-selected" : ""}`}
+      data-testid="result-excerpt"
+      data-excerpt-key={excerpt.key}
+      data-document-count={files.length}
+      data-card-layout={manyDocuments ? "many-documents" : "one-document"}
+    >
+      {manyDocuments ? (
+        <>
+          <div className="excerpt-heading" data-testid="result-excerpt-heading">
+            <span>Same passage in {plural(files.length, "document")}</span>
+            {excerptFocused && (
+              <span className="result-selected-cue" aria-hidden="true">
+                <Check size={13} />
+                <span>Selected</span>
+              </span>
+            )}
+          </div>
+          {passage}
+          <div className="excerpt-files">
+            {files.map((file) => (
+              <div
+                className={`excerpt-file-item${fileIsFocused(selectedHit, file) ? " is-selected" : ""}`}
+                key={file.document.id}
+                data-testid="result-file-item"
+                data-document-name={file.document.displayName}
+              >
+                <GroupedFileRow file={file} {...sharedProps} />
+                <LocatorControls file={file} {...sharedProps} />
+              </div>
+            ))}
+          </div>
+        </>
+      ) : (
+        <>
+          {files[0] && (
+            <div
+              className={`excerpt-file-item${fileIsFocused(selectedHit, files[0]) ? " is-selected" : ""}`}
+              data-testid="result-file-item"
+              data-document-name={files[0].document.displayName}
+            >
+              <GroupedFileRow file={files[0]} {...sharedProps} />
+              <LocatorControls file={files[0]} {...sharedProps} />
+            </div>
+          )}
+          {passage}
+        </>
+      )}
     </div>
   );
 }
@@ -167,6 +552,8 @@ export function ResultsList({
   controlsDisabled,
   documentFilter = null,
   onClearDocumentFilter,
+  libraryNames,
+  scopeLabel = null,
 }: ResultsListProps) {
   const stage = stages.find((item) => item.id === result.stageId) ?? null;
   const parentStageId = parentStageIdOf(stage);
@@ -205,8 +592,13 @@ export function ResultsList({
     return buildResultRows(view, visibleGroups, excerptGroups, expanded);
   }, [view, excerptGroups, visibleGroups, expanded]);
 
-  const toggleView = () => {
-    const next: ResultsView = view === "grouped" ? "by-document" : "grouped";
+  /**
+   * Explicit mode choice only: this is the only place that writes the saved
+   * preference. Mount, result refreshes, filtering and disclosure never write.
+   * Choosing the already-active mode is a no-op.
+   */
+  const selectView = (next: ResultsView) => {
+    if (next === view) return;
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
     setView(next);
     writeResultsViewPreference(next);
@@ -221,15 +613,11 @@ export function ResultsList({
     });
   };
 
-  const isSelectedOccurrence = (blockId: number, occurrence: Occurrence) =>
-    selectedHit?.blockId === blockId &&
-    selectedHit.focusStart === occurrence.rawStart &&
-    selectedHit.focusEnd === occurrence.rawEnd;
-
-  const selectOccurrence = (
+  const selectOccurrence: OccurrencePicker = (
     document: DocumentSummary,
     location: LocationHitGroup,
     occurrence: Occurrence,
+    owners,
   ) => {
     onSelectHit({
       blockId: location.blockId,
@@ -244,10 +632,16 @@ export function ResultsList({
       query: result.query,
       mode: result.mode,
       matchCase: result.matchCase,
+      ...(owners?.ownerLibraryIds !== undefined
+        ? { ownerLibraryIds: owners.ownerLibraryIds }
+        : {}),
+      ...(owners?.versionMismatch ? { versionMismatch: true } : {}),
     });
   };
 
   const scopeIsLibrary = result.scopeKind === "library";
+  const combinedScope = Boolean(scopeLabel);
+  const scopeName = scopeLabel ?? "";
   const scopeCount = result.scopeDocumentCount;
   const reductionPercent =
     scopeCount > 0 ? Math.round((result.removedDocumentCount / scopeCount) * 100) : 0;
@@ -284,10 +678,17 @@ export function ResultsList({
           <div className="stage-summary-scope">
             <p className="result-subline">
               {scopeIsLibrary ? (
+                combinedScope ? (
+                  <>
+                    Searched all <strong>{plural(scopeCount, "searchable document")}</strong> in{" "}
+                    {scopeName}
+                  </>
+                ) : (
                 <>
                   Searched all <strong>{plural(scopeCount, "searchable document")}</strong> in this
                   library
                 </>
+                )
               ) : (
                 <>
                   Searched every indexed location in the{" "}
@@ -365,14 +766,17 @@ export function ResultsList({
           </span>
           <h2>
             {scopeIsLibrary
-              ? "No matches in the entire library"
+              ? combinedScope
+                ? `No matches in ${scopeName}`
+                : "No matches in the entire library"
               : `No matches in these ${plural(scopeCount, "document")}`}
           </h2>
           <p>
             <strong>“{result.query}”</strong> was searched as{" "}
             {result.mode === "exact" ? "an exact, whole-word phrase" : "a word-family prefix"}
             {result.matchCase ? " with Match case on" : ""} across the full extracted text of{" "}
-            {plural(scopeCount, "document")}. No document matched.
+            {plural(scopeCount, "document")}
+            {combinedScope ? ` in ${scopeName}` : ""}. No document matched.
           </p>
           <ul className="no-results-tips">
             <li>Check the spelling, or turn off Match case.</li>
@@ -382,7 +786,11 @@ export function ResultsList({
                 : "Word family matches the start of a word only."}
             </li>
             {!scopeIsLibrary && (
-              <li>The wording may exist elsewhere in the library, outside this narrowed set.</li>
+              <li>
+                {combinedScope
+                  ? `The wording may exist elsewhere in ${scopeName}, outside this narrowed set.`
+                  : "The wording may exist elsewhere in the library, outside this narrowed set."}
+              </li>
             )}
           </ul>
           <div className="no-results-actions">
@@ -394,7 +802,7 @@ export function ResultsList({
                 disabled={globalSearchBusy}
               >
                 {globalSearchBusy ? <LoaderCircle size={16} className="spin" /> : null}
-                Search entire library
+                {combinedScope ? `Search ${scopeName}` : "Search entire library"}
               </button>
             ) : null}
             <button
@@ -408,8 +816,9 @@ export function ResultsList({
           </div>
           {!scopeIsLibrary && (
             <p className="no-results-footnote">
-              Searching the entire library adds a new branch from All documents. This branch stays
-              in the tree.
+              {combinedScope
+                ? `Searching ${scopeName} adds a new branch from All documents. This branch stays in the tree.`
+                : "Searching the entire library adds a new branch from All documents. This branch stays in the tree."}
             </p>
           )}
         </div>
@@ -448,14 +857,45 @@ export function ResultsList({
                   <span aria-hidden="true">·</span>
                 </>
               )}
-              <button
-                type="button"
-                className="text-button results-view-toggle"
-                aria-pressed={view === "by-document"}
-                onClick={toggleView}
+              <div
+                className="results-view-segmented"
+                role="group"
+                aria-label="Result view"
+                data-testid="results-view-segmented"
               >
-                By document
-              </button>
+                <button
+                  type="button"
+                  className="results-view-segment"
+                  aria-pressed={view === "grouped"}
+                  onClick={() => selectView("grouped")}
+                >
+                  {view === "grouped" && (
+                    <Check
+                      className="results-view-segment-cue"
+                      size={12}
+                      aria-hidden="true"
+                      data-testid="results-view-segment-cue"
+                    />
+                  )}
+                  <span>Grouped excerpts</span>
+                </button>
+                <button
+                  type="button"
+                  className="results-view-segment"
+                  aria-pressed={view === "by-document"}
+                  onClick={() => selectView("by-document")}
+                >
+                  {view === "by-document" && (
+                    <Check
+                      className="results-view-segment-cue"
+                      size={12}
+                      aria-hidden="true"
+                      data-testid="results-view-segment-cue"
+                    />
+                  )}
+                  <span>By document</span>
+                </button>
+              </div>
             </div>
           </div>
           <VirtualResults
@@ -469,20 +909,44 @@ export function ResultsList({
                 if (!row) return null;
                 if (row.type === "group") {
                   const isExpanded = expanded.has(row.groupIndex);
+                  const nextRow = rows[virtualRow.index + 1];
+                  const joinedToLocations =
+                    isExpanded &&
+                    nextRow?.type === "location" &&
+                    nextRow.groupIndex === row.groupIndex;
                   const doc = row.group.document;
+                  const groupFocused = Boolean(
+                    selectedHit &&
+                      row.group.locations.some(
+                        (location) => location.blockId === selectedHit.blockId,
+                      ),
+                  );
+                  const firstLocation = row.group.locations[0];
                   return (
                     <div
                       key={`group-${doc.id}`}
                       data-index={virtualRow.index}
+                      data-row-key={resultRowKey(row)}
                       ref={virtualizer.measureElement}
-                      className="result-virtual-row"
+                      className={`result-virtual-row is-document-row${
+                        joinedToLocations ? " is-joined" : ""
+                      }`}
                       style={{ transform: `translateY(${virtualRow.start}px)` }}
                     >
-                      <div className={`doc-group ${isExpanded ? "is-expanded" : ""}`}>
+                      <div
+                        className={`doc-group result-file-card ${
+                          isExpanded ? "is-expanded" : "is-collapsed"
+                        }${joinedToLocations ? " is-card-start" : " is-card-single"}`}
+                        data-card-part={joinedToLocations ? "start" : "single"}
+                        data-card-document={doc.id}
+                      >
                         <button
                           type="button"
-                          className="doc-group-header"
+                          className={`doc-group-header result-file-row${
+                            groupFocused ? " is-selected" : ""
+                          }`}
                           aria-expanded={isExpanded}
+                          aria-current={groupFocused ? "true" : undefined}
                           onClick={() => toggleGroup(row.groupIndex)}
                           data-testid="result-document"
                           data-document-name={doc.displayName}
@@ -490,34 +954,31 @@ export function ResultsList({
                           <span className="doc-expand-icon" aria-hidden="true">
                             {isExpanded ? <ChevronDown size={18} /> : <ChevronRight size={18} />}
                           </span>
-                          <span className={`format-badge format-${doc.format ?? "unknown"}`}>
-                            {doc.format ? FORMAT_LABEL[doc.format] : "FILE"}
-                          </span>
-                          <span className="doc-group-text">
-                            <span className="doc-group-name" title={doc.displayName}>
-                              {doc.displayName}
-                            </span>
-                            <span className="doc-group-path" title={doc.relativePath}>
-                              {doc.relativePath}
-                            </span>
-                          </span>
-                          <span className="doc-group-meta">
-                            <span className="doc-group-facts">
-                              {formatBytes(doc.sizeBytes)} · Modified {formatDate(doc.modifiedIso)}
-                            </span>
-                            <span className="doc-group-status">Searchable</span>
-                          </span>
+                          <FileIdentity
+                            document={doc}
+                            ownerLibraryIds={row.group.ownerLibraryIds}
+                            versionMismatch={row.group.versionMismatch}
+                            libraryNames={libraryNames}
+                          />
                           <span className="doc-group-counts">
-                            <strong>{plural(row.group.occurrenceCount, "match", "matches")}</strong>
+                            <strong>
+                              {plural(row.group.occurrenceCount, "match", "matches")}
+                            </strong>
                             <span>{plural(row.group.locationCount, "location")}</span>
                           </span>
+                          {groupFocused && (
+                            <span className="result-row-cue" aria-hidden="true">
+                              <Check size={13} />
+                              <span>Selected</span>
+                            </span>
+                          )}
                         </button>
                         {!isExpanded && (
                           <div className="doc-group-peek" aria-hidden="true">
-                            {row.group.locations[0]?.locatorLabel}
+                            {firstLocation?.locatorLabel}
                             {row.group.locationCount > 1 &&
                               ` + ${row.group.locationCount - 1} more`}{" "}
-                            · {row.group.locations[0]?.occurrences[0]?.matchedText}
+                            · {firstLocation?.occurrences[0]?.matchedText}
                           </div>
                         )}
                       </div>
@@ -525,132 +986,66 @@ export function ResultsList({
                   );
                 }
                 if (row.type === "excerpt") {
-                  const excerpt = row.excerpt;
-                  const representativeSelected = isSelectedOccurrence(
-                    excerpt.location.blockId,
-                    excerpt.occurrence,
-                  );
-                  const excerptSelected = excerpt.sources.some((source) =>
-                    isSelectedOccurrence(source.location.blockId, source.occurrence),
-                  );
-                  const sourceIsSelected = (source: ExcerptSource) =>
-                    isSelectedOccurrence(source.location.blockId, source.occurrence);
                   return (
                     <div
-                      key={`excerpt-${excerpt.key}`}
+                      key={`excerpt-${row.excerpt.key}`}
                       data-index={virtualRow.index}
+                      data-row-key={resultRowKey(row)}
                       ref={virtualizer.measureElement}
-                      className="result-virtual-row"
+                      className="result-virtual-row is-excerpt-row"
                       style={{ transform: `translateY(${virtualRow.start}px)` }}
                     >
-                      <div
-                        className={`excerpt-card ${excerptSelected ? "is-selected" : ""}`}
-                        data-testid="result-excerpt"
-                        data-excerpt-key={excerpt.key}
-                      >
-                        <button
-                          type="button"
-                          className={`excerpt-passage ${
-                            representativeSelected ? "is-focused" : ""
-                          }`}
-                          onClick={() =>
-                            selectOccurrence(
-                              excerpt.document,
-                              excerpt.location,
-                              excerpt.occurrence,
-                            )
-                          }
-                        >
-                          <span className="snippet-text excerpt-text">
-                            {excerpt.occurrence.contextBefore}
-                            <mark>{excerpt.occurrence.matchedText}</mark>
-                            {excerpt.occurrence.contextAfter}
-                          </span>
-                        </button>
-                        <div className="excerpt-support">
-                          <div className="excerpt-meta">
-                            Found in {plural(excerpt.documentCount, "document")}
-                          </div>
-                          <div className="excerpt-meta">
-                            Sources ({excerpt.sources.length})
-                          </div>
-                          <div className="excerpt-sources">
-                            {excerpt.sources.map((source) => {
-                              const sourceSelected = sourceIsSelected(source);
-                              return (
-                                <button
-                                  type="button"
-                                  key={`${source.document.id}-${source.location.blockId}`}
-                                  className={`excerpt-source ${
-                                    sourceSelected ? "is-selected" : ""
-                                  }`}
-                                  onClick={() =>
-                                    selectOccurrence(
-                                      source.document,
-                                      source.location,
-                                      source.occurrence,
-                                    )
-                                  }
-                                  data-testid="result-excerpt-source"
-                                  data-document-name={source.document.displayName}
-                                  data-locator-label={source.location.locatorLabel}
-                                >
-                                  <span
-                                    className={`tree-doc-format excerpt-source-format format-${
-                                      source.document.format ?? "unknown"
-                                    }`}
-                                  >
-                                    {source.document.format
-                                      ? FORMAT_LABEL[source.document.format]
-                                      : "FILE"}
-                                  </span>
-                                  {" "}
-                                  <span
-                                    className="excerpt-source-name"
-                                    title={source.document.displayName}
-                                  >
-                                    {fileStem(source.document.displayName)}
-                                  </span>
-                                  <span className="excerpt-source-separator" aria-hidden="true">
-                                    {" · "}
-                                  </span>
-                                  <span className="excerpt-source-locator">
-                                    {source.location.locatorLabel}
-                                  </span>
-                                </button>
-                              );
-                            })}
-                          </div>
-                        </div>
-                      </div>
+                      <GroupedExcerptCard
+                        excerpt={row.excerpt}
+                        selectedHit={selectedHit}
+                        libraryNames={libraryNames}
+                        onSelectOccurrence={selectOccurrence}
+                      />
                     </div>
                   );
                 }
                 const { location, group } = row;
                 const locationSelected = selectedHit?.blockId === location.blockId;
+                const previousRow = rows[virtualRow.index - 1];
                 const nextRow = rows[virtualRow.index + 1];
+                const isFirstInGroup =
+                  previousRow?.type === "group" &&
+                  previousRow.groupIndex === row.groupIndex;
                 const isLastInGroup =
-                  !nextRow || nextRow.type !== "location" || nextRow.groupIndex !== row.groupIndex;
+                  !nextRow ||
+                  nextRow.type !== "location" ||
+                  nextRow.groupIndex !== row.groupIndex;
                 return (
                   <div
                     key={`location-${location.blockId}`}
                     data-index={virtualRow.index}
+                    data-row-key={resultRowKey(row)}
                     ref={virtualizer.measureElement}
-                    className="result-virtual-row"
+                    className={`result-virtual-row is-location-row${
+                      isLastInGroup ? "" : " is-joined"
+                    }`}
                     style={{ transform: `translateY(${virtualRow.start}px)` }}
                   >
                     <div
-                      className={`location-card ${locationSelected ? "is-selected" : ""} ${
-                        isLastInGroup ? "is-last" : ""
+                      className={`location-card${
+                        locationSelected ? " is-selected" : ""
+                      }${isFirstInGroup ? " is-joined-first" : " is-joined-middle"}${
+                        isLastInGroup ? " is-joined-last" : ""
                       }`}
                       data-testid="result-location"
                       data-locator-label={location.locatorLabel}
+                      data-card-part={isLastInGroup ? "end" : "body"}
+                      data-card-document={group.document.id}
                     >
                       <button
                         type="button"
                         className="location-header"
+                        aria-current={locationSelected ? "true" : undefined}
                         onClick={() =>
-                          selectOccurrence(group.document, location, location.occurrences[0])
+                          selectOccurrence(group.document, location, location.occurrences[0], {
+                            ownerLibraryIds: group.ownerLibraryIds,
+                            versionMismatch: group.versionMismatch,
+                          })
                         }
                         aria-label={`${location.locatorLabel}, ${plural(
                           location.occurrenceCount,
@@ -668,6 +1063,9 @@ export function ResultsList({
                         <span className="location-count">
                           {plural(location.occurrenceCount, "match", "matches")} here
                         </span>
+                        {locationSelected && (
+                          <Check className="result-current-mark" size={14} aria-hidden="true" />
+                        )}
                       </button>
                       <div className="snippet-list">
                         {location.occurrences.map((occurrence) => {
@@ -680,8 +1078,12 @@ export function ResultsList({
                               type="button"
                               key={`${location.blockId}-${occurrence.indexAtLocation}`}
                               className={`snippet-line ${focused ? "is-focused" : ""}`}
+                              aria-current={focused ? "true" : undefined}
                               onClick={() =>
-                                selectOccurrence(group.document, location, occurrence)
+                                selectOccurrence(group.document, location, occurrence, {
+                                  ownerLibraryIds: group.ownerLibraryIds,
+                                  versionMismatch: group.versionMismatch,
+                                })
                               }
                             >
                               <span className="snippet-number" aria-hidden="true">
@@ -692,6 +1094,13 @@ export function ResultsList({
                                 <mark>{occurrence.matchedText}</mark>
                                 {occurrence.contextAfter}
                               </span>
+                              {focused && (
+                                <Check
+                                  className="result-current-mark snippet-focus-cue"
+                                  size={13}
+                                  aria-hidden="true"
+                                />
+                              )}
                             </button>
                           );
                         })}

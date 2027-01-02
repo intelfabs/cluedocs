@@ -8,10 +8,10 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use chrono::Datelike;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 
 use crate::error::{ClueDocsError, Result};
-use crate::export::{export_stage, ExportInput};
+use crate::export::{export_stage, CombinedExportScope, ExportInput};
 use crate::extract::ExtractorRegistry;
 use crate::model::*;
 use crate::normalize::{canonical_excerpt, normalize_for_search, CanonicalExcerpt};
@@ -19,15 +19,17 @@ use crate::pathing::{
     path_key, resolve_existing, scan_file, scan_folder, source_looks_available,
     validate_destination_directory, validate_export_path, ScannedFile,
 };
+use crate::scope::{self, ResolvedScope, ScopeSnapshot};
 use crate::search::CompiledQuery;
 use crate::store::{
     self, clear_undo_for_library, coverage_for_library, delete_blocks, get_block_preview,
     get_document, get_document_by_path, get_investigation_detail, get_library_detail,
     get_library_summary, get_source, get_stage, insert_blocks_tx,
-    list_indexed_document_ids, list_investigation_summaries, list_libraries,
-    list_non_searchable_documents, list_sources, list_stages, now_iso, pop_undo_snapshot,
-    push_undo_snapshot, replace_stages_tx, setting_delete, setting_get,
-    setting_set, Db, DocumentDbRow, HitBlockRow, StoredBlock, StageRow,
+    list_document_overlap_rows, list_document_path_keys, list_indexed_document_ids,
+    list_investigation_summaries, list_libraries, list_non_searchable_documents, list_sources,
+    list_stages, now_iso, pop_undo_snapshot, push_undo_snapshot, replace_stages_tx,
+    setting_delete, setting_get, setting_set, Db, DocumentDbRow, HitBlockRow, StoredBlock,
+    StageRow,
 };
 
 const LOG_LIMIT_BYTES: u64 = 512 * 1024;
@@ -114,6 +116,17 @@ struct ScannedSource {
     status: crate::model::SourceStatus,
     files: Vec<ScannedFile>,
     warnings: Vec<String>,
+}
+
+/// Metadata from the read-only preview scan for one valid input. Used to
+/// classify the input against a destination library without rescanning.
+struct PreviewSourceCandidate {
+    input: String,
+    resolved_path: String,
+    source_key: String,
+    /// Document `path_key`s the source's scan reports (every scanned file,
+    /// mirroring what `add_sources` would consider inserting).
+    document_keys: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -381,10 +394,49 @@ impl Engine {
 
     pub fn activate_library(&self, library_id: &str) -> Result<LibraryDetail> {
         let conn = self.db.conn()?;
-        let detail = get_library_detail(&conn, library_id)?;
-        setting_set(&conn, "last_active_library_id", library_id)?;
-        setting_delete(&conn, "last_active_investigation_id")?;
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
+        let detail = get_library_detail(&tx, library_id)?;
+        store::write_active_scope(
+            &tx,
+            &ActiveScope::Library {
+                library_id: library_id.to_string(),
+            },
+        )?;
+        setting_delete(&tx, store::SETTING_LAST_ACTIVE_INVESTIGATION_ID)?;
+        tx.commit()?;
         Ok(detail)
+    }
+
+    /// Select the All-libraries home scope. Requires at least two real member
+    /// libraries, clears the library pointer and the active investigation
+    /// pointer, and returns a fresh combined overview.
+    pub fn activate_all_libraries(&self) -> Result<CombinedOverview> {
+        let conn = self.db.conn()?;
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
+        let members = scope::load_scope_members(&tx, OwnerKind::AllLibraries, None)?;
+        if members.len() < 2 {
+            return Err(ClueDocsError::InvalidQuery(
+                "All libraries needs at least two libraries. Add another library first.".into(),
+            ));
+        }
+        let member_ids: Vec<String> = members
+            .iter()
+            .map(|member| member.library_id.clone())
+            .collect();
+        store::write_active_scope(&tx, &ActiveScope::AllLibraries)?;
+        setting_delete(&tx, store::SETTING_LAST_ACTIVE_INVESTIGATION_ID)?;
+        let overview = scope::combined_overview(&tx, &member_ids)?;
+        tx.commit()?;
+        Ok(overview)
+    }
+
+    /// Fresh overview for the current real member libraries. The All-libraries
+    /// entry is unavailable below two members. Members, documents, coverage and
+    /// source counts are read from one deferred SQLite read transaction, so a
+    /// concurrent writer can never produce a torn overview.
+    pub fn get_combined_overview(&self) -> Result<CombinedOverview> {
+        let conn = self.db.conn()?;
+        read_combined_overview(&conn)
     }
 
     pub fn get_document_summary(&self, document_id: &str) -> Result<DocumentSummary> {
@@ -397,11 +449,163 @@ impl Engine {
         paths: &[String],
         include_subfolders: bool,
     ) -> PreviewSourcesResponse {
+        // Legacy entry point: previews against a new-library destination and
+        // keeps its infallible signature. Database enrichment is additive, so
+        // a legacy caller still gets the original items/counts even if the
+        // optional destination metadata cannot be read.
+        match self.preview_sources_for_destination(paths, include_subfolders, None) {
+            Ok(preview) => preview,
+            Err(_) => self.scan_preview_sources(paths, include_subfolders).0,
+        }
+    }
+
+    /// Previews source inputs for a specific destination.
+    ///
+    /// `destination_library_id = Some(id)` requires that library to exist
+    /// (otherwise `NotFound`, never a substitute destination) and classifies
+    /// inputs against its existing sources and documents. `None` previews a
+    /// new-library destination and compares overlaps against every existing
+    /// library. Only read-only preview scan data and existing local database
+    /// metadata are used; no library is mutated and no file content is read.
+    pub fn preview_sources_for_destination(
+        &self,
+        paths: &[String],
+        include_subfolders: bool,
+        destination_library_id: Option<&str>,
+    ) -> Result<PreviewSourcesResponse> {
+        let conn = self.db.conn()?;
+        // Resolve the destination before scanning so a vanished target is
+        // reported as NotFound rather than silently treated as a new library.
+        let destination = match destination_library_id {
+            Some(id) => Some(get_library_summary(&conn, id)?),
+            None => None,
+        };
+
+        let (mut response, candidates) = self.scan_preview_sources(paths, include_subfolders);
+
+        let existing_library_ids: HashSet<String> = list_libraries(&conn)?
+            .into_iter()
+            .map(|library| library.id)
+            .collect();
+
+        let mut destination_source_keys: HashSet<String> = HashSet::new();
+        let mut destination_document_keys: HashSet<String> = HashSet::new();
+        if let Some(destination) = &destination {
+            for source in list_sources(&conn, &destination.id)? {
+                destination_source_keys.insert(path_key(&source.path));
+            }
+            destination_document_keys.extend(list_document_path_keys(&conn, &destination.id)?);
+        }
+
+        let items = std::mem::take(&mut response.items);
+        let mut skipped: Vec<PathSkip> = Vec::new();
+        let mut addable: Vec<PreviewSourceCandidate> = Vec::new();
+        let mut selected_source_keys: HashSet<String> = HashSet::new();
+        let mut preview_document_keys: HashSet<String> = HashSet::new();
+
+        for (item, candidate) in items.iter().zip(candidates.into_iter()) {
+            match candidate {
+                Some(candidate) => {
+                    preview_document_keys.extend(candidate.document_keys.iter().cloned());
+                    if destination_source_keys.contains(&candidate.source_key) {
+                        skipped.push(PathSkip {
+                            input: candidate.input.clone(),
+                            reason: "This source is already in the library.".into(),
+                        });
+                        continue;
+                    }
+                    if !selected_source_keys.insert(candidate.source_key.clone()) {
+                        skipped.push(PathSkip {
+                            input: candidate.input.clone(),
+                            reason: "This source duplicates another path in this selection.".into(),
+                        });
+                        continue;
+                    }
+                    addable.push(candidate);
+                }
+                None => skipped.push(PathSkip {
+                    input: item.input.clone(),
+                    reason: item
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "This path is not a valid source.".into()),
+                }),
+            }
+        }
+
+        response.addable_count = addable.len() as u32;
+        response.existing_document_count = preview_document_keys
+            .iter()
+            .filter(|key| destination_document_keys.contains(*key))
+            .count() as u32;
+
+        // Would-be-added documents: unique resolved document path_keys from
+        // addable sources that the destination does not know yet. Map each to
+        // the first addable source (input order) that contributes it.
+        let mut would_add_source: HashMap<String, usize> = HashMap::new();
+        for (index, candidate) in addable.iter().enumerate() {
+            for key in &candidate.document_keys {
+                if destination_document_keys.contains(key) {
+                    continue;
+                }
+                would_add_source.entry(key.clone()).or_insert(index);
+            }
+        }
+        response.new_document_count = would_add_source.len() as u32;
+
+        if !would_add_source.is_empty() {
+            let excluded_library_id = destination.as_ref().map(|library| library.id.as_str());
+            let rows = list_document_overlap_rows(&conn, excluded_library_id)?;
+            let mut seen_overlaps: HashSet<(String, String)> = HashSet::new();
+            for row in rows {
+                if !existing_library_ids.contains(&row.library_id) {
+                    continue;
+                }
+                if destination
+                    .as_ref()
+                    .is_some_and(|library| library.id == row.library_id)
+                {
+                    continue;
+                }
+                let Some(&source_index) = would_add_source.get(&row.path_key) else {
+                    continue;
+                };
+                if !seen_overlaps.insert((row.library_id.clone(), row.id.clone())) {
+                    continue;
+                }
+                let candidate = &addable[source_index];
+                response.overlaps.push(PreviewOverlap {
+                    input: candidate.input.clone(),
+                    resolved_path: candidate.resolved_path.clone(),
+                    display_name: row.display_name,
+                    library_id: row.library_id,
+                    document_id: row.id,
+                    status: row.status,
+                });
+            }
+        }
+        response.overlap_document_count = response.overlaps.len() as u32;
+        response.skipped = skipped;
+        response.items = items;
+        Ok(response)
+    }
+
+    /// Read-only path preview preserving the original item, supported,
+    /// unsupported and valid-count semantics. Also returns one optional
+    /// candidate (aligned with `items`) for each valid input so destination
+    /// classification uses only the data this preview already scanned.
+    fn scan_preview_sources(
+        &self,
+        paths: &[String],
+        include_subfolders: bool,
+    ) -> (PreviewSourcesResponse, Vec<Option<PreviewSourceCandidate>>) {
         let mut items = Vec::new();
+        let mut candidates: Vec<Option<PreviewSourceCandidate>> = Vec::new();
         let mut total_supported = 0u32;
         let mut total_unsupported = 0u32;
         let mut valid_count = 0u32;
         for input in paths {
+            let mut candidate: Option<PreviewSourceCandidate> = None;
             let mut item = PathPreview {
                 input: input.clone(),
                 resolved_path: None,
@@ -428,10 +632,12 @@ impl Engine {
                             "Network locations may be slower or temporarily unavailable.".into(),
                         );
                     }
+                    let mut document_keys: Vec<String> = Vec::new();
                     match resolved.kind {
                         SourceKind::File => {
                             item.supported_count = 1;
                             item.total_bytes = resolved.size_bytes;
+                            document_keys.push(path_key(&resolved.resolved));
                         }
                         SourceKind::Folder => {
                             match scan_folder(
@@ -441,6 +647,7 @@ impl Engine {
                             ) {
                                 Ok(scan) => {
                                     for file in &scan.files {
+                                        document_keys.push(file.path_key.clone());
                                         match file.pre_status {
                                             None if file.format.is_some() => {
                                                 item.supported_count += 1;
@@ -492,6 +699,12 @@ impl Engine {
                         if !warnings.is_empty() {
                             item.warning = Some(warnings.join(" "));
                         }
+                        candidate = Some(PreviewSourceCandidate {
+                            input: input.clone(),
+                            resolved_path: resolved.resolved.clone(),
+                            source_key: path_key(&resolved.resolved),
+                            document_keys,
+                        });
                     }
                 }
                 Err(error) => {
@@ -499,13 +712,21 @@ impl Engine {
                 }
             }
             items.push(item);
+            candidates.push(candidate);
         }
-        PreviewSourcesResponse {
+        let response = PreviewSourcesResponse {
             items,
             total_supported,
             total_unsupported,
             valid_count,
-        }
+            addable_count: 0,
+            new_document_count: 0,
+            existing_document_count: 0,
+            overlap_document_count: 0,
+            overlaps: Vec::new(),
+            skipped: Vec::new(),
+        };
+        (response, candidates)
     }
 
     fn prepare_source(
@@ -685,9 +906,9 @@ impl Engine {
                         id, library_id, source_id, path, path_key, relative_path, display_name,
                         format, extension, size_bytes, modified_ns, status, status_detail,
                         page_count, block_count, text_chars, extractor_version, extracted_at,
-                        indexed_at, created_at, updated_at
+                        indexed_at, created_at, updated_at, physical_file_key
                      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-                               NULL, 0, 0, 0, NULL, NULL, ?14, ?14)",
+                               NULL, 0, 0, 0, NULL, NULL, ?14, ?14, ?15)",
                     params![
                         doc_id,
                         lib_id,
@@ -703,6 +924,7 @@ impl Engine {
                         status.as_str(),
                         detail,
                         now,
+                        file.physical_file_key,
                     ],
                 )?;
                 total_added_documents = total_added_documents.saturating_add(1);
@@ -714,9 +936,20 @@ impl Engine {
             "UPDATE libraries SET updated_at = ?1 WHERE id = ?2",
             params![now, lib_id],
         )?;
-        setting_set(&tx, "last_active_library_id", &lib_id)?;
+        // Creating a library selects it and clears the previous active
+        // investigation pointer (its saved state is untouched). Adding sources
+        // to an existing library never retargets the workspace or clears the
+        // active investigation; the caller reports the committed destination.
         if creating_library {
-            setting_delete(&tx, "last_active_investigation_id")?;
+            store::write_active_scope(
+                &tx,
+                &ActiveScope::Library {
+                    library_id: lib_id.clone(),
+                },
+            )?;
+            setting_delete(&tx, store::SETTING_LAST_ACTIVE_INVESTIGATION_ID)?;
+            // Membership changed: every combined scope now has a new member.
+            store::clear_undo_for_combined(&tx)?;
         }
         tx.commit()?;
 
@@ -747,15 +980,118 @@ impl Engine {
     pub fn delete_library(&self, library_id: &str) -> Result<()> {
         let conn = self.db.conn()?;
         get_library_summary(&conn, library_id)?;
-        conn.execute("DELETE FROM libraries WHERE id = ?1", [library_id])?;
-        if setting_get(&conn, "last_active_library_id")?.as_deref() == Some(library_id) {
-            let remaining = list_libraries(&conn)?;
-            match remaining.first() {
-                Some(library) => setting_set(&conn, "last_active_library_id", &library.id)?,
-                None => setting_delete(&conn, "last_active_library_id")?,
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
+        let stored_active_investigation =
+            setting_get(&tx, store::SETTING_LAST_ACTIVE_INVESTIGATION_ID)?
+                .filter(|id| !id.is_empty());
+        let stored_scope_kind = store::active_scope_kind(&tx)?;
+        let stored_library_pointer = setting_get(&tx, store::SETTING_LAST_ACTIVE_LIBRARY_ID)?;
+
+        // Deleting the library cascades only its own single-owned
+        // investigations; combined rows have a NULL owner and survive.
+        tx.execute("DELETE FROM libraries WHERE id = ?1", [library_id])?;
+        // Membership changed: clear combined undo and the deleted library's
+        // single undo (cascaded rows are already gone). Unrelated single
+        // investigations in surviving libraries keep their undo.
+        store::clear_undo_for_library(&tx, library_id)?;
+
+        let remaining = list_libraries(&tx)?;
+        let remaining_ids: HashSet<&str> = remaining.iter().map(|library| library.id.as_str()).collect();
+        let surviving_library_pointer = stored_library_pointer
+            .as_deref()
+            .filter(|id| remaining_ids.contains(id))
+            .map(str::to_string)
+            .or_else(|| remaining.first().map(|library| library.id.clone()));
+
+        let active_owner: Option<(OwnerKind, Option<String>)> = match stored_active_investigation.as_deref() {
+            Some(id) => {
+                let kind: Option<String> = tx
+                    .query_row(
+                        "SELECT owner_kind FROM investigations WHERE id = ?1",
+                        [id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                match kind {
+                    Some(kind) => {
+                        let owner_library: Option<String> = tx
+                            .query_row(
+                                "SELECT library_id FROM investigations WHERE id = ?1",
+                                [id],
+                                |row| row.get(0),
+                            )
+                            .optional()?
+                            .flatten();
+                        Some((OwnerKind::from_db(&kind), owner_library))
+                    }
+                    None => None,
+                }
             }
-            setting_delete(&conn, "last_active_investigation_id")?;
+            None => None,
+        };
+
+        let mut next_active_investigation: Option<String> = None;
+        let next_scope: ActiveScope;
+        match (stored_active_investigation.as_deref(), active_owner) {
+            // An unaffected active single investigation in a surviving library
+            // is kept, and the scope mirror follows its stored owner.
+            (Some(id), Some((OwnerKind::Library, owner_library))) => {
+                match owner_library {
+                    Some(owner) if remaining_ids.contains(owner.as_str()) => {
+                        next_active_investigation = Some(id.to_string());
+                        next_scope = ActiveScope::Library { library_id: owner };
+                    }
+                    _ => {
+                        // Single investigation removed by the cascade.
+                        next_scope = match surviving_library_pointer {
+                            Some(library_id) => ActiveScope::Library { library_id },
+                            None => ActiveScope::Empty,
+                        };
+                    }
+                }
+            }
+            // A combined active investigation stays active only while at least
+            // two real members remain.
+            (Some(id), Some((OwnerKind::AllLibraries, _))) if remaining.len() >= 2 => {
+                next_active_investigation = Some(id.to_string());
+                next_scope = ActiveScope::AllLibraries;
+            }
+            (Some(_), Some((OwnerKind::AllLibraries, _))) => {
+                next_scope = match surviving_library_pointer {
+                    Some(library_id) => ActiveScope::Library { library_id },
+                    None => ActiveScope::Empty,
+                };
+            }
+            // The stored active pointer no longer names a row (for example a
+            // single investigation removed by this cascade).
+            (Some(_), None) => {
+                next_scope = match surviving_library_pointer {
+                    Some(library_id) => ActiveScope::Library { library_id },
+                    None => ActiveScope::Empty,
+                };
+            }
+            // No active investigation: keep the All-libraries home while at
+            // least two members remain; otherwise fall back to a product home.
+            (None, _) => {
+                if stored_scope_kind.as_deref() == Some(store::SCOPE_KIND_ALL_LIBRARIES)
+                    && remaining.len() >= 2
+                {
+                    next_scope = ActiveScope::AllLibraries;
+                } else {
+                    next_scope = match surviving_library_pointer {
+                        Some(library_id) => ActiveScope::Library { library_id },
+                        None => ActiveScope::Empty,
+                    };
+                }
+            }
         }
+
+        store::write_active_scope(&tx, &next_scope)?;
+        match &next_active_investigation {
+            Some(id) => setting_set(&tx, store::SETTING_LAST_ACTIVE_INVESTIGATION_ID, id)?,
+            None => setting_delete(&tx, store::SETTING_LAST_ACTIVE_INVESTIGATION_ID)?,
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -849,9 +1185,9 @@ impl Engine {
                     id, library_id, source_id, path, path_key, relative_path, display_name,
                     format, extension, size_bytes, modified_ns, status, status_detail,
                     page_count, block_count, text_chars, extractor_version, extracted_at,
-                    indexed_at, created_at, updated_at
+                    indexed_at, created_at, updated_at, physical_file_key
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-                           NULL, 0, 0, 0, NULL, NULL, ?14, ?14)",
+                           NULL, 0, 0, 0, NULL, NULL, ?14, ?14, ?15)",
                 params![
                     doc_id,
                     existing.library_id,
@@ -867,6 +1203,7 @@ impl Engine {
                     status.as_str(),
                     detail,
                     now,
+                    file.physical_file_key,
                 ],
             )?;
         }
@@ -1147,7 +1484,8 @@ impl Engine {
                         delete_blocks(&tx, &existing.id)?;
                         tx.execute(
                             "UPDATE documents SET status = 'missing', status_detail = ?1,
-                                block_count = 0, text_chars = 0, indexed_at = NULL, updated_at = ?2
+                                block_count = 0, text_chars = 0, indexed_at = NULL,
+                                physical_file_key = NULL, updated_at = ?2
                              WHERE id = ?3",
                             params![
                                 "No longer found in its source. Refresh again if it was reconnected; relink a moved source.",
@@ -1156,6 +1494,13 @@ impl Engine {
                             ],
                         )?;
                         counters.removed = counters.removed.saturating_add(1);
+                    } else if existing.physical_file_key.is_some() {
+                        // Already missing with no blocks: keep its timestamps but
+                        // never retain a stale identity for a file not found now.
+                        tx.execute(
+                            "UPDATE documents SET physical_file_key = NULL WHERE id = ?1",
+                            params![existing.id],
+                        )?;
                     }
                     library_changed = true;
                 }
@@ -1184,8 +1529,15 @@ impl Engine {
                             && existing.format == Some(format);
                         if unchanged {
                             tx.execute(
-                                "UPDATE documents SET source_id = ?1, relative_path = ?2, display_name = ?3 WHERE id = ?4",
-                                params![source_id, file.relative_path, file.display_name, existing.id],
+                                "UPDATE documents SET source_id = ?1, relative_path = ?2, display_name = ?3,
+                                    physical_file_key = ?4 WHERE id = ?5",
+                                params![
+                                    source_id,
+                                    file.relative_path,
+                                    file.display_name,
+                                    file.physical_file_key,
+                                    existing.id
+                                ],
                             )?;
                             counters.unchanged = counters.unchanged.saturating_add(1);
                             continue;
@@ -1204,8 +1556,8 @@ impl Engine {
                                 format = ?4, extension = ?5, size_bytes = ?6, modified_ns = ?7,
                                 status = ?8, status_detail = ?9, page_count = NULL, block_count = 0,
                                 text_chars = 0, extractor_version = 0, extracted_at = NULL,
-                                indexed_at = NULL, updated_at = ?10
-                             WHERE id = ?11",
+                                indexed_at = NULL, updated_at = ?10, physical_file_key = ?11
+                             WHERE id = ?12",
                             params![
                                 source_id,
                                 file.relative_path,
@@ -1221,6 +1573,7 @@ impl Engine {
                                     None
                                 },
                                 now,
+                                file.physical_file_key,
                                 existing.id,
                             ],
                         )?;
@@ -1237,9 +1590,9 @@ impl Engine {
                                 id, library_id, source_id, path, path_key, relative_path, display_name,
                                 format, extension, size_bytes, modified_ns, status, status_detail,
                                 page_count, block_count, text_chars, extractor_version, extracted_at,
-                                indexed_at, created_at, updated_at
+                                indexed_at, created_at, updated_at, physical_file_key
                              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'pending',
-                                       NULL, NULL, 0, 0, 0, NULL, NULL, ?12, ?12)",
+                                       NULL, NULL, 0, 0, 0, NULL, NULL, ?12, ?12, ?13)",
                             params![
                                 doc_id,
                                 library_id,
@@ -1253,6 +1606,7 @@ impl Engine {
                                 file.size_bytes,
                                 file.modified_ns,
                                 now,
+                                file.physical_file_key,
                             ],
                         )?;
                         work_items.push(WorkItem {
@@ -1283,8 +1637,8 @@ impl Engine {
                                 format = ?4, extension = ?5, size_bytes = ?6, modified_ns = ?7,
                                 status = ?8, status_detail = ?9, page_count = NULL, block_count = 0,
                                 text_chars = 0, extractor_version = 0, extracted_at = NULL,
-                                indexed_at = NULL, updated_at = ?10
-                             WHERE id = ?11",
+                                indexed_at = NULL, updated_at = ?10, physical_file_key = ?11
+                             WHERE id = ?12",
                             params![
                                 source_id,
                                 file.relative_path,
@@ -1296,6 +1650,7 @@ impl Engine {
                                 status.as_str(),
                                 detail,
                                 now,
+                                file.physical_file_key,
                                 existing.id,
                             ],
                         )?;
@@ -1309,9 +1664,9 @@ impl Engine {
                                 id, library_id, source_id, path, path_key, relative_path, display_name,
                                 format, extension, size_bytes, modified_ns, status, status_detail,
                                 page_count, block_count, text_chars, extractor_version, extracted_at,
-                                indexed_at, created_at, updated_at
+                                indexed_at, created_at, updated_at, physical_file_key
                              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-                                       NULL, 0, 0, 0, NULL, NULL, ?14, ?14)",
+                                       NULL, 0, 0, 0, NULL, NULL, ?14, ?14, ?15)",
                             params![
                                 doc_id,
                                 library_id,
@@ -1327,6 +1682,7 @@ impl Engine {
                                 status.as_str(),
                                 detail,
                                 now,
+                                file.physical_file_key,
                             ],
                         )?;
                         library_changed = true;
@@ -1944,6 +2300,174 @@ fn scope_ids_for_node(
     }
 }
 
+/// Which source supplies the currently indexed document IDs for a stage scan.
+/// Everything after that source is shared by both routes.
+enum StageEligibility<'a> {
+    Library { library_id: &'a str },
+    Combined { resolved: &'a ResolvedScope },
+}
+
+fn apply_snapshot_to_stage(
+    stage: &mut StageRow,
+    snapshot: &ScopeSnapshot,
+    library_index_revision: i64,
+) {
+    stage.library_index_revision = library_index_revision;
+    stage.scope_member_ids_json =
+        serde_json::to_string(&snapshot.member_library_ids).unwrap_or_default();
+    stage.scope_member_revisions_json =
+        serde_json::to_string(&snapshot.member_index_revisions).unwrap_or_default();
+    stage.scope_document_state_digest = snapshot.document_state_digest.clone();
+}
+
+/// Ordered-vector comparison for change reporting. Equal counts are not proof
+/// that the same documents matched.
+fn stage_changed(old: &StageRow, new: &StageRow) -> bool {
+    old.scope_document_ids != new.scope_document_ids
+        || old.matched_document_ids != new.matched_document_ids
+        || old.scope_document_count != new.scope_document_count
+        || old.matched_document_count != new.matched_document_count
+        || old.matched_location_count != new.matched_location_count
+        || old.total_occurrences != new.total_occurrences
+        || old.removed_document_count != new.removed_document_count
+        || old.format_breakdown != new.format_breakdown
+}
+
+/// Everything the shared plan builder needs about the current scope route.
+struct ScopeCompute<'a> {
+    library_id: Option<&'a str>,
+    resolved: Option<&'a ResolvedScope>,
+    candidate_ids: Vec<String>,
+    candidate_set: HashSet<String>,
+    snapshot: ScopeSnapshot,
+    library_index_revision: i64,
+}
+
+impl<'a> ScopeCompute<'a> {
+    fn library(
+        library_id: &'a str,
+        candidate_ids: Vec<String>,
+        snapshot: ScopeSnapshot,
+        library_index_revision: i64,
+    ) -> Self {
+        let candidate_set = candidate_ids.iter().cloned().collect();
+        Self {
+            library_id: Some(library_id),
+            resolved: None,
+            candidate_ids,
+            candidate_set,
+            snapshot,
+            library_index_revision,
+        }
+    }
+
+    fn combined(resolved: &'a ResolvedScope) -> Self {
+        let candidate_ids: Vec<String> = resolved
+            .search_representatives
+            .iter()
+            .map(|representative| representative.document.id.clone())
+            .collect();
+        let candidate_set = candidate_ids.iter().cloned().collect();
+        Self {
+            library_id: None,
+            resolved: Some(resolved),
+            candidate_ids,
+            candidate_set,
+            snapshot: resolved.snapshot.clone(),
+            library_index_revision: 0,
+        }
+    }
+
+    fn eligibility(&self) -> StageEligibility<'_> {
+        match self.resolved {
+            Some(resolved) => StageEligibility::Combined { resolved },
+            None => StageEligibility::Library {
+                library_id: self.library_id.unwrap_or(""),
+            },
+        }
+    }
+
+    fn finalize(&self, mut stage: StageRow) -> StageRow {
+        apply_snapshot_to_stage(&mut stage, &self.snapshot, self.library_index_revision);
+        stage
+    }
+}
+
+struct SearchPlan {
+    new_stages: Vec<StageRow>,
+    selected_result: StageResult,
+    active_stage_id: String,
+    notice: Option<String>,
+    before_snapshot: Vec<StageRow>,
+    editing: bool,
+}
+
+/// Request-supplied scope fields must match an existing investigation's stored
+/// owner. Omitted fields use the stored owner; never infer from active state.
+fn validate_request_scope(
+    request: &SearchRequest,
+    stored_kind: OwnerKind,
+    stored_library_id: Option<&str>,
+) -> Result<()> {
+    if let Some(requested_kind) = request.owner_kind {
+        if requested_kind != stored_kind {
+            return Err(ClueDocsError::InvalidQuery(
+                "That saved search belongs to a different scope.".into(),
+            ));
+        }
+    }
+    if let Some(requested_library_id) = request.library_id.as_deref() {
+        match stored_kind {
+            OwnerKind::Library => {
+                if Some(requested_library_id) != stored_library_id {
+                    return Err(ClueDocsError::InvalidQuery(
+                        "That saved search belongs to a different library.".into(),
+                    ));
+                }
+            }
+            OwnerKind::AllLibraries => {
+                return Err(ClueDocsError::InvalidQuery(
+                    "That saved search covers All libraries, not a single library.".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Resolve the owner for a request that does not target an existing
+/// investigation. Never selects a first member or guesses from active state.
+fn resolve_new_request_owner(
+    conn: &rusqlite::Connection,
+    request: &SearchRequest,
+) -> Result<(OwnerKind, Option<String>)> {
+    match (request.owner_kind, request.library_id.as_deref()) {
+        (None, None) => Err(ClueDocsError::InvalidQuery(
+            "Choose a library or All libraries before searching.".into(),
+        )),
+        (Some(OwnerKind::Library), None) => Err(ClueDocsError::InvalidQuery(
+            "A single-library search needs a library ID.".into(),
+        )),
+        (Some(OwnerKind::AllLibraries), Some(_)) => Err(ClueDocsError::InvalidQuery(
+            "An All libraries search must not specify a library ID.".into(),
+        )),
+        (Some(OwnerKind::AllLibraries), None) => {
+            let members = scope::load_scope_members(conn, OwnerKind::AllLibraries, None)?;
+            if members.len() < 2 {
+                return Err(ClueDocsError::InvalidQuery(
+                    "All libraries needs at least two libraries. Add another library first."
+                        .into(),
+                ));
+            }
+            Ok((OwnerKind::AllLibraries, None))
+        }
+        (Some(OwnerKind::Library), Some(library_id)) | (None, Some(library_id)) => {
+            get_library_summary(conn, library_id)?;
+            Ok((OwnerKind::Library, Some(library_id.to_string())))
+        }
+    }
+}
+
 impl Engine {
     // ---------------------------------------------------------------------
     // Scoped search and investigations
@@ -1951,34 +2475,129 @@ impl Engine {
 
     pub fn bootstrap(&self) -> Result<Bootstrap> {
         let conn = self.db.conn()?;
-        let libraries = list_libraries(&conn)?;
-        let investigations = list_investigation_summaries(&conn)?;
-        let stored_active_library = setting_get(&conn, "last_active_library_id")?;
-        let stored_active_investigation = setting_get(&conn, "last_active_investigation_id")?;
+        // One immediate transaction covers the consistent read and any
+        // repaired scope pointers.
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
+        let libraries = list_libraries(&tx)?;
+        let investigations = list_investigation_summaries(&tx)?;
+        let stored_active_library = setting_get(&tx, store::SETTING_LAST_ACTIVE_LIBRARY_ID)?;
+        let stored_active_investigation =
+            setting_get(&tx, store::SETTING_LAST_ACTIVE_INVESTIGATION_ID)?
+                .filter(|id| !id.is_empty());
+        let stored_scope_kind = store::active_scope_kind(&tx)?;
 
-        let active_investigation = match stored_active_investigation {
-            Some(id) if !id.is_empty() => match self.get_investigation(&id) {
-                Ok(detail) => Some(detail),
-                Err(ClueDocsError::NotFound) => {
-                    setting_delete(&conn, "last_active_investigation_id")?;
-                    None
+        // Step 3: examine the stored active investigation's owner. Combined is
+        // valid only with at least two real members; a dormant combined tree
+        // clears only the active pointer and stays saved.
+        let mut active_investigation_id: Option<String> = None;
+        let mut active_owner: Option<(OwnerKind, Option<String>)> = None;
+        let mut pointer_cleared = false;
+        if let Some(id) = stored_active_investigation.as_deref() {
+            match store::investigation_owner(&tx, id) {
+                Ok((OwnerKind::Library, library_id)) => {
+                    let owner_exists = library_id
+                        .as_deref()
+                        .is_some_and(|owner| libraries.iter().any(|library| library.id == owner));
+                    if owner_exists {
+                        active_investigation_id = Some(id.to_string());
+                        active_owner = Some((OwnerKind::Library, library_id));
+                    } else {
+                        pointer_cleared = true;
+                    }
                 }
+                Ok((OwnerKind::AllLibraries, _)) => {
+                    if libraries.len() >= 2 {
+                        active_investigation_id = Some(id.to_string());
+                        active_owner = Some((OwnerKind::AllLibraries, None));
+                    } else {
+                        pointer_cleared = true;
+                    }
+                }
+                Err(ClueDocsError::NotFound) => pointer_cleared = true,
                 Err(error) => return Err(error),
-            },
-            _ => None,
-        };
+            }
+        }
 
-        let active_library_id = active_investigation
-            .as_ref()
-            .map(|detail| detail.library_id.clone())
-            .or_else(|| {
-                stored_active_library
-                    .filter(|id| libraries.iter().any(|library| &library.id == id))
-            })
-            .or_else(|| libraries.first().map(|library| library.id.clone()));
-        let active_library = match active_library_id {
-            Some(id) => get_library_detail(&conn, &id).ok(),
+        // Resolve the home scope and repair settings atomically.
+        let active_scope = if libraries.is_empty() {
+            // Zero libraries: empty state. Never trust a stored All-libraries
+            // scope, and clear stale pointers.
+            setting_delete(&tx, store::SETTING_LAST_ACTIVE_LIBRARY_ID)?;
+            setting_delete(&tx, store::SETTING_LAST_ACTIVE_INVESTIGATION_ID)?;
+            store::write_active_scope(&tx, &ActiveScope::Empty)?;
+            ActiveScope::Empty
+        } else if let Some((owner_kind, owner_library_id)) = &active_owner {
+            // The investigation's stored owner wins over any stored home scope.
+            let scope = match owner_kind {
+                OwnerKind::Library => ActiveScope::Library {
+                    library_id: owner_library_id.clone().unwrap_or_default(),
+                },
+                OwnerKind::AllLibraries => ActiveScope::AllLibraries,
+            };
+            if let Some(id) = active_investigation_id.as_deref() {
+                setting_set(&tx, store::SETTING_LAST_ACTIVE_INVESTIGATION_ID, id)?;
+            }
+            store::write_active_scope(&tx, &scope)?;
+            scope
+        } else {
+            if pointer_cleared {
+                setting_delete(&tx, store::SETTING_LAST_ACTIVE_INVESTIGATION_ID)?;
+            }
+            let keep_all = stored_scope_kind.as_deref() == Some(store::SCOPE_KIND_ALL_LIBRARIES)
+                && libraries.len() >= 2;
+            if keep_all {
+                // Explicit All-libraries home (no active investigation).
+                store::write_active_scope(&tx, &ActiveScope::AllLibraries)?;
+                ActiveScope::AllLibraries
+            } else {
+                // Library scope only: valid stored pointer, else the first
+                // library in the existing deterministic list order. A missing
+                // library ID is never read as All libraries.
+                let pointer = stored_active_library
+                    .as_deref()
+                    .filter(|id| libraries.iter().any(|library| library.id == *id))
+                    .map(str::to_string)
+                    .or_else(|| libraries.first().map(|library| library.id.clone()));
+                match pointer {
+                    Some(library_id) => {
+                        store::write_active_scope(
+                            &tx,
+                            &ActiveScope::Library {
+                                library_id: library_id.clone(),
+                            },
+                        )?;
+                        ActiveScope::Library { library_id }
+                    }
+                    None => {
+                        store::write_active_scope(&tx, &ActiveScope::Empty)?;
+                        ActiveScope::Empty
+                    }
+                }
+            }
+        };
+        // Additive output only: the combined home overview is read from the
+        // same consistent snapshot that resolved the active scope. Library and
+        // empty scopes leave the field absent, so their bootstrap JSON is
+        // unchanged.
+        let combined_overview = if active_scope == ActiveScope::AllLibraries {
+            let member_ids: Vec<String> =
+                scope::load_scope_members(&tx, OwnerKind::AllLibraries, None)?
+                    .into_iter()
+                    .map(|member| member.library_id)
+                    .collect();
+            Some(scope::combined_overview(&tx, &member_ids)?)
+        } else {
+            None
+        };
+        tx.commit()?;
+
+        let active_investigation = match active_investigation_id.as_deref() {
+            Some(id) => Some(self.get_investigation(id)?),
             None => None,
+        };
+        let active_library = match &active_scope {
+            ActiveScope::Library { library_id } => get_library_detail(&conn, library_id).ok(),
+            _ => None,
         };
 
         Ok(Bootstrap {
@@ -1988,6 +2607,8 @@ impl Engine {
             pdfium_message: self.pdfium_message(),
             libraries,
             investigations,
+            active_scope,
+            combined_overview,
             active_library,
             active_investigation,
             index_status: IndexStatus::default(),
@@ -1996,6 +2617,14 @@ impl Engine {
 
     pub fn get_investigation(&self, investigation_id: &str) -> Result<InvestigationDetail> {
         let mut conn = self.db.conn()?;
+        let (owner_kind, _) = store::investigation_owner(&conn, investigation_id)?;
+        if owner_kind == OwnerKind::AllLibraries
+            && !scope::scope_supports_search(&conn, OwnerKind::AllLibraries, None)?
+        {
+            // Dormant combined tree: readable for diagnostics, never
+            // reconciled or mutated.
+            return get_investigation_detail(&conn, investigation_id);
+        }
         let (detail, _) = self.reconcile_investigation_conn(&mut conn, investigation_id)?;
         Ok(detail)
     }
@@ -2004,11 +2633,38 @@ impl Engine {
         let conn = self.db.conn()?;
         match investigation_id {
             Some(id) if !id.is_empty() => {
-                let library_id = store::investigation_library_id(&conn, id)?;
-                setting_set(&conn, "last_active_investigation_id", id)?;
-                setting_set(&conn, "last_active_library_id", &library_id)?;
+                let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
+                let (owner_kind, library_id) = store::investigation_owner(&tx, id)?;
+                match owner_kind {
+                    OwnerKind::Library => {
+                        let library_id = library_id.ok_or_else(|| {
+                            ClueDocsError::InvalidQuery(
+                                "A single-library saved search needs a library ID.".into(),
+                            )
+                        })?;
+                        store::write_active_scope(
+                            &tx,
+                            &ActiveScope::Library { library_id },
+                        )?;
+                    }
+                    OwnerKind::AllLibraries => {
+                        let members =
+                            scope::load_scope_members(&tx, OwnerKind::AllLibraries, None)?;
+                        if members.len() < 2 {
+                            return Err(ClueDocsError::InvalidQuery(
+                                "All libraries needs at least two libraries. Restore or add a library to open this saved search."
+                                    .into(),
+                            ));
+                        }
+                        store::write_active_scope(&tx, &ActiveScope::AllLibraries)?;
+                    }
+                }
+                setting_set(&tx, store::SETTING_LAST_ACTIVE_INVESTIGATION_ID, id)?;
+                tx.commit()?;
             }
-            _ => setting_delete(&conn, "last_active_investigation_id")?,
+            // Clearing the active investigation preserves the current home
+            // scope and its library pointer.
+            _ => setting_delete(&conn, store::SETTING_LAST_ACTIVE_INVESTIGATION_ID)?,
         }
         Ok(())
     }
@@ -2025,8 +2681,8 @@ impl Engine {
         investigation_id: &str,
     ) -> Result<DeleteInvestigationResponse> {
         let mut conn = self.db.conn()?;
-        let library_id = store::investigation_library_id(&conn, investigation_id)?;
-        let active_id = setting_get(&conn, "last_active_investigation_id")?;
+        let (owner_kind, owner_library_id) = store::investigation_owner(&conn, investigation_id)?;
+        let active_id = setting_get(&conn, store::SETTING_LAST_ACTIVE_INVESTIGATION_ID)?;
         if active_id.as_deref() != Some(investigation_id) {
             let tx = conn.transaction()?;
             store::delete_investigation(&tx, investigation_id)?;
@@ -2040,11 +2696,20 @@ impl Engine {
         }
 
         // Snapshot the same updated_at DESC, id DESC order the sidebar shows,
-        // restricted to this library, before removing the active saved search.
-        let summaries = list_investigation_summaries(&conn)?;
+        // restricted to this owner/scope, before removing the active search.
+        // Single siblings stay in their library; combined siblings stay
+        // combined (and are only reachable while at least two members exist).
+        let library_count = list_libraries(&conn)?.len();
+        let summaries = store::list_investigation_summaries_for_owner(
+            &conn,
+            owner_kind,
+            owner_library_id.as_deref(),
+        )?;
         let siblings: Vec<&InvestigationSummary> = summaries
             .iter()
-            .filter(|summary| summary.library_id == library_id)
+            .filter(|summary| summary.owner_kind == owner_kind)
+            .filter(|summary| summary.library_id == owner_library_id)
+            .filter(|_| owner_kind == OwnerKind::Library || library_count >= 2)
             .collect();
         let replacement_id = siblings
             .iter()
@@ -2059,14 +2724,65 @@ impl Engine {
 
         let tx = conn.transaction()?;
         store::delete_investigation(&tx, investigation_id)?;
-        if let Some(replacement_id) = replacement_id.as_deref() {
-            setting_set(&tx, "last_active_investigation_id", replacement_id)?;
-            setting_set(&tx, "last_active_library_id", &library_id)?;
-        } else {
-            setting_delete(&tx, "last_active_investigation_id")?;
-            // Keep the deleted saved search's library active so bootstrap
-            // lands on that library's home rather than another library.
-            setting_set(&tx, "last_active_library_id", &library_id)?;
+        match owner_kind {
+            OwnerKind::Library => {
+                let library_id = owner_library_id.clone().ok_or_else(|| {
+                    ClueDocsError::InvalidQuery(
+                        "A single-library saved search needs a library ID.".into(),
+                    )
+                })?;
+                // Stay on the deleted saved search's library home; activate
+                // the replacement (also in that library) when one exists.
+                store::write_active_scope(
+                    &tx,
+                    &ActiveScope::Library {
+                        library_id,
+                    },
+                )?;
+                match replacement_id.as_deref() {
+                    Some(replacement_id) => {
+                        setting_set(
+                            &tx,
+                            store::SETTING_LAST_ACTIVE_INVESTIGATION_ID,
+                            replacement_id,
+                        )?;
+                    }
+                    None => {
+                        setting_delete(&tx, store::SETTING_LAST_ACTIVE_INVESTIGATION_ID)?;
+                    }
+                }
+            }
+            OwnerKind::AllLibraries => {
+                if replacement_id.is_some() && library_count >= 2 {
+                    store::write_active_scope(&tx, &ActiveScope::AllLibraries)?;
+                    if let Some(replacement_id) = replacement_id.as_deref() {
+                        setting_set(
+                            &tx,
+                            store::SETTING_LAST_ACTIVE_INVESTIGATION_ID,
+                            replacement_id,
+                        )?;
+                    }
+                } else {
+                    setting_delete(&tx, store::SETTING_LAST_ACTIVE_INVESTIGATION_ID)?;
+                    if library_count >= 2 {
+                        // No combined sibling: stay on the All libraries home,
+                        // never jump to a single member.
+                        store::write_active_scope(&tx, &ActiveScope::AllLibraries)?;
+                    } else {
+                        let libraries = list_libraries(&tx)?;
+                        let pointer = setting_get(&tx, store::SETTING_LAST_ACTIVE_LIBRARY_ID)?
+                            .filter(|id| libraries.iter().any(|library| &library.id == id))
+                            .or_else(|| libraries.first().map(|library| library.id.clone()));
+                        match pointer {
+                            Some(library_id) => store::write_active_scope(
+                                &tx,
+                                &ActiveScope::Library { library_id },
+                            )?,
+                            None => store::write_active_scope(&tx, &ActiveScope::Empty)?,
+                        }
+                    }
+                }
+            }
         }
         tx.commit()?;
 
@@ -2102,7 +2818,8 @@ impl Engine {
         let target = get_stage(&conn, stage_id)?;
         let investigation_id = target.investigation_id.clone();
         let investigation = get_investigation_detail(&conn, &investigation_id)?;
-        let library_id = investigation.library_id.clone();
+        let owner_kind = investigation.owner_kind;
+        let owner_library_id = investigation.library_id.clone();
         let stages = list_stages(&conn, &investigation_id)?;
         let removed = descendant_ids(&stages, stage_id);
         let deleted_stage_count = removed.len() as u32;
@@ -2115,12 +2832,30 @@ impl Engine {
         } else {
             investigation.active_stage_id.clone()
         };
-        let remaining = stages
+        let remaining_ids: HashSet<&str> = stages
             .iter()
             .filter(|stage| !removed.contains(&stage.id))
-            .count();
-        debug_assert!(remaining == 0 || next_active_id.is_some());
-        let is_active_investigation = setting_get(&conn, "last_active_investigation_id")?
+            .map(|stage| stage.id.as_str())
+            .collect();
+        let remaining = remaining_ids.len();
+        // Root selection is valid. Any surviving selection must stay selected,
+        // and a removed selection needs a surviving replacement while branches remain.
+        debug_assert!(next_active_id
+            .as_deref()
+            .map_or(true, |id| remaining_ids.contains(id)));
+        match investigation.active_stage_id.as_deref() {
+            Some(selected_id) if !removed.contains(selected_id) => {
+                debug_assert!(remaining_ids.contains(selected_id));
+                debug_assert_eq!(next_active_id.as_deref(), Some(selected_id));
+            }
+            Some(_) if remaining > 0 => {
+                debug_assert!(next_active_id
+                    .as_deref()
+                    .is_some_and(|id| remaining_ids.contains(id)));
+            }
+            _ => debug_assert!(next_active_id.is_none()),
+        }
+        let is_active_investigation = setting_get(&conn, store::SETTING_LAST_ACTIVE_INVESTIGATION_ID)?
             .as_deref()
             == Some(investigation_id.as_str());
         // Removing the last branch deletes the active saved search itself, so
@@ -2152,8 +2887,26 @@ impl Engine {
                     params![now, next_active_id, investigation_id],
                 )?;
                 if is_active_investigation {
-                    setting_set(&tx, "last_active_investigation_id", &investigation_id)?;
-                    setting_set(&tx, "last_active_library_id", &library_id)?;
+                    setting_set(
+                        &tx,
+                        store::SETTING_LAST_ACTIVE_INVESTIGATION_ID,
+                        &investigation_id,
+                    )?;
+                    match owner_kind {
+                        OwnerKind::Library => {
+                            if let Some(library_id) = owner_library_id.clone() {
+                                store::write_active_scope(
+                                    &tx,
+                                    &ActiveScope::Library { library_id },
+                                )?;
+                            }
+                        }
+                        OwnerKind::AllLibraries => {
+                            // A combined investigation has no individual owner;
+                            // never write a member library as its owner.
+                            store::write_active_scope(&tx, &ActiveScope::AllLibraries)?;
+                        }
+                    }
                 }
             } else {
                 tx.execute(
@@ -2161,8 +2914,46 @@ impl Engine {
                     [&investigation_id],
                 )?;
                 if is_active_investigation {
-                    setting_delete(&tx, "last_active_investigation_id")?;
-                    setting_set(&tx, "last_active_library_id", &library_id)?;
+                    setting_delete(&tx, store::SETTING_LAST_ACTIVE_INVESTIGATION_ID)?;
+                    match owner_kind {
+                        OwnerKind::Library => {
+                            if let Some(library_id) = owner_library_id.clone() {
+                                store::write_active_scope(
+                                    &tx,
+                                    &ActiveScope::Library { library_id },
+                                )?;
+                            }
+                        }
+                        OwnerKind::AllLibraries => {
+                            let libraries = list_libraries(&tx)?;
+                            if libraries.len() >= 2 {
+                                // Remain on the All libraries home; do not jump
+                                // to the first member.
+                                store::write_active_scope(
+                                    &tx,
+                                    &ActiveScope::AllLibraries,
+                                )?;
+                            } else {
+                                let pointer =
+                                    setting_get(&tx, store::SETTING_LAST_ACTIVE_LIBRARY_ID)?
+                                        .filter(|id| {
+                                            libraries.iter().any(|library| &library.id == id)
+                                        })
+                                        .or_else(|| {
+                                            libraries.first().map(|library| library.id.clone())
+                                        });
+                                match pointer {
+                                    Some(library_id) => store::write_active_scope(
+                                        &tx,
+                                        &ActiveScope::Library { library_id },
+                                    )?,
+                                    None => {
+                                        store::write_active_scope(&tx, &ActiveScope::Empty)?
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             tx.commit()?;
@@ -2208,19 +2999,31 @@ impl Engine {
         })
     }
 
-    /// Searches every indexed block in the candidate scope. Returns a persisted
-    /// stage row and the full grouped result set.
+    /// Searches every indexed block in the candidate scope. Only the source of
+    /// currently indexed documents depends on the scope owner; the ordered
+    /// block query, matcher, excerpt key allocator, result sort, format
+    /// breakdown, and counts are shared by the single-library and combined
+    /// routes. The temp scope table is connection-private and is rebuilt on
+    /// every call directly on the supplied connection (no nested transaction).
     fn compute_stage(
         &self,
-        conn: &mut rusqlite::Connection,
-        library_id: &str,
+        conn: &rusqlite::Connection,
+        eligibility: StageEligibility<'_>,
         mut stage: StageRow,
     ) -> Result<(StageRow, StageResult)> {
         let compiled = CompiledQuery::compile(&stage.query, stage.mode, stage.match_case)?;
         // Deduplicate and keep only currently searchable documents.
-        let indexed: HashSet<String> = list_indexed_document_ids(conn, library_id)?
-            .into_iter()
-            .collect();
+        let indexed_list: Vec<String> = match &eligibility {
+            StageEligibility::Library { library_id } => {
+                list_indexed_document_ids(conn, library_id)?
+            }
+            StageEligibility::Combined { resolved } => resolved
+                .search_representatives
+                .iter()
+                .map(|representative| representative.document.id.clone())
+                .collect(),
+        };
+        let indexed: HashSet<String> = indexed_list.into_iter().collect();
         let mut seen = HashSet::new();
         let scope_ids: Vec<String> = stage
             .scope_document_ids
@@ -2236,14 +3039,10 @@ impl Engine {
              DELETE FROM scope_ids;",
         )?;
         {
-            let tx = conn.transaction()?;
-            {
-                let mut insert = tx.prepare("INSERT OR IGNORE INTO scope_ids(id) VALUES (?1)")?;
-                for id in &scope_ids {
-                    insert.execute([id])?;
-                }
+            let mut insert = conn.prepare("INSERT OR IGNORE INTO scope_ids(id) VALUES (?1)")?;
+            for id in &scope_ids {
+                insert.execute([id])?;
             }
-            tx.commit()?;
         }
 
         struct DocAccumulator {
@@ -2364,10 +3163,28 @@ impl Engine {
             }
             groups.push(DocumentHitGroup {
                 document: accumulator.document,
+                owner_library_ids: None,
+                version_mismatch: None,
                 occurrence_count: accumulator.occurrence_count,
                 location_count: accumulator.locations.len() as u32,
                 locations: accumulator.locations,
             });
+        }
+        if let StageEligibility::Combined { resolved } = &eligibility {
+            // Only the post-assembly owner mapping changes for combined
+            // results. Blocks come from the single indexed representative.
+            for group in &mut groups {
+                let info = resolved
+                    .representative_info
+                    .get(&group.document.id)
+                    .ok_or_else(|| {
+                        ClueDocsError::message(
+                            "The combined scope lost the selected document representative.",
+                        )
+                    })?;
+                group.owner_library_ids = Some(info.owner_library_ids.clone());
+                group.version_mismatch = Some(info.version_mismatch);
+            }
         }
         let format_breakdown: Vec<FormatCount> = format_map.into_values().collect();
         let matched_document_ids: Vec<String> = groups
@@ -2409,8 +3226,30 @@ impl Engine {
         conn: &mut rusqlite::Connection,
         investigation_id: &str,
     ) -> Result<(InvestigationDetail, Option<String>)> {
-        let library_id = store::investigation_library_id(conn, investigation_id)?;
-        let library = get_library_summary(conn, &library_id)?;
+        let (owner_kind, owner_library_id) = store::investigation_owner(conn, investigation_id)?;
+        match owner_kind {
+            OwnerKind::Library => {
+                let library_id = owner_library_id.ok_or_else(|| {
+                    ClueDocsError::InvalidQuery(
+                        "A single-library saved search needs a library ID.".into(),
+                    )
+                })?;
+                self.reconcile_library_investigation(conn, investigation_id, &library_id)
+            }
+            OwnerKind::AllLibraries => self.reconcile_combined_investigation(conn, investigation_id),
+        }
+    }
+
+    /// Single-library reconciliation keeps the legacy trigger and legacy
+    /// changed-node reporting. Snapshot columns are populated and maintained
+    /// but the freshness decision remains the scalar owner revision.
+    fn reconcile_library_investigation(
+        &self,
+        conn: &mut rusqlite::Connection,
+        investigation_id: &str,
+        library_id: &str,
+    ) -> Result<(InvestigationDetail, Option<String>)> {
+        let library = get_library_summary(conn, library_id)?;
         let stages = list_stages(conn, investigation_id)?;
         if stages.is_empty() {
             return Ok((get_investigation_detail(conn, investigation_id)?, None));
@@ -2422,8 +3261,9 @@ impl Engine {
             return Ok((get_investigation_detail(conn, investigation_id)?, None));
         }
 
-        let indexed_ids = list_indexed_document_ids(conn, &library_id)?;
+        let indexed_ids = list_indexed_document_ids(conn, library_id)?;
         let indexed_set: HashSet<String> = indexed_ids.iter().cloned().collect();
+        let snapshot = scope::resolve_scope(conn, OwnerKind::Library, Some(library_id))?.snapshot;
         let mut recomputed_by_id: HashMap<String, StageRow> = HashMap::new();
         let mut slots: Vec<Option<StageRow>> = vec![None; stages.len()];
         // Recompute in parent-before-child order while keeping every branch and
@@ -2437,7 +3277,7 @@ impl Engine {
             });
             let scope_ids =
                 scope_ids_for_node(old, parent_matched, &indexed_ids, &indexed_set);
-            let skeleton = StageRow {
+            let mut skeleton = StageRow {
                 id: old.id.clone(),
                 investigation_id: old.investigation_id.clone(),
                 position: old.position,
@@ -2456,8 +3296,13 @@ impl Engine {
                 removed_document_count: 0,
                 format_breakdown: Vec::new(),
                 library_index_revision: library.index_revision,
+                scope_member_ids_json: String::new(),
+                scope_member_revisions_json: String::new(),
+                scope_document_state_digest: String::new(),
             };
-            let (mut new_stage, _) = self.compute_stage(conn, &library_id, skeleton)?;
+            apply_snapshot_to_stage(&mut skeleton, &snapshot, library.index_revision);
+            let (mut new_stage, _) =
+                self.compute_stage(conn, StageEligibility::Library { library_id }, skeleton)?;
             new_stage.timestamp = old.timestamp.clone();
             recomputed_by_id.insert(new_stage.id.clone(), new_stage.clone());
             slots[index] = Some(new_stage);
@@ -2509,37 +3354,172 @@ impl Engine {
         Ok((get_investigation_detail(conn, investigation_id)?, Some(note)))
     }
 
-    pub fn run_search(&self, request: &SearchRequest) -> Result<SearchRunResponse> {
-        // Compile up front for clear validation messages before touching data.
-        let _compiled = CompiledQuery::compile(&request.query, request.mode, request.match_case)?;
-        let query_display = request.query.trim().to_string();
-        let mut conn = self.db.conn()?;
-        let library = get_library_summary(&conn, &request.library_id)?;
-        let mut investigation_id = request.investigation_id.clone();
-        if let Some(id) = &investigation_id {
-            let belongs = store::investigation_library_id(&conn, id)?;
-            if belongs != request.library_id {
-                return Err(ClueDocsError::InvalidQuery(
-                    "That saved search belongs to a different library.".into(),
-                ));
+    /// Recompute every stage of a combined investigation from one resolved
+    /// snapshot, parent before child, keeping ids, positions, parent links,
+    /// branches and timestamps. Empty matched branches are preserved.
+    fn recompute_combined_stages(
+        &self,
+        conn: &rusqlite::Connection,
+        resolved: &ResolvedScope,
+        stages: &[StageRow],
+    ) -> Result<Vec<StageRow>> {
+        let candidate_ids: Vec<String> = resolved
+            .search_representatives
+            .iter()
+            .map(|representative| representative.document.id.clone())
+            .collect();
+        let candidate_set: HashSet<String> = candidate_ids.iter().cloned().collect();
+        let mut recomputed_by_id: HashMap<String, StageRow> = HashMap::new();
+        let mut slots: Vec<Option<StageRow>> = vec![None; stages.len()];
+        for index in tree_order(stages) {
+            let old = &stages[index];
+            let parent_matched = old.parent_stage_id.as_ref().and_then(|parent_id| {
+                recomputed_by_id
+                    .get(parent_id)
+                    .map(|parent| parent.matched_document_ids.as_slice())
+            });
+            let scope_ids = scope_ids_for_node(old, parent_matched, &candidate_ids, &candidate_set);
+            let mut skeleton = StageRow {
+                id: old.id.clone(),
+                investigation_id: old.investigation_id.clone(),
+                position: old.position,
+                query: old.query.clone(),
+                mode: old.mode,
+                match_case: old.match_case,
+                scope_kind: old.scope_kind,
+                parent_stage_id: old.parent_stage_id.clone(),
+                scope_document_ids: scope_ids,
+                scope_document_count: 0,
+                timestamp: old.timestamp.clone(),
+                matched_document_ids: Vec::new(),
+                matched_document_count: 0,
+                matched_location_count: 0,
+                total_occurrences: 0,
+                removed_document_count: 0,
+                format_breakdown: Vec::new(),
+                library_index_revision: 0,
+                scope_member_ids_json: String::new(),
+                scope_member_revisions_json: String::new(),
+                scope_document_state_digest: String::new(),
+            };
+            apply_snapshot_to_stage(&mut skeleton, &resolved.snapshot, 0);
+            let (mut new_stage, _) = self.compute_stage(
+                conn,
+                StageEligibility::Combined { resolved },
+                skeleton,
+            )?;
+            // Parent/child recomputation preserves each stored timestamp.
+            new_stage.timestamp = old.timestamp.clone();
+            recomputed_by_id.insert(new_stage.id.clone(), new_stage.clone());
+            slots[index] = Some(new_stage);
+        }
+        slots
+            .into_iter()
+            .enumerate()
+            .map(|(index, slot)| {
+                slot.ok_or_else(|| {
+                    ClueDocsError::message(format!(
+                        "The saved search could not be recomputed (search {index} was missing)."
+                    ))
+                })
+            })
+            .collect()
+    }
+
+    /// All-libraries reconciliation. Trigger: any stage's sorted member IDs,
+    /// parallel revisions, or document-state digest differs from the current
+    /// snapshot. Dormant combined trees (<2 members) are never reconciled or
+    /// mutated. This is a read-only check unless changes are persisted.
+    fn reconcile_combined_investigation(
+        &self,
+        conn: &mut rusqlite::Connection,
+        investigation_id: &str,
+    ) -> Result<(InvestigationDetail, Option<String>)> {
+        if !scope::scope_supports_search(conn, OwnerKind::AllLibraries, None)? {
+            // Dormant: read-only diagnostics, no reconcile and no mutation.
+            return Ok((get_investigation_detail(conn, investigation_id)?, None));
+        }
+        let stages = list_stages(conn, investigation_id)?;
+        if stages.is_empty() {
+            return Ok((get_investigation_detail(conn, investigation_id)?, None));
+        }
+        let resolved_read = scope::resolve_scope(conn, OwnerKind::AllLibraries, None)?;
+        if stages
+            .iter()
+            .all(|stage| scope::scope_snapshot_matches(stage, &resolved_read.snapshot))
+        {
+            return Ok((get_investigation_detail(conn, investigation_id)?, None));
+        }
+
+        // One immediate transaction covers resolution, every stage scan, and
+        // persistence, so no stage can mix membership revisions.
+        let tx = Transaction::new_unchecked(&*conn, TransactionBehavior::Immediate)?;
+        let resolved = scope::resolve_scope(&tx, OwnerKind::AllLibraries, None)?;
+        let stages = list_stages(&tx, investigation_id)?;
+        if stages.is_empty()
+            || stages
+                .iter()
+                .all(|stage| scope::scope_snapshot_matches(stage, &resolved.snapshot))
+        {
+            drop(tx);
+            return Ok((get_investigation_detail(conn, investigation_id)?, None));
+        }
+        let recomputed = self.recompute_combined_stages(&tx, &resolved, &stages)?;
+        let mut changed_nodes = 0usize;
+        let mut old_total_docs = 0u64;
+        let mut new_total_docs = 0u64;
+        let mut old_total_occ = 0u64;
+        let mut new_total_occ = 0u64;
+        for (old, new) in stages.iter().zip(recomputed.iter()) {
+            old_total_docs += old.matched_document_count as u64;
+            new_total_docs += new.matched_document_count as u64;
+            old_total_occ += old.total_occurrences as u64;
+            new_total_occ += new.total_occurrences as u64;
+            if stage_changed(old, new) {
+                changed_nodes += 1;
             }
-            let _ = self.reconcile_investigation_conn(&mut conn, id)?;
         }
-        let current_stages = match &investigation_id {
-            Some(id) => list_stages(&conn, id)?,
-            None => Vec::new(),
+        let note = if changed_nodes == 0 {
+            "The All libraries scope was rechecked and this saved search was reconciled. Its results did not change."
+                .to_string()
+        } else {
+            format!(
+                "The All libraries scope was rechecked. Results now reflect the current scope: {changed_nodes} of {} search{} changed (nodes changed). Matched documents across the tree went from {old_total_docs} to {new_total_docs}, and matches from {old_total_occ} to {new_total_occ}.",
+                recomputed.len(),
+                if recomputed.len() == 1 { "" } else { "es" }
+            )
         };
-        let indexed_ids = list_indexed_document_ids(&conn, &library.id)?;
-        if indexed_ids.is_empty() {
-            return Err(ClueDocsError::InvalidQuery(
-                "There are no searchable documents yet. Add sources and build the index first."
-                    .into(),
-            ));
-        }
-        let indexed_set: HashSet<String> = indexed_ids.iter().cloned().collect();
-        let now = now_iso();
-        let before_snapshot = current_stages.clone();
-        let editing = matches!(request.target, SearchTarget::Edit { .. });
+        replace_stages_tx(&tx, investigation_id, &recomputed)?;
+        tx.execute(
+            "UPDATE investigations SET updated_at = ?1, refresh_note = ?2 WHERE id = ?3",
+            params![now_iso(), note, investigation_id],
+        )?;
+        // Undo is invalidated only for the reconciled investigation.
+        tx.execute(
+            "DELETE FROM undo_stack WHERE investigation_id = ?1",
+            [investigation_id],
+        )?;
+        tx.commit()?;
+        Ok((get_investigation_detail(conn, investigation_id)?, Some(note)))
+    }
+
+    /// Compute and validate a Global/Narrow/Edit target against the current
+    /// stage tree and scope, without persisting. The single-library and
+    /// combined routes share this whole plan builder; only the candidate
+    /// source and snapshot fields differ.
+    fn build_search_plan(
+        &self,
+        conn: &rusqlite::Connection,
+        request: &SearchRequest,
+        query_display: &str,
+        investigation_id: Option<&str>,
+        current_stages: &[StageRow],
+        now: &str,
+        scope_ctx: &ScopeCompute<'_>,
+    ) -> Result<SearchPlan> {
+        let candidate_ids = &scope_ctx.candidate_ids;
+        let candidate_set = &scope_ctx.candidate_set;
+        let before_snapshot = current_stages.to_vec();
         let mut new_stages: Vec<StageRow>;
         let mut notice: Option<String> = None;
         let selected_result: Option<StageResult>;
@@ -2550,34 +3530,39 @@ impl Engine {
                 let stage_id = store::new_id();
                 let skeleton = StageRow {
                     id: stage_id.clone(),
-                    investigation_id: investigation_id.clone().unwrap_or_default(),
-                    position: next_position(&current_stages),
-                    query: query_display.clone(),
+                    investigation_id: investigation_id.unwrap_or("").to_string(),
+                    position: next_position(current_stages),
+                    query: query_display.to_string(),
                     mode: request.mode,
                     match_case: request.match_case,
                     scope_kind: ScopeKind::Library,
                     parent_stage_id: None,
-                    scope_document_ids: indexed_ids.clone(),
-                    scope_document_count: indexed_ids.len() as u32,
-                    timestamp: now.clone(),
+                    scope_document_ids: candidate_ids.clone(),
+                    scope_document_count: candidate_ids.len() as u32,
+                    timestamp: now.to_string(),
                     matched_document_ids: Vec::new(),
                     matched_document_count: 0,
                     matched_location_count: 0,
                     total_occurrences: 0,
                     removed_document_count: 0,
                     format_breakdown: Vec::new(),
-                    library_index_revision: library.index_revision,
+                    library_index_revision: 0,
+                    scope_member_ids_json: String::new(),
+                    scope_member_revisions_json: String::new(),
+                    scope_document_state_digest: String::new(),
                 };
-                let (stage, result) = self.compute_stage(&mut conn, &library.id, skeleton)?;
-                // A library-wide search is always a new root branch beside the
+                let skeleton = scope_ctx.finalize(skeleton);
+                let (stage, result) =
+                    self.compute_stage(conn, scope_ctx.eligibility(), skeleton)?;
+                // A root search is always a new root branch beside the
                 // existing tree; it never replaces or truncates existing nodes.
-                new_stages = current_stages.clone();
+                new_stages = current_stages.to_vec();
                 new_stages.push(stage);
                 selected_result = Some(result);
                 active_stage_id = stage_id;
             }
             SearchTarget::Narrow { after_stage_id } => {
-                let Some(inv_id) = investigation_id.clone() else {
+                let Some(inv_id) = investigation_id else {
                     return Err(ClueDocsError::InvalidQuery(
                         "Start a saved search before searching inside its results.".into(),
                     ));
@@ -2590,7 +3575,7 @@ impl Engine {
                 let scope_ids: Vec<String> = selected
                     .matched_document_ids
                     .iter()
-                    .filter(|id| indexed_set.contains(*id))
+                    .filter(|id| candidate_set.contains(*id))
                     .cloned()
                     .collect();
                 if scope_ids.is_empty() {
@@ -2602,33 +3587,38 @@ impl Engine {
                 let stage_id = store::new_id();
                 let skeleton = StageRow {
                     id: stage_id.clone(),
-                    investigation_id: inv_id,
-                    position: next_position(&current_stages),
-                    query: query_display.clone(),
+                    investigation_id: inv_id.to_string(),
+                    position: next_position(current_stages),
+                    query: query_display.to_string(),
                     mode: request.mode,
                     match_case: request.match_case,
                     scope_kind: ScopeKind::Documents,
                     parent_stage_id: Some(selected.id.clone()),
                     scope_document_ids: scope_ids.clone(),
                     scope_document_count: scope_ids.len() as u32,
-                    timestamp: now.clone(),
+                    timestamp: now.to_string(),
                     matched_document_ids: Vec::new(),
                     matched_document_count: 0,
                     matched_location_count: 0,
                     total_occurrences: 0,
                     removed_document_count: 0,
                     format_breakdown: Vec::new(),
-                    library_index_revision: library.index_revision,
+                    library_index_revision: 0,
+                    scope_member_ids_json: String::new(),
+                    scope_member_revisions_json: String::new(),
+                    scope_document_state_digest: String::new(),
                 };
-                let (stage, result) = self.compute_stage(&mut conn, &library.id, skeleton)?;
+                let skeleton = scope_ctx.finalize(skeleton);
+                let (stage, result) =
+                    self.compute_stage(conn, scope_ctx.eligibility(), skeleton)?;
                 // Adding a child keeps every existing child and sibling.
-                new_stages = current_stages.clone();
+                new_stages = current_stages.to_vec();
                 new_stages.push(stage);
                 selected_result = Some(result);
                 active_stage_id = stage_id;
             }
             SearchTarget::Edit { stage_id } => {
-                let Some(inv_id) = investigation_id.clone() else {
+                let Some(inv_id) = investigation_id else {
                     return Err(ClueDocsError::InvalidQuery(
                         "There is no saved search to update.".into(),
                     ));
@@ -2638,7 +3628,7 @@ impl Engine {
                     .position(|stage| &stage.id == stage_id)
                     .ok_or(ClueDocsError::NotFound)?;
                 let original = current_stages[index].clone();
-                let mut updated = current_stages.clone();
+                let mut updated = current_stages.to_vec();
                 let parent_matched = original
                     .parent_stage_id
                     .as_ref()
@@ -2647,31 +3637,36 @@ impl Engine {
                 let scope_ids = scope_ids_for_node(
                     &original,
                     parent_matched.as_deref(),
-                    &indexed_ids,
-                    &indexed_set,
+                    candidate_ids,
+                    candidate_set,
                 );
                 let skeleton = StageRow {
                     id: original.id.clone(),
-                    investigation_id: inv_id.clone(),
+                    investigation_id: inv_id.to_string(),
                     position: original.position,
-                    query: query_display.clone(),
+                    query: query_display.to_string(),
                     mode: request.mode,
                     match_case: request.match_case,
                     scope_kind: original.scope_kind,
                     parent_stage_id: original.parent_stage_id.clone(),
                     scope_document_ids: scope_ids.clone(),
                     scope_document_count: scope_ids.len() as u32,
-                    timestamp: now.clone(),
+                    timestamp: now.to_string(),
                     matched_document_ids: Vec::new(),
                     matched_document_count: 0,
                     matched_location_count: 0,
                     total_occurrences: 0,
                     removed_document_count: 0,
                     format_breakdown: Vec::new(),
-                    library_index_revision: library.index_revision,
+                    library_index_revision: 0,
+                    scope_member_ids_json: String::new(),
+                    scope_member_revisions_json: String::new(),
+                    scope_document_state_digest: String::new(),
                 };
-                let (mut new_node, result) = self.compute_stage(&mut conn, &library.id, skeleton)?;
-                new_node.timestamp = now.clone();
+                let skeleton = scope_ctx.finalize(skeleton);
+                let (mut new_node, result) =
+                    self.compute_stage(conn, scope_ctx.eligibility(), skeleton)?;
+                new_node.timestamp = now.to_string();
                 updated[index] = new_node;
                 // Keep every descendant id; recompute each against its parent's
                 // freshly updated matches. Sibling branches are not touched.
@@ -2690,12 +3685,12 @@ impl Engine {
                     let scope_ids = scope_ids_for_node(
                         &old,
                         parent_matched.as_deref(),
-                        &indexed_ids,
-                        &indexed_set,
+                        candidate_ids,
+                        candidate_set,
                     );
                     let skeleton = StageRow {
                         id: old.id.clone(),
-                        investigation_id: inv_id.clone(),
+                        investigation_id: inv_id.to_string(),
                         position: old.position,
                         query: old.query.clone(),
                         mode: old.mode,
@@ -2711,10 +3706,14 @@ impl Engine {
                         total_occurrences: 0,
                         removed_document_count: 0,
                         format_breakdown: Vec::new(),
-                        library_index_revision: library.index_revision,
+                        library_index_revision: 0,
+                        scope_member_ids_json: String::new(),
+                        scope_member_revisions_json: String::new(),
+                        scope_document_state_digest: String::new(),
                     };
+                    let skeleton = scope_ctx.finalize(skeleton);
                     let (mut recomputed, _) =
-                        self.compute_stage(&mut conn, &library.id, skeleton)?;
+                        self.compute_stage(conn, scope_ctx.eligibility(), skeleton)?;
                     recomputed.timestamp = old.timestamp.clone();
                     updated[position] = recomputed;
                 }
@@ -2728,6 +3727,104 @@ impl Engine {
             }
         }
 
+        let stage_result = selected_result.ok_or_else(|| {
+            ClueDocsError::message("The search didn't produce a result.")
+        })?;
+        Ok(SearchPlan {
+            new_stages,
+            selected_result: stage_result,
+            active_stage_id,
+            notice,
+            before_snapshot,
+            editing: matches!(request.target, SearchTarget::Edit { .. }),
+        })
+    }
+
+    pub fn run_search(&self, request: &SearchRequest) -> Result<SearchRunResponse> {
+        // Compile up front for clear validation messages before touching data.
+        let _compiled = CompiledQuery::compile(&request.query, request.mode, request.match_case)?;
+        let query_display = request.query.trim().to_string();
+        let mut conn = self.db.conn()?;
+
+        let (owner_kind, owner_library_id) = if let Some(id) = request.investigation_id.as_deref() {
+            // Existing investigation: the stored owner wins. Supplied scope
+            // fields must match it; omitted fields use the stored owner.
+            let (kind, library_id) = store::investigation_owner(&conn, id)?;
+            validate_request_scope(request, kind, library_id.as_deref())?;
+            if kind == OwnerKind::AllLibraries
+                && !scope::scope_supports_search(&conn, kind, None)?
+            {
+                return Err(ClueDocsError::InvalidQuery(
+                    "This All libraries search is unavailable while fewer than two libraries exist. Restore or add a library to open it again."
+                        .into(),
+                ));
+            }
+            (kind, library_id)
+        } else {
+            resolve_new_request_owner(&conn, request)?
+        };
+
+        match owner_kind {
+            OwnerKind::Library => {
+                let library_id = owner_library_id.ok_or_else(|| {
+                    ClueDocsError::InvalidQuery(
+                        "A single-library search needs a library ID.".into(),
+                    )
+                })?;
+                self.run_search_library(&mut conn, request, &query_display, &library_id)
+            }
+            OwnerKind::AllLibraries => {
+                self.run_search_combined(&conn, request, &query_display)
+            }
+        }
+    }
+
+    /// Legacy single-library route. Its candidate order, cache, freshness,
+    /// and transaction boundaries are unchanged.
+    fn run_search_library(
+        &self,
+        conn: &mut rusqlite::Connection,
+        request: &SearchRequest,
+        query_display: &str,
+        library_id: &str,
+    ) -> Result<SearchRunResponse> {
+        let library = get_library_summary(conn, library_id)?;
+        let mut investigation_id = request.investigation_id.clone();
+        if let Some(id) = &investigation_id {
+            let _ = self.reconcile_investigation_conn(conn, id)?;
+        }
+        let current_stages = match &investigation_id {
+            Some(id) => list_stages(conn, id)?,
+            None => Vec::new(),
+        };
+        let indexed_ids = list_indexed_document_ids(conn, library_id)?;
+        if indexed_ids.is_empty() {
+            return Err(ClueDocsError::InvalidQuery(
+                "There are no searchable documents yet. Add sources and build the index first."
+                    .into(),
+            ));
+        }
+        let now = now_iso();
+        let snapshot = scope::resolve_scope(conn, OwnerKind::Library, Some(library_id))?.snapshot;
+        let scope_ctx =
+            ScopeCompute::library(library_id, indexed_ids, snapshot, library.index_revision);
+        let SearchPlan {
+            mut new_stages,
+            mut selected_result,
+            active_stage_id,
+            notice,
+            before_snapshot,
+            editing,
+        } = self.build_search_plan(
+            conn,
+            request,
+            query_display,
+            investigation_id.as_deref(),
+            &current_stages,
+            &now,
+            &scope_ctx,
+        )?;
+
         let creating = investigation_id.is_none();
         let inv_id = match investigation_id.take() {
             Some(id) => id,
@@ -2737,20 +3834,18 @@ impl Engine {
                     stage.investigation_id = id.clone();
                 }
                 store::insert_investigation(
-                    &conn,
+                    conn,
                     &id,
-                    &library.id,
-                    &default_investigation_name(&query_display),
+                    OwnerKind::Library,
+                    Some(library_id),
+                    &default_investigation_name(query_display),
                     &now,
                 )?;
                 id
             }
         };
         // Compute result's investigation id matches the new investigation.
-        let mut stage_result = selected_result.ok_or_else(|| {
-            ClueDocsError::message("The search didn't produce a result.")
-        })?;
-        stage_result.investigation_id = inv_id.clone();
+        selected_result.investigation_id = inv_id.clone();
 
         let tx = conn.transaction()?;
         if editing && !creating && !before_snapshot.is_empty() {
@@ -2768,15 +3863,138 @@ impl Engine {
               WHERE id = ?3",
             params![now, active_stage_id, inv_id],
         )?;
-        setting_set(&tx, "last_active_investigation_id", &inv_id)?;
-        setting_set(&tx, "last_active_library_id", &library.id)?;
+        setting_set(&tx, store::SETTING_LAST_ACTIVE_INVESTIGATION_ID, &inv_id)?;
+        store::write_active_scope(
+            &tx,
+            &ActiveScope::Library {
+                library_id: library_id.to_string(),
+            },
+        )?;
         tx.commit()?;
 
-        let investigation = get_investigation_detail(&conn, &inv_id)?;
+        let investigation = get_investigation_detail(conn, &inv_id)?;
         Ok(SearchRunResponse {
             undo_available: investigation.undo_available,
             investigation,
-            stage_result,
+            stage_result: selected_result,
+            active_stage_id,
+            notice,
+        })
+    }
+
+    /// Combined route: one immediate transaction owns resolution, every stage
+    /// scan, and persistence, so stages cannot mix membership revisions.
+    fn run_search_combined(
+        &self,
+        conn: &rusqlite::Connection,
+        request: &SearchRequest,
+        query_display: &str,
+    ) -> Result<SearchRunResponse> {
+        let now = now_iso();
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        let resolved = scope::resolve_scope(&tx, OwnerKind::AllLibraries, None)?;
+        if resolved.members.len() < 2 {
+            return Err(ClueDocsError::InvalidQuery(
+                "All libraries needs at least two libraries. Add another library first.".into(),
+            ));
+        }
+        let mut investigation_id = request.investigation_id.clone();
+        let mut reconciled = false;
+        let current_stages = match &investigation_id {
+            Some(id) => {
+                let (kind, _) = store::investigation_owner(&tx, id)?;
+                if kind != OwnerKind::AllLibraries {
+                    return Err(ClueDocsError::InvalidQuery(
+                        "That saved search belongs to a different scope.".into(),
+                    ));
+                }
+                let stages = list_stages(&tx, id)?;
+                if stages.is_empty()
+                    || stages
+                        .iter()
+                        .all(|stage| scope::scope_snapshot_matches(stage, &resolved.snapshot))
+                {
+                    stages
+                } else {
+                    // Reconcile the existing tree first, inside the same
+                    // snapshot, before applying the requested target.
+                    reconciled = true;
+                    self.recompute_combined_stages(&tx, &resolved, &stages)?
+                }
+            }
+            None => Vec::new(),
+        };
+        if resolved.search_representatives.is_empty() {
+            return Err(ClueDocsError::InvalidQuery(
+                "There are no searchable documents yet. Add sources and build the index first."
+                    .into(),
+            ));
+        }
+        let scope_ctx = ScopeCompute::combined(&resolved);
+        let SearchPlan {
+            mut new_stages,
+            mut selected_result,
+            active_stage_id,
+            notice,
+            before_snapshot,
+            editing,
+        } = self.build_search_plan(
+            &tx,
+            request,
+            query_display,
+            investigation_id.as_deref(),
+            &current_stages,
+            &now,
+            &scope_ctx,
+        )?;
+
+        let creating = investigation_id.is_none();
+        let inv_id = match investigation_id.take() {
+            Some(id) => id,
+            None => {
+                let id = store::new_id();
+                for stage in &mut new_stages {
+                    stage.investigation_id = id.clone();
+                }
+                store::insert_investigation(
+                    &tx,
+                    &id,
+                    OwnerKind::AllLibraries,
+                    None,
+                    &default_investigation_name(query_display),
+                    &now,
+                )?;
+                id
+            }
+        };
+        selected_result.investigation_id = inv_id.clone();
+
+        if editing && !creating && !before_snapshot.is_empty() {
+            if reconciled {
+                // A stale tree was reconciled just now; snapshots from before
+                // the reconciliation are no longer a valid undo target.
+                tx.execute("DELETE FROM undo_stack WHERE investigation_id = ?1", [&inv_id])?;
+            }
+            push_undo_snapshot(&tx, &inv_id, &before_snapshot)?;
+        } else {
+            tx.execute("DELETE FROM undo_stack WHERE investigation_id = ?1", [&inv_id])?;
+        }
+        replace_stages_tx(&tx, &inv_id, &new_stages)?;
+        tx.execute(
+            "UPDATE investigations
+                SET updated_at = ?1, refresh_note = NULL, active_stage_id = ?2
+              WHERE id = ?3",
+            params![now, active_stage_id, inv_id],
+        )?;
+        setting_set(&tx, store::SETTING_LAST_ACTIVE_INVESTIGATION_ID, &inv_id)?;
+        store::write_active_scope(&tx, &ActiveScope::AllLibraries)?;
+        tx.commit()?;
+
+        let investigation = get_investigation_detail(conn, &inv_id)?;
+        Ok(SearchRunResponse {
+            undo_available: investigation.undo_available,
+            investigation,
+            stage_result: selected_result,
             active_stage_id,
             notice,
         })
@@ -2784,7 +4002,15 @@ impl Engine {
 
     pub fn undo_last_action(&self, investigation_id: &str) -> Result<UndoResponse> {
         let mut conn = self.db.conn()?;
-        let library_id = store::investigation_library_id(&conn, investigation_id)?;
+        let (owner_kind, owner_library_id) = store::investigation_owner(&conn, investigation_id)?;
+        if owner_kind == OwnerKind::AllLibraries
+            && !scope::scope_supports_search(&conn, OwnerKind::AllLibraries, None)?
+        {
+            return Err(ClueDocsError::InvalidQuery(
+                "This All libraries search is unavailable while fewer than two libraries exist. Restore or add a library to open it again."
+                    .into(),
+            ));
+        }
         let restored = pop_undo_snapshot(&mut conn, investigation_id)?;
         if restored.is_empty() {
             return Err(ClueDocsError::message(
@@ -2814,8 +4040,48 @@ impl Engine {
                 fallback
             }
         };
-        let active = get_stage(&conn, &active_stage_id)?;
-        let (_, stage_result) = self.compute_stage(&mut conn, &library_id, active)?;
+        let stage_result = match owner_kind {
+            OwnerKind::Library => {
+                let library_id = owner_library_id.ok_or_else(|| {
+                    ClueDocsError::InvalidQuery(
+                        "A single-library search needs a library ID.".into(),
+                    )
+                })?;
+                let active = get_stage(&conn, &active_stage_id)?;
+                self.compute_stage(
+                    &conn,
+                    StageEligibility::Library {
+                        library_id: &library_id,
+                    },
+                    active,
+                )?
+                .1
+            }
+            OwnerKind::AllLibraries => {
+                let mut outcome: Option<StageResult> = None;
+                for attempt in 0..16 {
+                    if let Some(result) = self.combined_stage_result_if_current(
+                        &conn,
+                        &active_stage_id,
+                        investigation_id,
+                    )? {
+                        outcome = Some(result);
+                        break;
+                    }
+                    if attempt == 15 {
+                        break;
+                    }
+                    // A writer changed the scope snapshot between reconcile
+                    // and the read; reconcile again rather than mixing.
+                    let _ = self.reconcile_investigation_conn(&mut conn, investigation_id)?;
+                }
+                outcome.ok_or_else(|| {
+                    ClueDocsError::message(
+                        "The All libraries scope changed while this search was loading. Try again.",
+                    )
+                })?
+            }
+        };
         let notice = reconcile_note.unwrap_or_else(|| "Undid the last search edit.".into());
         Ok(UndoResponse {
             undo_available: detail.undo_available,
@@ -2837,7 +4103,50 @@ impl Engine {
         get_investigation_detail(&conn, investigation_id)
     }
 
+    /// Compute one combined stage from a deferred read snapshot, only if the
+    /// stage's stored snapshot still equals the resolved snapshot. `None`
+    /// means a writer landed; callers re-reconcile or retry. Read-only.
+    fn combined_stage_result_if_current(
+        &self,
+        conn: &rusqlite::Connection,
+        stage_id: &str,
+        investigation_id: &str,
+    ) -> Result<Option<StageResult>> {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;
+        let resolved = scope::resolve_scope(&tx, OwnerKind::AllLibraries, None)?;
+        let stage = match get_stage(&tx, stage_id) {
+            Ok(stage) => stage,
+            Err(ClueDocsError::NotFound) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if stage.investigation_id != investigation_id
+            || !scope::scope_snapshot_matches(&stage, &resolved.snapshot)
+        {
+            return Ok(None);
+        }
+        let (_, result) =
+            self.compute_stage(&tx, StageEligibility::Combined { resolved: &resolved }, stage)?;
+        Ok(Some(result))
+    }
+
     pub fn get_stage_view(&self, stage_id: &str) -> Result<StageViewResponse> {
+        // Determine the stored owner before touching the single-library cache.
+        let (owner_kind, owner_library_id) = {
+            let probe = self.db.conn()?;
+            let original = get_stage(&probe, stage_id)?;
+            let (kind, library_id) =
+                store::investigation_owner(&probe, &original.investigation_id)?;
+            (kind, library_id)
+        };
+        if owner_kind == OwnerKind::AllLibraries {
+            // Combined views bypass the single-library cache entirely: no
+            // lookup, no fill, and no clearing of entries owned by single
+            // stages. Correctness comes from the snapshot, not cache state.
+            return self.get_combined_stage_view(stage_id);
+        }
+        let library_id = owner_library_id.ok_or_else(|| {
+            ClueDocsError::InvalidQuery("A single-library search needs a library ID.".into())
+        })?;
         let mut guard = self
             .stage_view_cache
             .lock()
@@ -2864,7 +4173,6 @@ impl Engine {
             }
 
             let original = get_stage(conn, stage_id)?;
-            let library_id = store::investigation_library_id(conn, &original.investigation_id)?;
             let reconcile_note = {
                 let (_, note) =
                     self.reconcile_investigation_conn(conn, &original.investigation_id)?;
@@ -2918,7 +4226,13 @@ impl Engine {
                 Some(stage_id),
             )?;
             let investigation = get_investigation_detail(conn, &original.investigation_id)?;
-            let (_, stage_result) = self.compute_stage(conn, &library_id, stage)?;
+            let (_, stage_result) = self.compute_stage(
+                conn,
+                StageEligibility::Library {
+                    library_id: &library_id,
+                },
+                stage,
+            )?;
             stage_view_fill_checkpoint();
             let end_version = stage_view_data_version(conn)?;
             if end_version != current_version {
@@ -2949,6 +4263,78 @@ impl Engine {
         }
     }
 
+    /// Combined stage view: reconcile in an immediate transaction when needed,
+    /// then compute from one deferred read snapshot after verifying the
+    /// stage's stored snapshot still matches. Never touches the cache.
+    fn get_combined_stage_view(&self, stage_id: &str) -> Result<StageViewResponse> {
+        let mut conn = self.db.conn()?;
+        let mut pending_note: Option<String> = None;
+        for _attempt in 0..16 {
+            let original = get_stage(&conn, stage_id)?;
+            let investigation_id = original.investigation_id.clone();
+            let (owner_kind, _) = store::investigation_owner(&conn, &investigation_id)?;
+            if owner_kind != OwnerKind::AllLibraries {
+                return Err(ClueDocsError::InvalidQuery(
+                    "That search is not an All libraries search.".into(),
+                ));
+            }
+            if !scope::scope_supports_search(&conn, OwnerKind::AllLibraries, None)? {
+                // Dormant: read-only diagnostics. No reconcile, no selection
+                // write, no cache mutation.
+                let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Deferred)?;
+                let resolved = scope::resolve_scope(&tx, OwnerKind::AllLibraries, None)?;
+                let stage = get_stage(&tx, stage_id)?;
+                let (_, stage_result) = self.compute_stage(
+                    &tx,
+                    StageEligibility::Combined {
+                        resolved: &resolved,
+                    },
+                    stage,
+                )?;
+                let investigation = get_investigation_detail(&tx, &investigation_id)?;
+                drop(tx);
+                return Ok(StageViewResponse {
+                    investigation,
+                    stage_result,
+                    notice: None,
+                });
+            }
+            let (_, note) = self.reconcile_investigation_conn(&mut conn, &investigation_id)?;
+            if note.is_some() {
+                pending_note = note;
+            }
+            let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Deferred)?;
+            let resolved = scope::resolve_scope(&tx, OwnerKind::AllLibraries, None)?;
+            let stage = get_stage(&tx, stage_id)?;
+            if stage.investigation_id != investigation_id
+                || !scope::scope_snapshot_matches(&stage, &resolved.snapshot)
+            {
+                // A writer landed between reconciliation and this read.
+                drop(tx);
+                continue;
+            }
+            let (_, stage_result) = self.compute_stage(
+                &tx,
+                StageEligibility::Combined {
+                    resolved: &resolved,
+                },
+                stage,
+            )?;
+            drop(tx);
+            // Selection is view state; persist it after the consistent read.
+            store::set_investigation_active_stage(&conn, &investigation_id, Some(stage_id))?;
+            let investigation = get_investigation_detail(&conn, &investigation_id)?;
+            return Ok(StageViewResponse {
+                investigation,
+                stage_result,
+                notice: pending_note,
+            });
+        }
+        Err(ClueDocsError::message(
+            "The All libraries scope changed while this search was loading. Try again.",
+        ))
+    }
+
     pub fn get_block_preview(&self, block_id: i64) -> Result<BlockPreview> {
         let conn = self.db.conn()?;
         get_block_preview(&conn, block_id)
@@ -2966,40 +4352,21 @@ impl Engine {
         Ok((stage, detail))
     }
 
-    pub fn copy_stage_documents(&self, stage_id: &str, destination: &str) -> Result<CopyReport> {
-        let mut conn = self.db.conn()?;
-        let (stage, _) = self.reconcile_for_stage(&mut conn, stage_id)?;
-        let dest = validate_destination_directory(destination)?;
-        let mut documents = Vec::with_capacity(stage.matched_document_ids.len());
-        for id in &stage.matched_document_ids {
-            if let Ok(doc) = get_document(&conn, id) {
-                documents.push(doc.to_summary());
-            }
-        }
-        crate::copy::copy_documents(&documents, &dest)
-    }
-
-    pub fn export_stage(
+    /// Ancestor chain from the selected stage up to its root, root first.
+    fn branch_stage_rows(
         &self,
+        conn: &rusqlite::Connection,
+        investigation_id: &str,
         stage_id: &str,
-        kind: ExportKind,
-        destination: &str,
-    ) -> Result<ExportReport> {
-        let mut conn = self.db.conn()?;
-        let (stage, investigation) = self.reconcile_for_stage(&mut conn, stage_id)?;
-        let dest = validate_export_path(destination)?;
-        let library_id = investigation.library_id.clone();
-        let library = get_library_summary(&conn, &library_id)?;
-        let all_rows = list_stages(&conn, &investigation.id)?;
+    ) -> Result<Vec<StageRow>> {
+        let all_rows = list_stages(conn, investigation_id)?;
         let by_id: HashMap<&str, &StageRow> = all_rows
             .iter()
             .map(|row| (row.id.as_str(), row))
             .collect();
-        // Export the branch that leads to the selected node: its ancestors from
-        // the root level down to this search. Other branches are not included.
         let mut stages: Vec<StageRow> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
-        let mut cursor = Some(stage.id.clone());
+        let mut cursor = Some(stage_id.to_string());
         while let Some(id) = cursor {
             if !seen.insert(id.clone()) {
                 break;
@@ -3011,12 +4378,231 @@ impl Engine {
             cursor = row.parent_stage_id.clone();
         }
         stages.reverse();
+        Ok(stages)
+    }
+
+    /// All stage results for a combined export branch from one accepted
+    /// resolved snapshot. Retries reconciliation if a writer lands between
+    /// the reconcile and the read.
+    fn combined_branch_results(
+        &self,
+        conn: &mut rusqlite::Connection,
+        investigation_id: &str,
+        stage_id: &str,
+    ) -> Result<(
+        Vec<StageRow>,
+        Vec<StageResult>,
+        CombinedOverview,
+        BTreeMap<String, String>,
+    )> {
+        for _attempt in 0..16 {
+            let (stage, _) = self.reconcile_for_stage(conn, stage_id)?;
+            let stages = self.branch_stage_rows(conn, investigation_id, &stage.id)?;
+            if stages.is_empty() {
+                return Err(ClueDocsError::NotFound);
+            }
+            let tx = Transaction::new_unchecked(&*conn, TransactionBehavior::Deferred)?;
+            let resolved = scope::resolve_scope(&tx, OwnerKind::AllLibraries, None)?;
+            if !stages
+                .iter()
+                .all(|item| scope::scope_snapshot_matches(item, &resolved.snapshot))
+            {
+                drop(tx);
+                continue;
+            }
+            let mut results = Vec::with_capacity(stages.len());
+            for item in &stages {
+                let (_, result) = self.compute_stage(
+                    &tx,
+                    StageEligibility::Combined {
+                        resolved: &resolved,
+                    },
+                    item.clone(),
+                )?;
+                results.push(result);
+            }
+            let overview =
+                scope::combined_overview(&tx, &resolved.snapshot.member_library_ids)?;
+            // Current owner labels resolved by ID inside the same accepted
+            // snapshot transaction as every stage result.
+            let owner_labels = crate::export::load_owner_labels(
+                &tx,
+                &resolved.snapshot.member_library_ids,
+            )?;
+            drop(tx);
+            return Ok((stages, results, overview, owner_labels));
+        }
+        Err(ClueDocsError::message(
+            "The All libraries scope changed while this report was loading. Try again.",
+        ))
+    }
+
+    pub fn copy_stage_documents(&self, stage_id: &str, destination: &str) -> Result<CopyReport> {
+        let mut conn = self.db.conn()?;
+        let (stage, investigation) = self.reconcile_for_stage(&mut conn, stage_id)?;
+        if investigation.owner_kind == OwnerKind::AllLibraries
+            && !scope::scope_supports_search(&conn, OwnerKind::AllLibraries, None)?
+        {
+            return Err(ClueDocsError::InvalidQuery(
+                "This All libraries search is unavailable while fewer than two libraries exist. Restore or add a library first."
+                    .into(),
+            ));
+        }
+        let dest = validate_destination_directory(destination)?;
+        let mut owners_by_doc: HashMap<String, Vec<String>> = HashMap::new();
+        let mut documents: Vec<DocumentSummary> =
+            Vec::with_capacity(stage.matched_document_ids.len());
+        if investigation.owner_kind == OwnerKind::AllLibraries {
+            // One accepted snapshot: every copied document is the actual
+            // search representative of the stage's ordered matched IDs, and
+            // its owner list comes from the same resolved scope. If a writer
+            // changes the scope between reconcile and read, reconcile again.
+            let mut selected: Option<Vec<(DocumentSummary, Vec<String>)>> = None;
+            let mut current_stage = stage;
+            for attempt in 0..16 {
+                if attempt > 0 {
+                    let (next_stage, next_investigation) =
+                        self.reconcile_for_stage(&mut conn, stage_id)?;
+                    if next_investigation.owner_kind != OwnerKind::AllLibraries {
+                        return Err(ClueDocsError::message(
+                            "The search changed scope while its documents were being copied. Try again.",
+                        ));
+                    }
+                    current_stage = next_stage;
+                }
+                let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Deferred)?;
+                let resolved = scope::resolve_scope(&tx, OwnerKind::AllLibraries, None)?;
+                if !scope::scope_snapshot_matches(&current_stage, &resolved.snapshot) {
+                    drop(tx);
+                    continue;
+                }
+                let mut seen: HashSet<String> = HashSet::new();
+                let mut list: Vec<(DocumentSummary, Vec<String>)> = Vec::new();
+                // Matched IDs are unique representatives: one identity is
+                // copied at most once, never every owner row.
+                for id in &current_stage.matched_document_ids {
+                    if !seen.insert(id.clone()) {
+                        continue;
+                    }
+                    // Fail closed: a matched ID without a representative mapping
+                    // means the raw stage and the resolved scope disagree. Never
+                    // publish a partial-success copy report that silently omits it.
+                    let info = resolved.representative_info.get(id).ok_or_else(|| {
+                        ClueDocsError::message(
+                            "The All libraries scope lost a selected document representative while its documents were being copied.",
+                        )
+                    })?;
+                    list.push((info.document.to_summary(), info.owner_library_ids.clone()));
+                }
+                drop(tx);
+                selected = Some(list);
+                break;
+            }
+            let selected = selected.ok_or_else(|| {
+                ClueDocsError::message(
+                    "The All libraries scope changed while these documents were being copied. Try again.",
+                )
+            })?;
+            for (doc, owners) in selected {
+                owners_by_doc.insert(doc.id.clone(), owners);
+                documents.push(doc);
+            }
+        } else {
+            let mut seen: HashSet<String> = HashSet::new();
+            // Matched IDs are unique representatives: one identity is copied at
+            // most once, never every owner row.
+            for id in &stage.matched_document_ids {
+                if !seen.insert(id.clone()) {
+                    continue;
+                }
+                if let Ok(doc) = get_document(&conn, id) {
+                    documents.push(doc.to_summary());
+                }
+            }
+        }
+        let mut report = crate::copy::copy_documents(&documents, &dest)?;
+        if investigation.owner_kind == OwnerKind::AllLibraries {
+            // Additive owner metadata for display; single-library reports omit
+            // the field entirely.
+            for file in &mut report.copied {
+                file.owner_library_ids = owners_by_doc.get(&file.document_id).cloned();
+            }
+            for issue in report
+                .skipped
+                .iter_mut()
+                .chain(report.errors.iter_mut())
+            {
+                if let Some(id) = issue.document_id.as_deref() {
+                    issue.owner_library_ids = owners_by_doc.get(id).cloned();
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    pub fn export_stage(
+        &self,
+        stage_id: &str,
+        kind: ExportKind,
+        destination: &str,
+    ) -> Result<ExportReport> {
+        let mut conn = self.db.conn()?;
+        let (stage, investigation) = self.reconcile_for_stage(&mut conn, stage_id)?;
+        let dest = validate_export_path(destination)?;
+        if investigation.owner_kind == OwnerKind::AllLibraries {
+            if !scope::scope_supports_search(&conn, OwnerKind::AllLibraries, None)? {
+                return Err(ClueDocsError::InvalidQuery(
+                    "This All libraries report is unavailable while fewer than two libraries exist. Restore or add a library first."
+                        .into(),
+                ));
+            }
+            let (stages, results, overview, owner_labels) =
+                self.combined_branch_results(&mut conn, &investigation.id, &stage.id)?;
+            // The report names the All-libraries scope explicitly. The
+            // LibrarySummary below is only the legacy container for coverage
+            // totals; the combined branch of the exporter never prints a
+            // single member as the report's library.
+            let library = LibrarySummary {
+                id: String::new(),
+                name: ALL_LIBRARIES_LABEL.to_string(),
+                created_at: investigation.created_at.clone(),
+                updated_at: investigation.updated_at.clone(),
+                index_revision: 0,
+                source_count: overview.source_registrations,
+                last_indexed_at: None,
+                coverage: overview.coverage,
+            };
+            let combined_scope = CombinedExportScope {
+                searchable: overview.searchable_documents,
+                owner_labels,
+            };
+            return export_stage(ExportInput {
+                kind,
+                destination: &dest,
+                library: &library,
+                investigation: &investigation,
+                stages: &stages,
+                results: &results,
+                combined: Some(&combined_scope),
+            });
+        }
+        let library_id = investigation.library_id.clone().ok_or_else(|| {
+            ClueDocsError::InvalidQuery("A single-library report needs a library ID.".into())
+        })?;
+        let library = get_library_summary(&conn, &library_id)?;
+        let stages = self.branch_stage_rows(&conn, &investigation.id, &stage.id)?;
         if stages.is_empty() {
             return Err(ClueDocsError::NotFound);
         }
         let mut results = Vec::with_capacity(stages.len());
         for item in &stages {
-            let (_, result) = self.compute_stage(&mut conn, &library_id, item.clone())?;
+            let (_, result) = self.compute_stage(
+                &conn,
+                StageEligibility::Library {
+                    library_id: &library_id,
+                },
+                item.clone(),
+            )?;
             results.push(result);
         }
         export_stage(ExportInput {
@@ -3026,18 +4612,123 @@ impl Engine {
             investigation: &investigation,
             stages: &stages,
             results: &results,
+            combined: None,
         })
+    }
+
+    /// Current combined stage result plus the owner labels resolved by ID
+    /// inside the same deferred transaction/snapshot. Returns None when the
+    /// stored stage no longer matches the committed scope (the caller
+    /// reconciles and retries).
+    fn combined_stage_result_with_owner_labels(
+        &self,
+        conn: &rusqlite::Connection,
+        stage_id: &str,
+        investigation_id: &str,
+    ) -> Result<Option<(StageResult, BTreeMap<String, String>)>> {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;
+        let resolved = scope::resolve_scope(&tx, OwnerKind::AllLibraries, None)?;
+        let stage = match get_stage(&tx, stage_id) {
+            Ok(stage) => stage,
+            Err(ClueDocsError::NotFound) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if stage.investigation_id != investigation_id
+            || !scope::scope_snapshot_matches(&stage, &resolved.snapshot)
+        {
+            return Ok(None);
+        }
+        let (_, result) = self.compute_stage(
+            &tx,
+            StageEligibility::Combined { resolved: &resolved },
+            stage,
+        )?;
+        let labels =
+            crate::export::load_owner_labels(&tx, &resolved.snapshot.member_library_ids)?;
+        drop(tx);
+        Ok(Some((result, labels)))
     }
 
     pub fn citations_for_stage(&self, stage_id: &str) -> Result<String> {
         let mut conn = self.db.conn()?;
-        let (stage, _) = self.reconcile_for_stage(&mut conn, stage_id)?;
-        let library_id = store::investigation_library_id(&conn, &stage.investigation_id)?;
-        let (_, result) = self.compute_stage(&mut conn, &library_id, stage)?;
+        let (stage, investigation) = self.reconcile_for_stage(&mut conn, stage_id)?;
+        // `None` means single-library: the legacy line format is unchanged.
+        let (result, owner_labels) = match investigation.owner_kind {
+            OwnerKind::Library => {
+                let library_id = investigation.library_id.clone().ok_or_else(|| {
+                    ClueDocsError::InvalidQuery(
+                        "A single-library search needs a library ID.".into(),
+                    )
+                })?;
+                let (_, result) = self.compute_stage(
+                    &conn,
+                    StageEligibility::Library {
+                        library_id: &library_id,
+                    },
+                    stage,
+                )?;
+                (result, None)
+            }
+            OwnerKind::AllLibraries => {
+                if !scope::scope_supports_search(&conn, OwnerKind::AllLibraries, None)? {
+                    return Err(ClueDocsError::InvalidQuery(
+                        "This All libraries search is unavailable while fewer than two libraries exist. Restore or add a library first."
+                            .into(),
+                    ));
+                }
+                let mut outcome: Option<(StageResult, BTreeMap<String, String>)> = None;
+                for attempt in 0..16 {
+                    if let Some(found) = self.combined_stage_result_with_owner_labels(
+                        &conn,
+                        stage_id,
+                        &investigation.id,
+                    )? {
+                        outcome = Some(found);
+                        break;
+                    }
+                    if attempt == 15 {
+                        break;
+                    }
+                    let _ = self.reconcile_investigation_conn(&mut conn, &investigation.id)?;
+                }
+                let (result, labels) = outcome.ok_or_else(|| {
+                    ClueDocsError::message(
+                        "The All libraries scope changed while this search was loading. Try again.",
+                    )
+                })?;
+                (result, Some(labels))
+            }
+        };
         let mut lines = Vec::new();
-        for group in result.groups {
-            for location in group.locations {
-                lines.push(format!("{} — {}", group.document.relative_path, location.locator_label));
+        match owner_labels {
+            // Combined: every cited block belongs to the group's representative;
+            // the prefix is the representative identity's current owner labels
+            // in sorted owner order, disambiguated when two labels collide.
+            Some(labels) => {
+                for group in &result.groups {
+                    let owner_ids = group
+                        .owner_library_ids
+                        .clone()
+                        .unwrap_or_else(|| vec![group.document.library_id.clone()]);
+                    let prefix = crate::export::owner_labels_for(&owner_ids, &labels).join("; ");
+                    for location in &group.locations {
+                        lines.push(format!(
+                            "{prefix} — {} — {}",
+                            group.document.relative_path, location.locator_label
+                        ));
+                    }
+                }
+            }
+            // Single-library: `<relative_path> — <locator>` exactly as before.
+            None => {
+                for group in &result.groups {
+                    for location in &group.locations {
+                        lines.push(format!(
+                            "{} — {}",
+                            group.document.relative_path, location.locator_label
+                        ));
+                    }
+                }
             }
         }
         Ok(lines.join("\n"))
@@ -3047,7 +4738,36 @@ impl Engine {
 // Keep the explicit column list in one place for refresh planning.
 const DOC_SELECT_COLUMNS: &str = "id, library_id, source_id, path, path_key, relative_path, display_name, \
     format, extension, size_bytes, modified_ns, status, status_detail, page_count, block_count, \
-    text_chars, extractor_version, extracted_at, indexed_at, created_at, updated_at";
+    text_chars, extractor_version, extracted_at, indexed_at, created_at, updated_at, physical_file_key";
+
+/// Reads the All-libraries overview from one deferred SQLite read transaction:
+/// the member list, document coverage and mixed statuses, source counts and
+/// distinct source paths all come from the same committed snapshot. The
+/// transaction is read-only, so it is simply released on return.
+fn read_combined_overview_observed(
+    conn: &Connection,
+    after_members: impl FnOnce(),
+) -> Result<CombinedOverview> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;
+    let members = scope::load_scope_members(&tx, OwnerKind::AllLibraries, None)?;
+    if members.len() < 2 {
+        return Err(ClueDocsError::InvalidQuery(
+            "All libraries needs at least two libraries. Add another library first.".into(),
+        ));
+    }
+    let member_ids: Vec<String> = members
+        .iter()
+        .map(|member| member.library_id.clone())
+        .collect();
+    after_members();
+    let overview = scope::combined_overview(&tx, &member_ids)?;
+    drop(tx);
+    Ok(overview)
+}
+
+fn read_combined_overview(conn: &Connection) -> Result<CombinedOverview> {
+    read_combined_overview_observed(conn, || {})
+}
 
 #[cfg(test)]
 mod tests {
@@ -3073,6 +4793,9 @@ mod tests {
             removed_document_count: 0,
             format_breakdown: Vec::new(),
             library_index_revision: 0,
+            scope_member_ids_json: String::new(),
+            scope_member_revisions_json: String::new(),
+            scope_document_state_digest: String::new(),
         }
     }
 
@@ -3274,7 +4997,8 @@ mod tests {
         engine
             .run_search(&SearchRequest {
                 investigation_id: investigation_id.map(str::to_string),
-                library_id: library_id.to_string(),
+                owner_kind: None,
+                library_id: Some(library_id.to_string()),
                 query: query.to_string(),
                 mode: SearchMode::Exact,
                 match_case: false,
@@ -3376,7 +5100,8 @@ mod tests {
         second_engine
             .run_search(&SearchRequest {
                 investigation_id: Some(investigation_id.clone()),
-                library_id: library_id.clone(),
+                owner_kind: None,
+                library_id: Some(library_id.clone()),
                 query: "gamma".to_string(),
                 mode: SearchMode::Exact,
                 match_case: false,
@@ -3416,7 +5141,8 @@ mod tests {
         second_engine
             .run_search(&SearchRequest {
                 investigation_id: Some(investigation_id),
-                library_id,
+                owner_kind: None,
+                library_id: Some(library_id),
                 query: "beta".to_string(),
                 mode: SearchMode::Exact,
                 match_case: false,
@@ -3428,5 +5154,261 @@ mod tests {
         let after_second_write = engine.get_stage_view(&stage_id).unwrap();
         assert_eq!(after_second_write.stage_result.query, "beta");
         assert_eq!(after_second_write.stage_result.total_occurrences, 2);
+    }
+
+    #[test]
+    fn preview_for_missing_destination_is_not_found() {
+        let data = tempfile::TempDir::new().unwrap();
+        let engine = Engine::open(
+            data.path(),
+            Some(Path::new("__preview_unit_intentionally_absent_pdfium__.dll")),
+        )
+        .unwrap();
+        let missing_source = "Z:\\cluedocs-no-such-source".to_string();
+        let error = engine
+            .preview_sources_for_destination(&[missing_source.clone()], true, Some("missing-library-id"))
+            .unwrap_err();
+        assert!(matches!(error, ClueDocsError::NotFound));
+
+        // The legacy wrapper keeps its infallible shape and its original
+        // item/valid semantics for a new-library preview.
+        let legacy = engine.preview_sources(&[missing_source], true);
+        assert_eq!(legacy.valid_count, 0);
+        assert_eq!(legacy.addable_count, 0);
+        assert_eq!(legacy.skipped.len(), 1);
+        assert_eq!(legacy.skipped[0].input, "Z:\\cluedocs-no-such-source");
+        assert!(!legacy.skipped[0].reason.is_empty());
+    }
+
+    #[test]
+    fn preview_response_additive_fields_are_optional_for_old_payloads() {
+        let legacy: PreviewSourcesResponse = serde_json::from_str(
+            r#"{"items":[],"totalSupported":0,"totalUnsupported":0,"validCount":0}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.addable_count, 0);
+        assert_eq!(legacy.new_document_count, 0);
+        assert_eq!(legacy.existing_document_count, 0);
+        assert_eq!(legacy.overlap_document_count, 0);
+        assert!(legacy.overlaps.is_empty());
+        assert!(legacy.skipped.is_empty());
+
+        let value = serde_json::to_value(&legacy).unwrap();
+        for key in [
+            "addableCount",
+            "newDocumentCount",
+            "existingDocumentCount",
+            "overlapDocumentCount",
+            "overlaps",
+            "skipped",
+        ] {
+            assert!(value.get(key).is_some(), "missing additive field {key}");
+        }
+
+        let overlap = PreviewOverlap {
+            input: "C:\\Docs".into(),
+            resolved_path: "C:\\Docs".into(),
+            display_name: "shared.txt".into(),
+            library_id: "library-a".into(),
+            document_id: "doc-1".into(),
+            status: DocumentStatus::Indexed,
+        };
+        let value = serde_json::to_value(&overlap).unwrap();
+        assert_eq!(value["resolvedPath"], "C:\\Docs");
+        assert_eq!(value["displayName"], "shared.txt");
+        assert_eq!(value["libraryId"], "library-a");
+        assert_eq!(value["documentId"], "doc-1");
+        assert_eq!(value["status"], "indexed");
+    }
+
+    #[test]
+    fn stage_changed_fingerprint_detects_ids_not_just_counts() {
+        let base = stage("a", 1, None);
+        let mut same = base.clone();
+        assert!(!stage_changed(&base, &same));
+
+        same.matched_document_ids = vec!["doc-1".to_string()];
+        same.matched_document_count = 1;
+        let mut swapped = same.clone();
+        swapped.matched_document_ids = vec!["doc-2".to_string()];
+        assert_eq!(same.matched_document_count, swapped.matched_document_count);
+        assert!(
+            stage_changed(&same, &swapped),
+            "same count, different matched IDs must be reported as changed"
+        );
+
+        let mut scope_swapped = base.clone();
+        scope_swapped.scope_document_ids = vec!["doc-9".to_string()];
+        assert!(stage_changed(&base, &scope_swapped));
+
+        let mut occurrences = same.clone();
+        occurrences.total_occurrences += 1;
+        assert!(stage_changed(&same, &occurrences));
+
+        let mut locations = same.clone();
+        locations.matched_location_count += 1;
+        assert!(stage_changed(&same, &locations));
+
+        let mut format = same.clone();
+        format.format_breakdown = vec![FormatCount {
+            format: Format::Txt,
+            documents: 1,
+            locations: 1,
+            occurrences: 1,
+        }];
+        assert!(stage_changed(&same, &format));
+    }
+
+    #[test]
+    fn single_stage_cache_stays_compatible_while_combined_bypasses_entries() {
+        let (_data, corpus, engine, library_a) = p2_unit_fixture();
+        let first = p2_search_stage(&engine, &library_a, None, "alpha");
+        let single_stage = first.active_stage_id.clone();
+        let _ = engine.get_stage_view(&single_stage).unwrap();
+        let single_keys_before: Vec<String> = {
+            let cache = engine
+                .stage_view_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache
+                .entries
+                .iter()
+                .map(|entry| entry.key.stage_id.clone())
+                .collect()
+        };
+        assert!(single_keys_before.contains(&single_stage));
+
+        let other_docs = corpus.path().join("other");
+        std::fs::create_dir_all(&other_docs).unwrap();
+        std::fs::write(other_docs.join("z.txt"), "alpha delta\n").unwrap();
+        let added = engine
+            .add_sources(
+                None,
+                Some("Second Library"),
+                &[other_docs.to_string_lossy().to_string()],
+                true,
+            )
+            .unwrap();
+        let library_b = added.library.id.clone();
+        let cancel = AtomicBool::new(false);
+        let pause = AtomicBool::new(false);
+        engine
+            .refresh_library(&library_b, &cancel, &pause, |_| {})
+            .unwrap();
+
+        let combined = engine
+            .run_search(&SearchRequest {
+                investigation_id: None,
+                owner_kind: Some(OwnerKind::AllLibraries),
+                library_id: None,
+                query: "alpha".to_string(),
+                mode: SearchMode::Exact,
+                match_case: false,
+                target: SearchTarget::Global,
+            })
+            .unwrap();
+        let combined_stage = combined.active_stage_id.clone();
+        let view = engine.get_stage_view(&combined_stage).unwrap();
+        assert_eq!(view.stage_result.matched_document_count, 3);
+        assert!(view
+            .stage_result
+            .groups
+            .iter()
+            .all(|group| group.owner_library_ids.is_some() && group.version_mismatch.is_some()));
+
+        {
+            let cache = engine
+                .stage_view_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let keys: Vec<String> = cache
+                .entries
+                .iter()
+                .map(|entry| entry.key.stage_id.clone())
+                .collect();
+            assert_eq!(
+                keys, single_keys_before,
+                "combined view must neither clear nor populate single-library cache entries"
+            );
+            assert!(keys.iter().all(|key| key != &combined_stage));
+        }
+
+        // The single-library path still works with its existing cache key.
+        let again = engine.get_stage_view(&single_stage).unwrap();
+        assert_eq!(again.stage_result.matched_document_count, 2);
+        assert!(again
+            .stage_result
+            .groups
+            .iter()
+            .all(|group| group.owner_library_ids.is_none() && group.version_mismatch.is_none()));
+    }
+
+    #[test]
+    fn combined_overview_reads_members_coverage_and_sources_from_one_snapshot() {
+        let data = tempfile::TempDir::new().unwrap();
+        let db = Db::new(data.path()).unwrap();
+        let conn = db.conn().unwrap();
+        for id in ["lib-a", "lib-b"] {
+            conn.execute(
+                "INSERT INTO libraries (id, name, created_at, updated_at, index_revision)
+                 VALUES (?1, ?1, '2027-01-02T00:00:00.000Z', '2027-01-02T00:00:00.000Z', 0)",
+                [id],
+            )
+            .unwrap();
+        }
+        let writer_path = db.path().to_path_buf();
+        // Runs after the member rows were read and before coverage/source reads.
+        let overview = read_combined_overview_observed(&conn, || {
+            // WAL: another connection commits a source and a pending document for
+            // an existing member while this read transaction is still open.
+            let writer = rusqlite::Connection::open(&writer_path).unwrap();
+            writer
+                .execute_batch(
+                    "INSERT INTO sources (id, library_id, kind, path, path_key, display_name,
+                         include_subfolders, is_network, last_status, created_at)
+                     VALUES ('src-later', 'lib-a', 'folder', 'C:\\later', 'c:\\later', 'later',
+                         1, 0, 'available', '2027-01-02T00:00:00.000Z');
+                     INSERT INTO documents (id, library_id, source_id, path, path_key,
+                         relative_path, display_name, format, extension, status, created_at, updated_at)
+                     VALUES ('doc-later', 'lib-a', 'src-later', 'C:\\later\\later.txt',
+                         'c:\\later\\later.txt', 'later/later.txt', 'later.txt', 'txt', 'txt',
+                         'pending', '2027-01-02T00:00:00.000Z', '2027-01-02T00:00:00.000Z');",
+                )
+                .unwrap();
+        })
+        .unwrap();
+        assert_eq!(
+            overview.member_library_ids,
+            vec!["lib-a".to_string(), "lib-b".to_string()]
+        );
+        assert_eq!(overview.library_count, 2);
+        assert_eq!(
+            overview.source_registrations, 0,
+            "a source committed after the member read must not leak into this snapshot"
+        );
+        assert_eq!(overview.distinct_source_paths, 0);
+        assert_eq!(
+            overview.coverage.total_documents, 0,
+            "a document committed after the member read must not leak into this snapshot"
+        );
+        assert_eq!(overview.coverage.pending, 0);
+
+        // A fresh read observes the committed change as one coherent state.
+        let fresh = read_combined_overview(&conn).unwrap();
+        assert_eq!(fresh.member_library_ids.len(), 2);
+        assert_eq!(fresh.source_registrations, 1);
+        assert_eq!(fresh.distinct_source_paths, 1);
+        assert_eq!(fresh.coverage.total_documents, 1);
+        assert_eq!(fresh.coverage.pending, 1);
+        assert_eq!(fresh.path_fallback_documents, 1);
+
+        // Membership validation still happens inside the same transaction.
+        conn.execute("DELETE FROM libraries WHERE id = 'lib-b'", [])
+            .unwrap();
+        let error = read_combined_overview(&conn).unwrap_err();
+        assert!(
+            error.to_string().contains("at least two libraries"),
+            "unexpected membership error: {error}"
+        );
     }
 }

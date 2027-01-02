@@ -11,6 +11,9 @@ import {
 } from "lucide-react";
 import type { BlockPreview, DocumentSummary, Locator, Occurrence } from "../types";
 import { FORMAT_LABEL, formatBytes, formatDate } from "../utils";
+import { markedPartsFromUtf8Bytes } from "../evidenceMarks";
+import { libraryOwnerLabels } from "../resultCards";
+import "./EvidencePane.css";
 
 export interface SelectedHit {
   blockId: number;
@@ -25,6 +28,10 @@ export interface SelectedHit {
   query: string;
   mode: "exact" | "prefix";
   matchCase: boolean;
+  /** All owning libraries of this document identity, supplied in combined scope only. */
+  ownerLibraryIds?: string[];
+  /** True when the owning libraries disagree about the indexed version. */
+  versionMismatch?: boolean;
 }
 
 interface EvidencePaneProps {
@@ -37,38 +44,8 @@ interface EvidencePaneProps {
   onOpenOriginal: (documentId: string) => void;
   onOpenPdfPage: (documentId: string, page: number) => void;
   onCopyCitation: () => void;
-}
-
-interface MarkedRange {
-  start: number;
-  end: number;
-  focused: boolean;
-}
-
-function markedParts(raw: string, ranges: MarkedRange[]) {
-  const valid = ranges
-    .filter((range) => range.start < range.end && range.end <= raw.length)
-    .map((range) => ({ ...range }))
-    .sort((left, right) => left.start - right.start || Number(right.focused) - Number(left.focused));
-  const boundaries = new Set<number>([0, raw.length]);
-  for (const range of valid) {
-    boundaries.add(range.start);
-    boundaries.add(range.end);
-  }
-  const points = Array.from(boundaries).sort((left, right) => left - right);
-  const parts: { text: string; marked: boolean; focused: boolean }[] = [];
-  for (let index = 0; index < points.length - 1; index += 1) {
-    const start = points[index];
-    const end = points[index + 1];
-    if (start === end) continue;
-    const covering = valid.filter((range) => range.start <= start && range.end >= end);
-    parts.push({
-      text: raw.slice(start, end),
-      marked: covering.length > 0,
-      focused: covering.some((range) => range.focused),
-    });
-  }
-  return parts;
+  /** Display names for combined-scope owner badges. */
+  libraryNames?: Record<string, string>;
 }
 
 export function EvidencePane({
@@ -81,12 +58,15 @@ export function EvidencePane({
   onOpenOriginal,
   onOpenPdfPage,
   onCopyCitation,
+  libraryNames,
 }: EvidencePaneProps) {
   const backRef = useRef<HTMLButtonElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const parts = useMemo(() => {
     if (!preview) return [];
-    return markedParts(
+    // Occurrence offsets stay in UTF-8 bytes; focus is decided by original
+    // byte identity before the boundaries are converted for slicing.
+    return markedPartsFromUtf8Bytes(
       preview.rawText,
       hit.occurrences.map((occurrence) => ({
         start: occurrence.rawStart,
@@ -124,6 +104,7 @@ export function EvidencePane({
   const focusedIndex = hit.occurrences.findIndex(
     (occurrence) => occurrence.rawStart === hit.focusStart && occurrence.rawEnd === hit.focusEnd,
   );
+  const owners = libraryOwnerLabels(hit.ownerLibraryIds, libraryNames);
 
   return (
     <aside className="evidence-pane" aria-label="Evidence preview">
@@ -153,6 +134,25 @@ export function EvidencePane({
         <div className="evidence-relpath" title={hit.document.relativePath}>
           {hit.document.relativePath}
         </div>
+        {(owners.length > 0 || hit.versionMismatch) && (
+          <div className="evidence-owners" data-testid="evidence-owners">
+            {owners.map((owner) => (
+              <span
+                className="result-owner-badge"
+                data-testid="evidence-owner-badge"
+                data-library-id={owner.id}
+                key={owner.id}
+              >
+                {owner.label}
+              </span>
+            ))}
+            {hit.versionMismatch && (
+              <span className="result-version-flag" data-testid="evidence-version-flag">
+                Owner versions differ
+              </span>
+            )}
+          </div>
+        )}
         <div className="evidence-facts">
           <span>{formatBytes(hit.document.sizeBytes)}</span>
           <span>Modified {formatDate(hit.document.modifiedIso)}</span>

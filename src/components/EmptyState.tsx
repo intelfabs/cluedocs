@@ -1,14 +1,21 @@
 import { BookOpenCheck, Filter, Layers3, Search, ShieldCheck } from "lucide-react";
-import type { AddSourcesResponse } from "../types";
+import type { AddSourcesResponse, LibrarySummary } from "../types";
 import { AddSourcesCard } from "./AddSourcesCard";
 
 interface EmptyStateProps {
+  /** Existing libraries (empty during first-run). Passed to the source flow. */
+  libraries?: LibrarySummary[];
   onAdded: (result: AddSourcesResponse) => void;
   onError: (message: string) => void;
   hideAddCard?: boolean;
 }
 
-export function EmptyState({ onAdded, onError, hideAddCard = false }: EmptyStateProps) {
+export function EmptyState({
+  libraries = [],
+  onAdded,
+  onError,
+  hideAddCard = false,
+}: EmptyStateProps) {
   return (
     <div className="empty-state">
       <div className="empty-hero">
@@ -39,7 +46,9 @@ export function EmptyState({ onAdded, onError, hideAddCard = false }: EmptyState
               </div>
             </div>
             <AddSourcesCard
-              libraryId={null}
+              libraries={libraries}
+              currentLibraryId={null}
+              scopeKind="library"
               autoFocus
               onAdded={(result) => onAdded(result)}
               onError={onError}

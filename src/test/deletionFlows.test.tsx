@@ -39,6 +39,8 @@ const mocks = vi.hoisted(() => ({
   renameLibrary: vi.fn(),
   deleteLibrary: vi.fn(),
   activateLibrary: vi.fn(),
+  activateAllLibraries: vi.fn(),
+  getCombinedOverview: vi.fn(),
   removeSource: vi.fn(),
   relinkSource: vi.fn(),
   listNonSearchable: vi.fn(),
@@ -175,6 +177,7 @@ function makeInvestigation(
     createdAt: "2026-12-27T00:00:00.000Z",
     updatedAt: "2026-12-27T00:00:00.000Z",
     ...overrides,
+    ownerKind: overrides.ownerKind ?? "library",
   };
 }
 
@@ -193,6 +196,7 @@ function summaryOf(inv: InvestigationDetail): InvestigationSummary {
     id: inv.id,
     libraryId: inv.libraryId,
     libraryName: inv.libraryName,
+    ownerKind: inv.ownerKind,
     name: inv.name,
     searchCount: inv.stages.length,
     createdAt: inv.createdAt,
@@ -204,6 +208,7 @@ const secondSummary: InvestigationSummary = {
   id: "inv-2",
   libraryId: "lib-1",
   libraryName: "First Research",
+  ownerKind: "library",
   name: "Second saved search",
   searchCount: 3,
   createdAt: "2026-12-27T00:00:00.000Z",
@@ -252,7 +257,7 @@ function makeBootstrap(
   investigations: InvestigationSummary[] = [summaryOf(baseInv)],
   activeLibrary: LibraryDetail | null = libraryDetail,
 ): Bootstrap {
-  return {
+  const base: Omit<Bootstrap, "activeScope"> = {
     appVersion: "0.2.3",
     dataDir: "C:\\Temp\\ClueDocs",
     pdfiumAvailable: true,
@@ -263,6 +268,12 @@ function makeBootstrap(
     activeInvestigation,
     indexStatus: { running: false, libraryId: null, lastProgress: null },
   };
+  const activeScope: Bootstrap["activeScope"] = activeLibrary
+    ? { kind: "library", library_id: activeLibrary.library.id }
+    : (activeInvestigation?.stages.length ?? 0) > 0
+      ? { kind: "library", library_id: "lib-1" }
+      : { kind: "empty" };
+  return { ...base, activeScope };
 }
 
 const sidebar = () => screen.getByRole("complementary", { name: "ClueDocs navigation" });
@@ -274,6 +285,32 @@ function treeButton(query: string): HTMLButtonElement {
   );
   if (!button) throw new Error(`Tree branch not found: ${query}`);
   return button;
+}
+
+/**
+ * Plan §5 first open reveals only the root and the active row's ancestors, so
+ * rows in other branches are legitimately collapsed. Open the branch
+ * disclosures along the fixture parent chain before interacting with a row.
+ * Disclosure is view-only: it never selects, searches or writes saved state.
+ */
+function revealTreeRow(query: string): HTMLButtonElement {
+  const target = allFixtureStages.find((stage) => stage.query === query);
+  if (!target) throw new Error(`Unknown fixture tree query: ${query}`);
+  const ancestors: StageRecord[] = [];
+  let parentId = target.parentStageId;
+  while (parentId) {
+    const parent = allFixtureStages.find((stage) => stage.id === parentId);
+    if (!parent) break;
+    ancestors.unshift(parent);
+    parentId = parent.parentStageId;
+  }
+  for (const ancestor of ancestors) {
+    const row = treeButton(ancestor.query).closest(".tree-row");
+    const disclosure = row?.querySelector<HTMLButtonElement>(".tree-branch-disclosure");
+    if (!disclosure) throw new Error(`Tree branch has no child disclosure: ${ancestor.query}`);
+    if (disclosure.getAttribute("aria-expanded") !== "true") fireEvent.click(disclosure);
+  }
+  return treeButton(query);
 }
 
 function rightClick(target: Element, init: MouseEventInit = {}): MouseEvent {
@@ -320,7 +357,7 @@ describe("App scoped context menus and branch deletion", () => {
   it("targets the right-clicked nested branch without activating it, opens only Delete branch…, and cancel makes no call", async () => {
     await renderBase();
     const speech = treeButton("speech");
-    const script = treeButton("script");
+    const script = revealTreeRow("script");
     expect(speech).toHaveAttribute("aria-current", "true");
     expect(script).not.toHaveAttribute("aria-current");
 
@@ -353,7 +390,7 @@ describe("App scoped context menus and branch deletion", () => {
 
   it("uses plural-aware subtree confirmation copy and a scoped count button", async () => {
     await renderBase();
-    rightClick(treeButton("editor"));
+    rightClick(revealTreeRow("editor"));
     fireEvent.click(screen.getByRole("menuitem", { name: "Delete branch…" }));
     const dialog = await screen.findByRole("dialog");
     expect(
@@ -430,7 +467,7 @@ describe("App scoped context menus and branch deletion", () => {
 
   it("opens from Shift+F10 and the Context Menu key, focuses the item, restores focus on Escape/Tab, and invokes from Enter", async () => {
     await renderBase();
-    const script = treeButton("script");
+    const script = revealTreeRow("script");
     script.focus();
     expect(script).toHaveFocus();
 
@@ -464,6 +501,7 @@ describe("App scoped context menus and branch deletion", () => {
 
   it("ignores right-clicks during search busy and dialog states, does not queue them, and keeps native editing in a dialog", async () => {
     await renderBase();
+    const script = revealTreeRow("script");
     let resolveSearch!: (value: SearchRunResponse) => void;
     mocks.runSearch.mockReturnValue(
       new Promise<SearchRunResponse>((resolve) => {
@@ -473,9 +511,9 @@ describe("App scoped context menus and branch deletion", () => {
     fireEvent.change(screen.getByLabelText("Search query"), { target: { value: "pending" } });
     fireEvent.click(document.querySelector(".search-submit") as HTMLElement);
     await waitFor(() => expect(mocks.runSearch).toHaveBeenCalledTimes(1));
-    await waitFor(() => expect(treeButton("script")).toBeDisabled());
+    await waitFor(() => expect(script).toBeDisabled());
 
-    const busyBranchEvent = rightClick(treeButton("script"));
+    const busyBranchEvent = rightClick(script);
     expect(busyBranchEvent.defaultPrevented).toBe(true);
     expectNoAppMenu();
     const busySavedEvent = rightClick(
@@ -503,13 +541,13 @@ describe("App scoped context menus and branch deletion", () => {
     const nativeEvent = rightClick(pathInput);
     expect(nativeEvent.defaultPrevented).toBe(false);
     expectNoAppMenu();
-    const blockedBranch = rightClick(treeButton("script"));
+    const blockedBranch = rightClick(script);
     expect(blockedBranch.defaultPrevented).toBe(true);
     expectNoAppMenu();
 
     fireEvent.click(within(dialog).getByRole("button", { name: "Close dialog" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    rightClick(treeButton("script"));
+    rightClick(script);
     expect(screen.getByRole("menu", { name: "Branch actions" })).toBeInTheDocument();
   });
 
@@ -547,7 +585,7 @@ describe("App scoped context menus and branch deletion", () => {
     fireEvent.change(input, { target: { value: "draft survives" } });
     const headlineBefore = document.querySelector(".result-headline")?.textContent;
 
-    rightClick(treeButton("notes"));
+    rightClick(revealTreeRow("notes"));
     fireEvent.click(screen.getByRole("menuitem", { name: "Delete branch…" }));
     const dialog = await screen.findByRole("dialog");
     fireEvent.click(within(dialog).getByRole("button", { name: "Delete branch" }));
@@ -569,6 +607,79 @@ describe("App scoped context menus and branch deletion", () => {
     expect(mocks.getStageView).toHaveBeenCalledTimes(1);
     expect(mocks.bootstrap).toHaveBeenCalledTimes(2);
     await waitFor(() => expect(within(sidebar()).getByText(/6 searches/)).toBeInTheDocument());
+  });
+
+  it("keeps All documents selected with its draft and refreshed sidebar when a root-selected leaf is deleted", async () => {
+    const rootInv = makeInvestigation("inv-1", "report · Dec 27", stages, null, {
+      undoAvailable: true,
+    });
+    const updatedInv = makeInvestigation(
+      "inv-1",
+      "report · Dec 27",
+      stages.filter((stage) => stage.id !== "stage-appendix"),
+      null,
+    );
+    const response: DeleteStageResponse = {
+      investigation: updatedInv,
+      stageResult: null,
+      activeStageId: null,
+      activeChanged: false,
+      deletedStageCount: 1,
+    };
+    mocks.deleteStage.mockResolvedValue(response);
+    mocks.bootstrap
+      .mockResolvedValueOnce(makeBootstrap(rootInv, [summaryOf(rootInv)]))
+      .mockResolvedValue(makeBootstrap(updatedInv, [summaryOf(updatedInv)]));
+
+    render(<App />);
+    const root = await screen.findByRole("button", { name: /All documents/ });
+    expect(root).toHaveAttribute("aria-current", "true");
+    expect(document.querySelector(".tree-step.is-current")).toBeNull();
+    expect(
+      screen.getByRole("heading", { level: 2, name: "All 9 searchable documents" }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Undo last change/ })).toBeInTheDocument();
+    expect(within(sidebar()).getByText(/7 searches/)).toBeInTheDocument();
+    // Root-selected first open (plan §5) shows top-level searches only, so the
+    // nested branch is collapsed until its disclosure is opened.
+    expect(treeButton("report")).toBeInTheDocument();
+    expect(treeButton("appendix")).toBeInTheDocument();
+    expect(() => treeButton("speech")).toThrow();
+    const input = screen.getByLabelText("Search query");
+    fireEvent.change(input, { target: { value: "root draft survives" } });
+
+    rightClick(treeButton("appendix"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Delete branch…" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog).toHaveTextContent(
+      /This removes “appendix” from the saved search “report · Dec 27”\.\s*Other branches and all indexed documents stay\./,
+    );
+    fireEvent.click(within(dialog).getByRole("button", { name: "Delete branch" }));
+    await waitFor(() => expect(mocks.deleteStage).toHaveBeenCalledWith("stage-appendix"));
+    await screen.findByText(
+      "Deleted “appendix” from “report · Dec 27”. Other branches and indexed documents stay.",
+    );
+
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(root).toHaveAttribute("aria-current", "true");
+    expect(document.querySelector(".tree-step.is-current")).toBeNull();
+    expect(document.querySelector('.tree-step[aria-current="true"]')).toBeNull();
+    expect(treeButton("report")).toBeInTheDocument();
+    expect(() => treeButton("appendix")).toThrow();
+    // The surviving nested subtree was never deleted: opening the report
+    // disclosure reveals it again without changing the root selection.
+    expect(revealTreeRow("speech")).toBeInTheDocument();
+    expect(root).toHaveAttribute("aria-current", "true");
+    expect(screen.getByLabelText("Search query")).toHaveValue("root draft survives");
+    expect(
+      screen.getByRole("heading", { level: 2, name: "All 9 searchable documents" }),
+    ).toBeInTheDocument();
+    expect(document.querySelector(".result-headline")).toBeNull();
+    expect(screen.queryByText("This search could not be loaded. Select it again to retry.")).toBeNull();
+    expect(screen.queryByRole("button", { name: /Undo last change/ })).toBeNull();
+    await waitFor(() => expect(within(sidebar()).getByText(/6 searches/)).toBeInTheDocument());
+    expect(mocks.getStageView).not.toHaveBeenCalled();
+    expect(mocks.bootstrap).toHaveBeenCalledTimes(2);
   });
 
   it("applies an active-changed branch replacement from the delete response without reloading", async () => {
@@ -702,8 +813,9 @@ describe("App scoped context menus and branch deletion", () => {
     });
 
     render(<App />);
-    await waitFor(() => expect(treeButton("script")).toBeInTheDocument());
-    rightClick(treeButton("script"));
+    await screen.findAllByTestId("tree-step");
+    const script = revealTreeRow("script");
+    rightClick(script);
     fireEvent.click(screen.getByRole("menuitem", { name: "Delete branch…" }));
     fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Delete branch" }));
     await waitFor(() => expect(mocks.deleteStage).toHaveBeenCalledWith("stage-script"));
@@ -711,7 +823,7 @@ describe("App scoped context menus and branch deletion", () => {
     await waitFor(() => expect(mocks.bootstrap).toHaveBeenCalledTimes(2));
     // The refresh is still pending: the row must remain because no local state
     // was edited optimistically when the mutation failed.
-    expect(treeButton("script")).toBeInTheDocument();
+    expect(script).toBeInTheDocument();
     expect(screen.queryByRole("dialog")).toBeNull();
 
     backendInv = resyncedInv;

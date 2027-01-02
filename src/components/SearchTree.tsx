@@ -1,11 +1,42 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useSyncExternalStore,
+  type CSSProperties,
+  type ReactNode,
+} from "react";
 import { ChevronDown, ChevronRight, Layers3 } from "lucide-react";
-import type { DocumentHitGroup, StageRecord, StageResult } from "../types";
+import type {
+  DocumentHitGroup,
+  DocumentSummary,
+  StageRecord,
+  StageResult,
+} from "../types";
 import { ancestorStageIds, buildStageTree, type StageTreeNode } from "../treeModel";
 import { FORMAT_LABEL, modeLabel, parentStageIdOf, plural } from "../utils";
+import { libraryOwnerLabels } from "../resultCards";
+import {
+  TREE_DEPTH_INDENT_CAP,
+  TREE_DOC_BATCH,
+  TREE_SMALL_STAGE_LIMIT,
+  collapseAllTreeView,
+  createTreeViewStore,
+  documentDisclosure,
+  getSessionTreeViewStore,
+  showActivePathTreeView,
+  showNextDocumentBatch,
+  syncTreeView,
+  toggleBranchExpanded,
+  toggleDocumentsOpen,
+  toggleRootOpen,
+  type TreeViewStore,
+} from "../treeViewState";
+import "./SearchTree.css";
 
-export const TREE_SMALL_STAGE_LIMIT = 40;
-export const TREE_DOC_BATCH = 24;
+export { TREE_DOC_BATCH, TREE_SMALL_STAGE_LIMIT } from "../treeViewState";
 
 interface SearchTreeProps {
   stages: StageRecord[];
@@ -17,9 +48,23 @@ interface SearchTreeProps {
   newStepId?: string | null;
   newStepNonce?: number;
   disabled?: boolean;
+  /**
+   * Session view-state key (scope + investigation id). When omitted the tree
+   * uses a component-instance-unique transient store, so standalone trees and
+   * tests never share disclosure state.
+   */
+  viewKey?: string;
+  /** Human-readable scope name for the root title (for example "All libraries"). */
+  scopeLabel?: string;
+  /** Display names for combined-scope owner badges on matched-document rows. */
+  libraryNames?: Record<string, string>;
   onSelectRoot: () => void;
   onSelectStage: (stageId: string) => void;
   onSelectDocument: (group: DocumentHitGroup) => void;
+}
+
+interface SearchTreeViewProps extends SearchTreeProps {
+  store: TreeViewStore;
 }
 
 function ensureVisible(container: HTMLElement, target: HTMLElement, margin: number) {
@@ -33,27 +78,75 @@ function ensureVisible(container: HTMLElement, target: HTMLElement, margin: numb
   }
 }
 
+function safeIdPart(value: string): string {
+  return value.replace(/[^a-zA-Z0-9_-]/g, "_");
+}
+
+/**
+ * Disclosure buttons carry the query in their accessible name. The label
+ * presents the first character upper-cased so it never duplicates the visible
+ * selection button's name (which keeps the query's exact case).
+ */
+function queryLabelForDisclosure(query: string): string {
+  const trimmed = query.trim();
+  if (!trimmed) return query;
+  return trimmed[0].toLocaleUpperCase() + trimmed.slice(1);
+}
+
+/** Always show a meaningful filename together with its extension. */
+function documentDisplayName(doc: DocumentSummary): string {
+  const name = (doc.displayName ?? "").trim();
+  const extension = (doc.extension ?? "").trim().replace(/^\.+/, "");
+  const withExtension = (value: string) => {
+    if (!extension) return value;
+    return value.toLowerCase().endsWith(`.${extension.toLowerCase()}`)
+      ? value
+      : `${value}.${extension}`;
+  };
+  if (name) return withExtension(name);
+  const fallback =
+    (doc.relativePath ?? "")
+      .split(/[\\/]/)
+      .filter(Boolean)
+      .pop()
+      ?.trim() ?? "";
+  if (fallback) return withExtension(fallback);
+  return extension ? `Untitled.${extension}` : "Untitled document";
+}
+
 interface DocumentTreeItemProps {
   group: DocumentHitGroup;
+  stageDepth: number;
   selected: boolean;
   disabled: boolean;
   onSelect: (group: DocumentHitGroup) => void;
+  libraryNames?: Record<string, string>;
 }
 
-function DocumentTreeItem({ group, selected, disabled, onSelect }: DocumentTreeItemProps) {
+function DocumentTreeItem({
+  group,
+  stageDepth,
+  selected,
+  disabled,
+  onSelect,
+  libraryNames,
+}: DocumentTreeItemProps) {
   const doc = group.document;
+  const name = documentDisplayName(doc);
+  const owners = libraryOwnerLabels(group.ownerLibraryIds, libraryNames);
   return (
     <li
       className={`tree-doc ${selected ? "is-selected" : ""}`}
       data-testid="tree-document"
       data-document-id={doc.id}
+      data-doc-depth={stageDepth}
     >
       <div className="tree-row">
         <button
           type="button"
           className="tree-button tree-doc-button"
           aria-current={selected ? "true" : undefined}
-          title={`${doc.displayName}\n${doc.relativePath}`}
+          title={`${name}\n${doc.relativePath}`}
           onClick={() => onSelect(group)}
           disabled={disabled}
         >
@@ -61,12 +154,34 @@ function DocumentTreeItem({ group, selected, disabled, onSelect }: DocumentTreeI
             {doc.format ? FORMAT_LABEL[doc.format] : "FILE"}
           </span>
           <span className="tree-doc-text">
-            <span className="tree-doc-name" title={doc.displayName}>
-              {doc.displayName}
+            <span className="tree-doc-name" title={name}>
+              {name}
             </span>
             <span className="tree-doc-path" title={doc.relativePath}>
               {doc.relativePath}
             </span>
+            {(owners.length > 0 || group.versionMismatch) && (
+              <span className="tree-doc-owners" data-testid="tree-doc-owners">
+                {owners.map((owner) => (
+                  <span
+                    className="tree-doc-owner-badge"
+                    data-testid="tree-owner-badge"
+                    data-library-id={owner.id}
+                    key={owner.id}
+                  >
+                    {owner.label}
+                  </span>
+                ))}
+                {group.versionMismatch && (
+                  <span
+                    className="tree-doc-version-flag"
+                    data-testid="tree-version-flag"
+                  >
+                    Owner versions differ
+                  </span>
+                )}
+              </span>
+            )}
           </span>
           <span
             className="tree-doc-count"
@@ -87,7 +202,17 @@ function DocumentTreeItem({ group, selected, disabled, onSelect }: DocumentTreeI
   );
 }
 
-export function SearchTree({
+export function SearchTree(props: SearchTreeProps) {
+  const transientRef = useRef<TreeViewStore | null>(null);
+  if (transientRef.current === null) transientRef.current = createTreeViewStore();
+  const viewKey = props.viewKey && props.viewKey.length > 0 ? props.viewKey : null;
+  const store = viewKey !== null ? getSessionTreeViewStore(viewKey) : transientRef.current;
+  return (
+    <SearchTreeView key={viewKey ?? "__transient__"} {...props} store={store} />
+  );
+}
+
+function SearchTreeView({
   stages,
   allCount,
   activeStageId,
@@ -97,232 +222,239 @@ export function SearchTree({
   newStepId = null,
   newStepNonce = 0,
   disabled = false,
+  scopeLabel,
+  libraryNames,
+  store,
   onSelectRoot,
   onSelectStage,
   onSelectDocument,
-}: SearchTreeProps) {
+}: SearchTreeViewProps) {
+  // Subscribe to the session store so view controls, disclosure and key
+  // changes all render from one consistent snapshot.
+  useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
+
   const scrollRef = useRef<HTMLDivElement>(null);
-  const [collapsedNodes, setCollapsedNodes] = useState<Set<string>>(new Set());
-  const [docsExpanded, setDocsExpanded] = useState(false);
-  const [docBatch, setDocBatch] = useState(TREE_DOC_BATCH);
+  // Only scroll requests raised after this mount are consumed. A remount must
+  // not replay an older reveal request from the persisted session store.
+  const lastScrolledRef = useRef(store.scrollRequest);
+  const baseId = useId();
 
   const roots = useMemo(() => buildStageTree(stages), [stages]);
-  const ancestors = useMemo(
-    () => (activeStageId ? ancestorStageIds(stages, activeStageId) : new Set<string>()),
-    [stages, activeStageId],
-  );
   const activeStage = activeStageId
     ? (stages.find((stage) => stage.id === activeStageId) ?? null)
     : null;
+  const effectiveActiveId = activeStage ? activeStage.id : null;
+  const ancestors = useMemo(
+    () =>
+      effectiveActiveId
+        ? ancestorStageIds(stages, effectiveActiveId)
+        : new Set<string>(),
+    [stages, effectiveActiveId],
+  );
   const resultMatches =
     activeStage && activeResult && activeResult.stageId === activeStage.id
       ? activeResult
       : null;
   const groups = resultMatches?.groups ?? [];
-  const expectedCount = resultMatches ? groups.length : (activeStage?.matchedDocumentCount ?? 0);
-  const largeStage = expectedCount > TREE_SMALL_STAGE_LIMIT;
-  const resultKey = resultMatches
-    ? `${resultMatches.stageId}:${groups.length}:${groups[0]?.document.id ?? ""}:${
-        groups[groups.length - 1]?.document.id ?? ""
-      }`
-    : activeStage
-      ? `${activeStage.id}:loading`
-      : "root";
 
-  // Selecting a node (or adding a child under it) auto-expands the node and
-  // every ancestor so the selected search and its results are visible.
-  useEffect(() => {
-    if (!activeStageId) return;
-    const toExpand = ancestorStageIds(stages, activeStageId);
-    toExpand.add(activeStageId);
-    setCollapsedNodes((previous) => {
-      let changed = false;
-      const next = new Set(previous);
-      for (const id of toExpand) {
-        if (next.delete(id)) changed = true;
-      }
-      return changed ? next : previous;
+  // Reconcile session view state only after commit; the tree shell renders
+  // from the store immediately, and the layout effect reveals the active row
+  // before paint when a first open/navigation/new node requires it. Mounting
+  // an already-initialized store never forces root/branch disclosure open.
+  useLayoutEffect(() => {
+    const result = syncTreeView(store, {
+      stageIds: stages.map((stage) => stage.id),
+      activeStageId: effectiveActiveId,
+      activeAncestorIds: ancestors,
+      activeGroupCount: resultMatches ? groups.length : null,
     });
-    // Only the selection identity should force expansion; manual collapses on
-    // the currently active node are preserved until the selection changes.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeStageId]);
+    if (result.changed) store.emit();
+  });
 
-  // A newly selected/search result set resets document batching and expands the
-  // active node so its fresh matched documents are visible.
+  // Scroll only when the store asks for a reveal. Refreshes, result changes
+  // and disclosure toggles never move the tree's scroll position.
   useEffect(() => {
-    const large =
-      (resultMatches ? resultMatches.groups.length : (activeStage?.matchedDocumentCount ?? 0)) >
-      TREE_SMALL_STAGE_LIMIT;
-    setDocsExpanded(!large);
-    setDocBatch(TREE_DOC_BATCH);
-    if (activeStageId) {
-      setCollapsedNodes((previous) => {
-        if (!previous.has(activeStageId)) return previous;
-        const next = new Set(previous);
-        next.delete(activeStageId);
-        return next;
-      });
-    }
-    // resultKey captures result-set identity without depending on every group object.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeStageId, resultKey]);
-
-  // Bring the active node into view without touching page scroll. This never
-  // depends on selectedDocumentId, so picking documents/evidence keeps the
-  // tree's own scroll position.
-  useEffect(() => {
+    const request = store.scrollRequest;
+    if (request === lastScrolledRef.current) return;
+    lastScrolledRef.current = request;
     const container = scrollRef.current;
     if (!container) return;
     const frame = window.requestAnimationFrame(() => {
-      if (!activeStageId) {
-        const root = container.querySelector<HTMLElement>(".tree-root > .tree-row");
-        if (root) ensureVisible(container, root, 8);
-        return;
-      }
-      const node = container.querySelector<HTMLElement>(".tree-step.is-current > .tree-row");
-      if (node) ensureVisible(container, node, 10);
+      if (!container.isConnected) return;
+      const target = effectiveActiveId
+        ? container.querySelector<HTMLElement>(".tree-step.is-current > .tree-row")
+        : container.querySelector<HTMLElement>(".tree-root > .tree-row");
+      if (target) ensureVisible(container, target, effectiveActiveId ? 10 : 8);
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [activeStageId, activeStage?.id, newStepNonce]);
+  });
 
-  const handleNodeClick = (stage: StageRecord) => {
+  const enteringStepId = newStepNonce > 0 ? newStepId : null;
+  const scopePhrase = scopeLabel?.trim() ? scopeLabel.trim() : "this library";
+  const rootTitle = `All documents: all ${plural(allCount, "searchable document")} in ${scopePhrase}`;
+  const hasSearches = stages.length > 0;
+  const rootCurrent = effectiveActiveId === null;
+  const rootListId = `${baseId}-root-searches`;
+
+  const handleSelectStage = (stage: StageRecord) => {
     if (disabled) return;
-    if (stage.id === activeStageId) {
-      setCollapsedNodes((previous) => {
-        const next = new Set(previous);
-        if (next.has(stage.id)) next.delete(stage.id);
-        else next.add(stage.id);
-        return next;
-      });
+    if (stage.id === effectiveActiveId) {
+      // Selecting a healthy active search is a no-op. A failed load (active,
+      // no matching result, not loading) keeps its explicit retry.
+      if (!loading && !resultMatches) onSelectStage(stage.id);
       return;
     }
     onSelectStage(stage.id);
   };
 
-  const enteringStepId = newStepNonce > 0 ? newStepId : null;
-  const rootTitle = `All documents: all ${plural(allCount, "searchable document")} in this library`;
-  const stageCountFor = (stage: StageRecord) =>
-    resultMatches && stage.id === activeStageId ? groups.length : stage.matchedDocumentCount;
-
-  const renderDocs = (large: boolean): ReactNode => {
-    if (loading || !resultMatches) {
+  const renderDocs = (stage: StageRecord, stageDepth: number): ReactNode => {
+    if (loading) {
       return <p className="tree-note">Loading documents…</p>;
+    }
+    if (!resultMatches) {
+      return <p className="tree-note">Documents unavailable. Select this search to retry.</p>;
     }
     if (groups.length === 0) {
       return <p className="tree-note">No matching documents</p>;
     }
-    if (large) {
-      return (
-        <ul className="tree-list tree-docs">
-          <li className="tree-doc-branch">
-            <div className="tree-row">
-              <button
-                type="button"
-                className="tree-button tree-branch-button"
-                aria-expanded={docsExpanded}
-                onClick={() => {
-                  if (!docsExpanded) setDocBatch(TREE_DOC_BATCH);
-                  setDocsExpanded(!docsExpanded);
-                }}
-                disabled={disabled}
-              >
-                <span
-                  className={`tree-branch-chevron ${docsExpanded ? "is-open" : ""}`}
-                  aria-hidden="true"
-                >
-                  {docsExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                </span>
-                <span className="tree-branch-label">
-                  {plural(groups.length, "matched document")}
-                </span>
-              </button>
-            </div>
-            {docsExpanded && (
-              <ul className="tree-list tree-docs-batch">
-                <li className="tree-batch-note-row">
-                  <span className="tree-batch-note">
-                    Showing {Math.min(docBatch, groups.length)} of {groups.length} documents
-                  </span>
-                </li>
-                {groups.slice(0, docBatch).map((group) => (
-                  <DocumentTreeItem
-                    key={group.document.id}
-                    group={group}
-                    selected={selectedDocumentId === group.document.id}
-                    disabled={disabled}
-                    onSelect={onSelectDocument}
-                  />
-                ))}
-                {docBatch < groups.length && (
-                  <li className="tree-batch-controls">
-                    <button
-                      type="button"
-                      className="tree-show-more"
-                      onClick={() =>
-                        setDocBatch((count) => Math.min(groups.length, count + TREE_DOC_BATCH))
-                      }
-                      disabled={disabled}
-                    >
-                      Show next {Math.min(TREE_DOC_BATCH, groups.length - docBatch)} documents
-                    </button>
-                  </li>
-                )}
-              </ul>
-            )}
-          </li>
-        </ul>
-      );
-    }
+
+    const disclosure = documentDisclosure(store, stage.id, groups.length);
+    const listId = `${baseId}-documents-${safeIdPart(stage.id)}-list`;
+    const queryLabel = queryLabelForDisclosure(stage.query);
+    const docsLabel = `${disclosure.open ? "Hide" : "Show"} matched documents for “${queryLabel}” (${plural(
+      groups.length,
+      "matched document",
+    )})`;
+    const nextCount = Math.min(TREE_DOC_BATCH, disclosure.remaining);
+
     return (
       <ul className="tree-list tree-docs">
-        {groups.map((group) => (
-          <DocumentTreeItem
-            key={group.document.id}
-            group={group}
-            selected={selectedDocumentId === group.document.id}
-            disabled={disabled}
-            onSelect={onSelectDocument}
-          />
-        ))}
+        <li className="tree-doc-branch">
+          <div className="tree-row">
+            <button
+              type="button"
+              className="tree-button tree-branch-button tree-doc-disclosure"
+              aria-expanded={disclosure.open}
+              aria-controls={listId}
+              aria-label={docsLabel}
+              title={docsLabel}
+              onClick={() => toggleDocumentsOpen(store, stage.id, groups.length)}
+            >
+              <span
+                className={`tree-branch-chevron ${disclosure.open ? "is-open" : ""}`}
+                aria-hidden="true"
+              >
+                {disclosure.open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+              </span>
+              <span className="tree-branch-label">
+                {plural(groups.length, "matched document")}
+              </span>
+            </button>
+          </div>
+          {disclosure.open && (
+            <ul id={listId} className="tree-list tree-docs-batch">
+              {groups.length > TREE_DOC_BATCH && (
+                <li className="tree-batch-note-row">
+                  <span className="tree-batch-note">
+                    Showing {disclosure.shown} of {groups.length} documents
+                  </span>
+                </li>
+              )}
+              {groups.slice(0, disclosure.shown).map((group) => (
+                <DocumentTreeItem
+                  key={group.document.id}
+                  group={group}
+                  stageDepth={stageDepth}
+                  selected={selectedDocumentId === group.document.id}
+                  disabled={disabled}
+                  onSelect={onSelectDocument}
+                  libraryNames={libraryNames}
+                />
+              ))}
+              {disclosure.remaining > 0 && (
+                <li className="tree-batch-controls">
+                  <button
+                    type="button"
+                    className="tree-show-more"
+                    onClick={() => showNextDocumentBatch(store, stage.id, groups.length)}
+                  >
+                    Show next {plural(nextCount, "document")}
+                  </button>
+                </li>
+              )}
+            </ul>
+          )}
+        </li>
       </ul>
     );
   };
 
-  const renderNode = (node: StageTreeNode): ReactNode => {
+  const renderNode = (node: StageTreeNode, depth: number): ReactNode => {
     const stage = node.stage;
-    const active = stage.id === activeStageId;
+    const active = stage.id === effectiveActiveId;
     const onPath = ancestors.has(stage.id);
-    const expanded = !collapsedNodes.has(stage.id);
-    const isEntering = enteringStepId === stage.id;
-    const stageDocumentCount = stageCountFor(stage);
-    const stageIsLarge = stageDocumentCount > TREE_SMALL_STAGE_LIMIT;
+    const rowCount = resultMatches && active ? groups.length : stage.matchedDocumentCount;
     const hasChildren = node.children.length > 0;
+    const branchExpanded = hasChildren && store.expandedBranches.has(stage.id);
+    const isEntering = enteringStepId === stage.id;
+    const isDeep = depth > TREE_DEPTH_INDENT_CAP;
+    const indentPx =
+      Math.min(depth, TREE_DEPTH_INDENT_CAP) * 12 + (isDeep ? 4 : 0);
+    const childrenId = `${baseId}-children-${safeIdPart(stage.id)}`;
+    const queryLabel = queryLabelForDisclosure(stage.query);
+    const branchLabel = `${branchExpanded ? "Hide" : "Show"} child searches for “${queryLabel}” (${plural(
+      node.children.length,
+      "child search",
+      "child searches",
+    )})`;
     const title = `${stage.query} · ${modeLabel(stage.mode, stage.matchCase)} · ${plural(
-      stage.matchedDocumentCount,
+      rowCount,
       "document",
     )}`;
+
     return (
       <li
         key={stage.id}
         className={`tree-step ${active ? "is-current" : ""} ${onPath ? "is-on-path" : ""} ${
           isEntering ? "is-new-step" : ""
-        }`}
+        } ${isDeep ? "is-deep" : ""}`}
         data-stage-id={stage.id}
         data-parent-stage-id={parentStageIdOf(stage) ?? undefined}
+        data-depth={depth}
+        data-visual-depth={Math.min(depth, TREE_DEPTH_INDENT_CAP)}
+        style={{ "--tree-indent": `${indentPx}px` } as CSSProperties}
       >
         <div
           className="tree-row"
           data-context-menu="branch"
           data-stage-id={stage.id}
         >
+          {hasChildren ? (
+            <button
+              type="button"
+              className="tree-disclosure tree-branch-disclosure"
+              aria-expanded={branchExpanded}
+              aria-controls={childrenId}
+              aria-label={branchLabel}
+              title={branchLabel}
+              onClick={() => toggleBranchExpanded(store, stage.id)}
+            >
+              <span
+                className={`tree-disclosure-icon ${branchExpanded ? "is-open" : ""}`}
+                aria-hidden="true"
+              >
+                {branchExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+              </span>
+            </button>
+          ) : (
+            <span className="tree-disclosure-spacer" aria-hidden="true" />
+          )}
           <button
             type="button"
             className="tree-button tree-step-button"
             aria-current={active ? "true" : undefined}
-            aria-expanded={expanded}
             title={title}
-            onClick={() => handleNodeClick(stage)}
+            onClick={() => handleSelectStage(stage)}
             disabled={disabled}
             data-testid="tree-step"
           >
@@ -334,26 +466,23 @@ export function SearchTree({
               <span className="tree-step-meta">{modeLabel(stage.mode, stage.matchCase)}</span>
             </span>
             <span className="tree-step-count">
-              {stage.matchedDocumentCount}
+              {rowCount}
               <span className="tree-count-unit">
-                {stage.matchedDocumentCount === 1 ? " doc" : " docs"}
+                {rowCount === 1 ? " doc" : " docs"}
               </span>
-            </span>
-            <span className={`tree-chevron ${expanded ? "is-open" : ""}`} aria-hidden="true">
-              {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
             </span>
           </button>
         </div>
 
-        {expanded && (hasChildren || active) && (
-          <>
-            {hasChildren && (
-              <ul className="tree-list tree-steps tree-children">
-                {node.children.map((child) => renderNode(child))}
-              </ul>
-            )}
-            {active && <div className="tree-step-docs">{renderDocs(stageIsLarge)}</div>}
-          </>
+        {hasChildren && branchExpanded && (
+          <ul id={childrenId} className="tree-list tree-steps tree-children">
+            {node.children.map((child) => renderNode(child, depth + 1))}
+          </ul>
+        )}
+        {active && (
+          <div className="tree-step-docs" data-doc-owner={stage.id}>
+            {renderDocs(stage, depth)}
+          </div>
         )}
       </li>
     );
@@ -361,20 +490,57 @@ export function SearchTree({
 
   return (
     <nav className="search-tree" aria-label="Search tree">
+      <div className="tree-view-controls" role="group" aria-label="Search tree view controls">
+        <button
+          type="button"
+          className="tree-view-button"
+          onClick={() => collapseAllTreeView(store)}
+        >
+          Collapse all
+        </button>
+        <button
+          type="button"
+          className="tree-view-button"
+          onClick={() => showActivePathTreeView(store, effectiveActiveId, ancestors)}
+        >
+          Show active path
+        </button>
+      </div>
+
       <div className="search-tree-scroll" ref={scrollRef}>
         <ul className="tree-list tree-root-list">
           <li
-            className={`tree-root ${
-              activeStageId === null || !activeStage
-                ? "is-current"
-                : "is-on-path"
-            }`}
+            className={`tree-root ${rootCurrent ? "is-current" : "is-on-path"}`}
+            data-depth="0"
+            style={{ "--tree-indent": "0px" } as CSSProperties}
           >
             <div className="tree-row">
+              {hasSearches && (
+                <button
+                  type="button"
+                  className="tree-disclosure tree-root-disclosure"
+                  aria-expanded={store.rootOpen}
+                  aria-controls={rootListId}
+                  aria-label={`${store.rootOpen ? "Hide" : "Show"} searches (${plural(
+                    stages.length,
+                    "search",
+                    "searches",
+                  )})`}
+                  title={`${store.rootOpen ? "Hide" : "Show"} searches`}
+                  onClick={() => toggleRootOpen(store)}
+                >
+                  <span
+                    className={`tree-disclosure-icon ${store.rootOpen ? "is-open" : ""}`}
+                    aria-hidden="true"
+                  >
+                    {store.rootOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                  </span>
+                </button>
+              )}
               <button
                 type="button"
                 className="tree-button tree-root-button"
-                aria-current={activeStageId === null ? "true" : undefined}
+                aria-current={rootCurrent ? "true" : undefined}
                 title={rootTitle}
                 onClick={() => {
                   if (!disabled) onSelectRoot();
@@ -385,15 +551,18 @@ export function SearchTree({
                   <Layers3 size={14} />
                 </span>
                 <span className="tree-root-label">All documents</span>
-                <span className="tree-root-count" title={plural(allCount, "searchable document")}>
+                <span
+                  className="tree-root-count"
+                  title={plural(allCount, "searchable document")}
+                >
                   {allCount}
                 </span>
               </button>
             </div>
 
-            {roots.length > 0 && (
-              <ul className="tree-list tree-steps tree-roots">
-                {roots.map((node) => renderNode(node))}
+            {hasSearches && store.rootOpen && (
+              <ul id={rootListId} className="tree-list tree-steps tree-roots">
+                {roots.map((node) => renderNode(node, 1))}
               </ul>
             )}
           </li>

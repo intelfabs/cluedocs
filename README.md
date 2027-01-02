@@ -15,7 +15,7 @@ all indexed documents
 
 Every search inside a result set reads the **full extracted content** of the documents matched by its parent search, not just the snippets or pages that matched before. A saved search is one persistent tree: searching from **All documents** adds a new root-level branch, searching inside a selected node adds a child, and existing branches are never replaced. Every search node can be reopened, edited, recomputed with its descendants, or undone.
 
-> **Status: v0.3.0 is the latest published Windows x64 release.** Download the unsigned installer `.exe` and portable `.zip` from [GitHub Releases v0.3.0](https://github.com/intelfabs/cluedocs/releases/tag/v0.3.0). This release includes the scoped workspace updates prepared for v0.2.4 and the first verified search, stage-view, indexing-context, and folder-preview performance work. Release builds are produced on GitHub Actions from the tagged commit.
+> **Status: v0.4.0 is the latest published Windows x64 release.** Download the unsigned installer `.exe` and portable `.zip` from [GitHub Releases v0.4.0](https://github.com/intelfabs/cluedocs/releases/tag/v0.4.0). This release adds the All-libraries search scope, explicit source destinations, startup branding, result cards, and independent search-tree disclosures while preserving the existing search algorithm and single-library behavior. Release builds are produced on GitHub Actions from the tagged commit.
 
 ![ClueDocs after three successive narrowing searches, using synthetic documents](docs/screenshots/04-narrowed-trail.png)
 
@@ -45,26 +45,26 @@ npm run tauri build           # release exe + Windows installer
 Local build outputs:
 
 - `target/release/cluedocs.exe`
-- `target/release/bundle/nsis/ClueDocs_0.3.0_x64-setup.exe`
+- `target/release/bundle/nsis/ClueDocs_0.4.0_x64-setup.exe`
 - `target/release/cluedocs-cli.exe`
 
 The installer is not code-signed yet. Windows SmartScreen may warn when running a locally built installer. Publishing under a trusted certificate is a future distribution task.
 
 ### Release packages
 
-GitHub Releases for v0.3.0 provide two Windows x64 downloads:
+GitHub Releases for v0.4.0 provide two Windows x64 downloads:
 
-- `ClueDocs_0.3.0_x64-setup.exe` — unsigned NSIS installer.
-- `ClueDocs_0.3.0_x64-portable.zip` — extract anywhere and run `ClueDocs.exe`; portable data is kept in `ClueDocsData` beside the executable, with PDFium and licence notices included.
+- `ClueDocs_0.4.0_x64-setup.exe` — unsigned NSIS installer.
+- `ClueDocs_0.4.0_x64-portable.zip` — extract anywhere and run `ClueDocs.exe`; portable data is kept in `ClueDocsData` beside the executable, with PDFium and licence notices included.
 
-Both require Windows 10/11 x64 and the Microsoft Edge WebView2 Runtime. Release notes are kept in [`docs/releases/v0.3.0.md`](docs/releases/v0.3.0.md).
+Both require Windows 10/11 x64 and the Microsoft Edge WebView2 Runtime. Release notes are kept in [`docs/releases/v0.4.0.md`](docs/releases/v0.4.0.md).
 
 Release builds are automated by the **Release Windows** GitHub Actions workflow ([`.github/workflows/release-windows.yml`](.github/workflows/release-windows.yml)). Pushing a `v*` tag runs the frontend and Rust core tests on a clean `windows-latest` runner, builds the Tauri app and NSIS installer, packages the portable ZIP and `SHA256SUMS.txt`, and publishes all three files to the GitHub Release for that tag.
 
 To reproduce the release assets locally after `npm run tauri build`:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-release.ps1 -Version 0.3.0
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-release.ps1 -Version 0.4.0
 ```
 
 For an isolated development run:

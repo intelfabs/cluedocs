@@ -12,6 +12,7 @@ pub mod extract;
 pub mod model;
 pub mod normalize;
 pub mod pathing;
+pub mod scope;
 pub mod search;
 pub mod store;
 

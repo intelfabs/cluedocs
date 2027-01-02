@@ -5,9 +5,82 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="theme-color" content="#f6f2ea" />
     <title>ClueDocs</title>
+    <style>
+      /* Critical first-paint rules for the opening mark. These mirror the
+         boot-screen / boot-card / boot-mark rules in src/styles.css exactly,
+         so the handoff to the bundled stylesheet does not shift or recolour
+         the shell. Keep the two in sync. */
+      :root {
+        color-scheme: light;
+        font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+        font-synthesis: none;
+        text-rendering: optimizeLegibility;
+        --font-display: "Segoe UI Variable Display", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+        --paper: #f2ede3;
+        --surface-strong: #fffdf8;
+        --ink: #1c2722;
+        --muted: #59655e;
+        --line: #d9d0c2;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body,
+      #root {
+        width: 100%;
+        height: 100%;
+        margin: 0;
+      }
+      body {
+        overflow: hidden;
+        background: var(--paper);
+        color: var(--ink);
+        font-size: 14px;
+        line-height: 1.45;
+        -webkit-font-smoothing: antialiased;
+      }
+      .boot-screen {
+        display: grid;
+        place-items: center;
+        width: 100%;
+        height: 100vh;
+        background:
+          radial-gradient(circle at 30% 10%, rgba(255, 253, 248, 0.8), transparent 45%),
+          var(--paper);
+      }
+      .boot-card {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 8px;
+        padding: 34px 42px;
+        border: 1px solid var(--line);
+        border-radius: 16px;
+        background: var(--surface-strong);
+        box-shadow: 0 8px 24px rgba(39, 32, 22, 0.08), 0 2px 5px rgba(39, 32, 22, 0.05);
+        color: var(--muted);
+        text-align: center;
+      }
+      .boot-card strong {
+        color: var(--ink);
+        font-family: var(--font-display);
+        font-size: 22px;
+      }
+      .boot-mark {
+        width: 46px;
+        height: 46px;
+        border-radius: 11px;
+        box-shadow: 0 1px 4px rgba(30, 42, 35, 0.16);
+        flex-shrink: 0;
+      }
+    </style>
   </head>
   <body>
-    <div id="root"></div>
+    <!-- Static opening mark, adopted by hydrateRoot in src/main.tsx. Markup is
+         kept byte-for-byte equivalent to App's booting branch (no whitespace
+         text nodes) so React hydrates in place without a redraw. -->
+    <div id="root"><div class="boot-screen" role="status" aria-live="polite"><div class="boot-card"><img class="boot-mark" src="/src-tauri/icons/128x128.png" alt="" width="46" height="46" decoding="sync" /><strong>ClueDocs</strong><span>Opening your private workspace…</span></div></div></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

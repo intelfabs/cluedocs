@@ -1,0 +1,726 @@
+/* --------------------------------------------------------------------------
+   Result presentation (plan §4 "File identity and cards")
+   Imported directly by ResultsList.tsx. Every rule is scoped under
+   .results-shell with a higher specificity than the legacy result rules in
+   styles.css, so this file owns the card look without editing styles.css.
+   -------------------------------------------------------------------------- */
+
+/* Segmented view control ------------------------------------------------ */
+
+.results-shell .results-toolbar {
+  /* Narrow result panes (e.g. 981px viewport with the inline tree: ~501px
+     result pane) cannot hold the label, hint and By document actions on one
+     line. Let the actions drop to their own line, then wrap internally,
+     instead of overflowing the toolbar. Wide panes stay on a single line. */
+  flex-wrap: wrap;
+  align-items: center;
+  row-gap: 4px;
+  height: auto;
+  min-height: 40px;
+  padding-top: 5px;
+  padding-bottom: 5px;
+  gap: 4px 8px;
+}
+
+.results-shell .results-toolbar-label {
+  flex-shrink: 1;
+  min-width: 0;
+}
+
+.results-shell .results-toolbar-actions {
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  /* Keeps the segmented control at the right edge in both modes, including
+     when the actions occupy their own wrapped line on a narrow result pane. */
+  margin-left: auto;
+  row-gap: 4px;
+  column-gap: 6px;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.results-shell .results-view-segmented {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface-soft);
+}
+
+.results-shell .results-view-segment {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 26px;
+  margin: 0;
+  padding: 3px 10px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink-soft);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color var(--motion-select) ease,
+    color var(--motion-select) ease,
+    border-color var(--motion-select) ease;
+}
+
+.results-shell .results-view-segment:hover {
+  color: var(--ink);
+  background: #f1eadf;
+}
+
+.results-shell .results-view-segment[aria-pressed="true"] {
+  border-color: var(--line-strong);
+  background: var(--surface-strong);
+  color: var(--ink);
+  font-weight: 680;
+  box-shadow: var(--shadow-sm);
+}
+
+.results-shell .results-view-segment:focus-visible {
+  outline: 2px solid rgba(165, 67, 43, 0.55);
+  outline-offset: 1px;
+}
+
+.results-shell .results-view-segment-cue {
+  flex-shrink: 0;
+  color: var(--accent);
+}
+
+/* Virtual rows: trailing gap lives inside the measured row --------------- */
+
+.results-shell .results-scroll {
+  padding-top: 8px;
+}
+
+.results-shell .result-virtual-row {
+  padding-bottom: 10px;
+}
+
+.results-shell .result-virtual-row.is-joined {
+  padding-bottom: 0;
+}
+
+.results-shell .result-virtual-row.is-location-row {
+  padding-left: 14px;
+}
+
+/* Card shell ------------------------------------------------------------ */
+
+.results-shell .excerpt-card,
+.results-shell .doc-group.result-file-card,
+.results-shell .location-card {
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: var(--surface-strong);
+  box-shadow: var(--shadow-sm);
+}
+
+/* Grouped excerpt card -------------------------------------------------- */
+
+.results-shell .excerpt-card {
+  position: relative;
+  margin: 0;
+  padding: 8px 10px 10px;
+  border-left: 3px solid rgba(165, 67, 43, 0.38);
+  background: var(--surface-strong);
+  transition:
+    background-color var(--motion-select) ease,
+    border-color var(--motion-select) ease,
+    box-shadow var(--motion-select) ease;
+}
+
+.results-shell .excerpt-card:hover {
+  border-color: var(--line-strong);
+  border-left-color: var(--accent);
+}
+
+.results-shell .excerpt-card.is-selected {
+  border-color: var(--line-strong);
+  border-left-color: var(--accent);
+  background: var(--accent-pale);
+  box-shadow: 0 2px 10px rgba(165, 67, 43, 0.12);
+}
+
+.results-shell .excerpt-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 22px;
+  margin: 0 0 2px;
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 680;
+  letter-spacing: 0.01em;
+  line-height: 1.35;
+}
+
+.results-shell .result-selected-cue {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  color: var(--accent-strong);
+  font-size: 10.5px;
+  font-weight: 680;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+.results-shell .excerpt-files {
+  margin-top: 4px;
+  border-top: 1px solid #ebe3d5;
+}
+
+.results-shell .excerpt-file-item {
+  min-width: 0;
+}
+
+.results-shell .excerpt-files .excerpt-file-item + .excerpt-file-item {
+  border-top: 1px solid #ebe3d5;
+}
+
+/* File row: 44px minimum clickable row ---------------------------------- */
+
+.results-shell .result-file-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 44px;
+  margin: 0;
+  padding: 5px 6px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color var(--motion-select) ease,
+    box-shadow var(--motion-select) ease;
+}
+
+.results-shell .result-file-row:hover {
+  background: var(--surface-soft);
+}
+
+.results-shell .result-file-row.is-selected {
+  background: var(--accent-soft);
+}
+
+.results-shell .result-file-row:focus-visible {
+  outline: 2px solid rgba(165, 67, 43, 0.55);
+  outline-offset: 1px;
+}
+
+.results-shell .result-row-cue {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+  color: var(--accent-strong);
+  font-size: 10.5px;
+  font-weight: 680;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+/* File identity --------------------------------------------------------- */
+
+.results-shell .result-file-identity {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1 1 auto;
+  min-width: 0;
+  text-align: left;
+}
+
+.results-shell .result-format-tile {
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  width: 38px;
+  height: 38px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: var(--surface-soft);
+  color: var(--ink-soft);
+  font-size: 9.5px;
+  font-weight: 730;
+  letter-spacing: 0.04em;
+  line-height: 1;
+  /* One neutral tile for PDF, DOCX, TXT and MD alike: no per-file colours. */
+}
+
+.results-shell .result-file-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.results-shell .result-file-name {
+  display: inline;
+  min-width: 0;
+  color: var(--ink);
+  font-size: 13.5px;
+  font-weight: 660;
+  letter-spacing: 0;
+  line-height: 1.32;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.results-shell .result-file-subline {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 3px 6px;
+  min-width: 0;
+}
+
+.results-shell .result-file-folder {
+  min-width: 0;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 400;
+  line-height: 1.4;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.results-shell .result-owner-badge {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 1px 7px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--paper-deep);
+  color: var(--ink-soft);
+  font-size: 10.5px;
+  font-weight: 620;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.results-shell .result-version-flag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border: 1px solid var(--highlight-border);
+  border-radius: 999px;
+  background: var(--amber-soft);
+  color: var(--amber);
+  font-size: 10.5px;
+  font-weight: 620;
+  line-height: 1.45;
+}
+
+/* Locator and repeated-occurrence controls ------------------------------- */
+
+.results-shell .result-locator-list {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  padding: 2px 6px 6px 54px;
+}
+
+.results-shell .result-locator-group {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.results-shell .result-locator,
+.results-shell .result-occurrence {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 26px;
+  margin: 0;
+  padding: 2px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface-soft);
+  color: var(--ink-soft);
+  font-size: 11.5px;
+  font-weight: 580;
+  line-height: 1.3;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color var(--motion-select) ease,
+    border-color var(--motion-select) ease,
+    color var(--motion-select) ease;
+}
+
+.results-shell .result-locator:hover,
+.results-shell .result-occurrence:hover {
+  border-color: var(--line-strong);
+  background: var(--surface-strong);
+  color: var(--ink);
+}
+
+.results-shell .result-locator.is-selected,
+.results-shell .result-occurrence.is-focused {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--ink);
+}
+
+.results-shell .result-locator:focus-visible,
+.results-shell .result-occurrence:focus-visible {
+  outline: 2px solid rgba(165, 67, 43, 0.55);
+  outline-offset: 1px;
+}
+
+.results-shell .result-current-mark {
+  flex-shrink: 0;
+  color: var(--accent-strong);
+}
+
+/* Representative passage -------------------------------------------------- */
+
+.results-shell .excerpt-passage {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  margin: 2px 0 0;
+  padding: 8px 8px 8px;
+  border: 0;
+  border-top: 1px solid #ebe3d5;
+  border-radius: 8px;
+  background: transparent;
+  color: #27322c;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--motion-select) ease;
+}
+
+.results-shell .excerpt-heading + .excerpt-passage {
+  margin-top: 0;
+  border-top-color: transparent;
+}
+
+.results-shell .excerpt-passage:hover {
+  background: var(--surface-soft);
+}
+
+.results-shell .excerpt-passage.is-focused {
+  background: #fbf1dc;
+  box-shadow: inset 2px 0 0 var(--highlight-border);
+}
+
+.results-shell .excerpt-passage:focus-visible {
+  outline: 2px solid rgba(165, 67, 43, 0.55);
+  outline-offset: 1px;
+}
+
+.results-shell .excerpt-text {
+  display: block;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.results-shell .excerpt-passage-cue {
+  margin-top: 4px;
+}
+
+.results-shell .excerpt-card mark,
+.results-shell .location-card mark {
+  padding: 0 2px;
+  border-bottom: 1.5px solid var(--highlight-border);
+  border-radius: 2px;
+  background: var(--highlight);
+  color: #1f251f;
+  font-weight: 610;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
+
+/* By document: joined header + inset location card ----------------------- */
+
+.results-shell .doc-group.result-file-card {
+  margin: 0;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: var(--surface-strong);
+  box-shadow: var(--shadow-sm);
+}
+
+.results-shell .doc-group.result-file-card.is-expanded {
+  border-radius: 11px 11px 0 0;
+}
+
+.results-shell .doc-group-header.result-file-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 44px;
+  margin: 0;
+  padding: 5px 10px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--ink);
+  text-align: left;
+}
+
+.results-shell .doc-group.result-file-card.is-expanded .doc-group-header.result-file-row {
+  border-radius: 10px 10px 0 0;
+}
+
+.results-shell .doc-group-header.result-file-row:hover {
+  background: var(--surface-soft);
+}
+
+.results-shell .doc-group-header.result-file-row.is-selected {
+  background: var(--accent-soft);
+}
+
+.results-shell .doc-expand-icon {
+  grid-column: auto;
+  grid-row: auto;
+  align-self: center;
+  flex-shrink: 0;
+}
+
+.results-shell .doc-group-counts {
+  grid-column: auto;
+  grid-row: auto;
+  display: inline-flex;
+  align-items: baseline;
+  justify-content: flex-end;
+  gap: 2px;
+  flex-shrink: 0;
+  padding-left: 6px;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.results-shell .doc-group-counts strong {
+  font-size: 11.5px;
+  font-weight: 660;
+}
+
+.results-shell .doc-group-counts span {
+  font-size: 11.5px;
+}
+
+.results-shell .doc-group.result-file-card .doc-group-peek {
+  padding: 0 10px 8px 58px;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.results-shell .location-card {
+  position: relative;
+  margin: 0;
+  border: 1px solid var(--line);
+  border-top: 0;
+  border-radius: 0;
+  background: var(--surface-strong);
+  box-shadow: none;
+  transition:
+    background-color var(--motion-select) ease,
+    box-shadow var(--motion-select) ease;
+}
+
+.results-shell .location-card.is-last {
+  margin-bottom: 0;
+  border-bottom: 0;
+  border-radius: 0;
+}
+
+.results-shell .location-card.is-last::after {
+  display: none;
+  content: none;
+}
+
+.results-shell .location-card.is-joined-last {
+  border-radius: 0 0 11px 11px;
+  box-shadow: var(--shadow-sm);
+}
+
+.results-shell .location-card.is-selected {
+  border-left-color: var(--accent);
+  background: var(--accent-pale);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.results-shell .location-card.is-selected.is-joined-last {
+  box-shadow:
+    inset 3px 0 0 var(--accent),
+    var(--shadow-sm);
+}
+
+.results-shell .location-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 10px 4px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink-soft);
+  text-align: left;
+  line-height: 1.4;
+}
+
+.results-shell .location-header:hover {
+  background: var(--surface-soft);
+}
+
+.results-shell .location-header:focus-visible,
+.results-shell .snippet-line:focus-visible {
+  outline: 2px solid rgba(165, 67, 43, 0.55);
+  outline-offset: -2px;
+}
+
+.results-shell .location-spine {
+  display: none;
+}
+
+.results-shell .location-title {
+  display: flex;
+  flex-direction: row;
+  align-items: baseline;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.results-shell .location-title strong {
+  flex-shrink: 0;
+  max-width: 70%;
+  color: var(--ink);
+  font-size: 12.5px;
+  font-weight: 660;
+  line-height: 1.4;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.results-shell .location-section {
+  min-width: 0;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.4;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.results-shell .location-count {
+  flex-shrink: 0;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.results-shell .location-card .snippet-list {
+  padding: 0 6px 6px 8px;
+}
+
+.results-shell .location-card .snippet-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  width: 100%;
+  margin: 0;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #27322c;
+  font-size: 13.5px;
+  line-height: 1.6;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--motion-select) ease;
+}
+
+.results-shell .location-card .snippet-line:hover {
+  background: var(--surface-soft);
+}
+
+.results-shell .location-card .snippet-line.is-focused {
+  background: #fbf1dc;
+  box-shadow: inset 2px 0 0 var(--highlight-border);
+}
+
+.results-shell .location-card .snippet-number {
+  flex-shrink: 0;
+  width: 16px;
+  color: var(--muted);
+  font-size: 10.5px;
+  line-height: 21.6px;
+  text-align: right;
+}
+
+.results-shell .location-card .snippet-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 13.5px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.results-shell .snippet-focus-cue {
+  margin-top: 4px;
+}
+
+/* Narrow widths: wrap/move details instead of hiding identifying text ---- */
+
+@media (max-width: 760px) {
+  .results-shell .result-locator-list {
+    padding-left: 8px;
+  }
+
+  .results-shell .doc-group.result-file-card .doc-group-peek {
+    padding-left: 12px;
+  }
+
+  .results-shell .results-toolbar-hint {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .results-shell .excerpt-card,
+  .results-shell .result-file-row,
+  .results-shell .result-locator,
+  .results-shell .result-occurrence,
+  .results-shell .excerpt-passage,
+  .results-shell .location-card,
+  .results-shell .location-card .snippet-line,
+  .results-shell .results-view-segment {
+    transition: none;
+  }
+}

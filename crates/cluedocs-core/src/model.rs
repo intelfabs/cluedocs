@@ -319,7 +319,7 @@ pub struct DocumentSummary {
     pub indexed_at: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FormatCount {
     pub format: Format,
@@ -327,6 +327,34 @@ pub struct FormatCount {
     pub locations: u32,
     pub occurrences: u32,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OwnerKind {
+    Library,
+    AllLibraries,
+}
+
+impl OwnerKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Library => "library",
+            Self::AllLibraries => "all_libraries",
+        }
+    }
+
+    pub fn from_db(value: &str) -> Self {
+        if value == "all_libraries" {
+            Self::AllLibraries
+        } else {
+            Self::Library
+        }
+    }
+}
+
+/// Display label for an All-libraries investigation. The ID, never the label,
+/// is the identity.
+pub const ALL_LIBRARIES_LABEL: &str = "All libraries";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -356,8 +384,9 @@ pub struct StageRecord {
 #[serde(rename_all = "camelCase")]
 pub struct InvestigationSummary {
     pub id: String,
-    pub library_id: String,
+    pub library_id: Option<String>,
     pub library_name: String,
+    pub owner_kind: OwnerKind,
     pub name: String,
     pub search_count: u32,
     pub created_at: String,
@@ -368,8 +397,9 @@ pub struct InvestigationSummary {
 #[serde(rename_all = "camelCase")]
 pub struct InvestigationDetail {
     pub id: String,
-    pub library_id: String,
+    pub library_id: Option<String>,
     pub library_name: String,
+    pub owner_kind: OwnerKind,
     pub name: String,
     pub stages: Vec<StageRecord>,
     pub active_stage_id: Option<String>,
@@ -391,7 +421,10 @@ pub enum SearchTarget {
 #[serde(rename_all = "camelCase")]
 pub struct SearchRequest {
     pub investigation_id: Option<String>,
-    pub library_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_kind: Option<OwnerKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library_id: Option<String>,
     pub query: String,
     pub mode: SearchMode,
     pub match_case: bool,
@@ -431,6 +464,13 @@ pub struct LocationHitGroup {
 #[serde(rename_all = "camelCase")]
 pub struct DocumentHitGroup {
     pub document: DocumentSummary,
+    /// Combined results only: every owning library ID, sorted and distinct.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_library_ids: Option<Vec<String>>,
+    /// Combined results only: true when indexed owners disagree on the
+    /// indexed version tuple. Absent for single-library results.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_mismatch: Option<bool>,
     pub occurrence_count: u32,
     pub location_count: u32,
     pub locations: Vec<LocationHitGroup>,
@@ -537,6 +577,32 @@ pub struct PreviewSourcesResponse {
     pub total_supported: u32,
     pub total_unsupported: u32,
     pub valid_count: u32,
+    /// Distinct valid sources that `add_sources` would actually register for
+    /// the previewed destination: not already a source there and not a
+    /// duplicate resolved source within this selection.
+    #[serde(default)]
+    pub addable_count: u32,
+    /// Distinct documents (by resolved `path_key`) that the addable sources
+    /// would newly insert, excluding documents already known in the
+    /// destination and counting folder/file aliases once.
+    #[serde(default)]
+    pub new_document_count: u32,
+    /// Distinct documents discovered by the preview that are already known
+    /// in the destination library, by `path_key`.
+    #[serde(default)]
+    pub existing_document_count: u32,
+    /// Distinct existing documents in other libraries whose `path_key`
+    /// matches a document that the addable sources would add.
+    #[serde(default)]
+    pub overlap_document_count: u32,
+    /// Known overlaps behind `overlap_document_count`, one entry per
+    /// `library_id` + `document_id`.
+    #[serde(default)]
+    pub overlaps: Vec<PreviewOverlap>,
+    /// Every previewed input that will not register a source, with its
+    /// reason (invalid path, already registered, or duplicate in selection).
+    #[serde(default)]
+    pub skipped: Vec<PathSkip>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -544,6 +610,23 @@ pub struct PreviewSourcesResponse {
 pub struct PathSkip {
     pub input: String,
     pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewOverlap {
+    /// The previewed input whose addable source would add the matching file.
+    pub input: String,
+    /// The resolved source path of that addable source.
+    pub resolved_path: String,
+    /// Display name of the existing document in the other library.
+    pub display_name: String,
+    /// Library that already owns the matching document.
+    pub library_id: String,
+    /// Document row already present in that library.
+    pub document_id: String,
+    /// Current status of that existing document row.
+    pub status: DocumentStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -582,6 +665,46 @@ pub struct IndexStatus {
     pub last_progress: Option<IndexProgress>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ActiveScope {
+    Empty,
+    Library { library_id: String },
+    AllLibraries,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CombinedOwnerStatus {
+    pub library_id: String,
+    pub document_id: String,
+    pub status: DocumentStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CombinedDocumentStatus {
+    pub representative_document_id: String,
+    pub display_name: String,
+    pub relative_path: String,
+    pub status: DocumentStatus,
+    pub version_mismatch: bool,
+    pub owners: Vec<CombinedOwnerStatus>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CombinedOverview {
+    pub member_library_ids: Vec<String>,
+    pub library_count: u32,
+    pub searchable_documents: u32,
+    pub source_registrations: u32,
+    pub distinct_source_paths: u32,
+    pub path_fallback_documents: u32,
+    pub coverage: CoverageSummary,
+    pub mixed_statuses: Vec<CombinedDocumentStatus>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Bootstrap {
@@ -591,6 +714,11 @@ pub struct Bootstrap {
     pub pdfium_message: String,
     pub libraries: Vec<LibrarySummary>,
     pub investigations: Vec<InvestigationSummary>,
+    pub active_scope: ActiveScope,
+    /// Combined home overview, supplied only while the active scope is
+    /// All libraries. Omitted for library and empty scopes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub combined_overview: Option<CombinedOverview>,
     pub active_library: Option<LibraryDetail>,
     pub active_investigation: Option<InvestigationDetail>,
     pub index_status: IndexStatus,
@@ -605,6 +733,10 @@ pub struct CopiedFile {
     pub bytes: u64,
     pub sha256: String,
     pub verified: bool,
+    /// Combined scope only: every owning library ID of the copied
+    /// representative, sorted and distinct. Omitted for single-library copies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_library_ids: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -613,6 +745,10 @@ pub struct CopyIssue {
     pub document_id: Option<String>,
     pub name: String,
     pub reason: String,
+    /// Combined scope only: every owning library ID of the affected
+    /// representative, sorted and distinct. Omitted for single-library copies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_library_ids: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

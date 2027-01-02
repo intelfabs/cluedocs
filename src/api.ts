@@ -5,6 +5,7 @@ import type {
   AddSourcesResponse,
   BlockPreview,
   Bootstrap,
+  CombinedOverview,
   CopyReport,
   DeleteInvestigationResponse,
   DeleteStageResponse,
@@ -28,8 +29,18 @@ export function isTauriRuntime(): boolean {
 
 export const api = {
   bootstrap: () => invoke<Bootstrap>("bootstrap"),
-  previewSources: (paths: string[], includeSubfolders: boolean) =>
-    invoke<PreviewSourcesResponse>("preview_sources", { paths, includeSubfolders }),
+  // destinationLibraryId: null previews a new-library destination; an existing
+  // library id previews against that exact library (missing id => NotFound).
+  previewSources: (
+    paths: string[],
+    includeSubfolders: boolean,
+    destinationLibraryId: string | null = null,
+  ) =>
+    invoke<PreviewSourcesResponse>("preview_sources", {
+      paths,
+      includeSubfolders,
+      destinationLibraryId,
+    }),
   addSources: (args: {
     libraryId: string | null;
     libraryName: string | null;
@@ -41,6 +52,10 @@ export const api = {
   deleteLibrary: (libraryId: string) => invoke<void>("delete_library", { libraryId }),
   activateLibrary: (libraryId: string) =>
     invoke<LibraryDetail>("activate_library", { libraryId }),
+  /** Select the All-libraries home scope (requires at least two real libraries). */
+  activateAllLibraries: () => invoke<CombinedOverview>("activate_all_libraries"),
+  /** Read the combined overview for the current member libraries (pure read). */
+  getCombinedOverview: () => invoke<CombinedOverview>("get_combined_overview"),
   removeSource: (sourceId: string) => invoke<LibraryDetail>("remove_source", { sourceId }),
   relinkSource: (sourceId: string, rawPath: string, includeSubfolders: boolean | null) =>
     invoke<LibraryDetail>("relink_source", { sourceId, rawPath, includeSubfolders }),

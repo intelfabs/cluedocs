@@ -9,12 +9,26 @@ interface ModalProps {
   children: ReactNode;
   width?: "sm" | "md" | "lg";
   footer?: ReactNode;
+  /**
+   * When true, backdrop, Escape and the close button do not dismiss the
+   * dialog. Used while a commit is already in flight so its result can be
+   * reported instead of being lost with an unmounted card.
+   */
+  dismissLocked?: boolean;
 }
 
 const FOCUSABLE =
   'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
-export function Modal({ title, eyebrow, onClose, children, width = "md", footer }: ModalProps) {
+export function Modal({
+  title,
+  eyebrow,
+  onClose,
+  children,
+  width = "md",
+  footer,
+  dismissLocked = false,
+}: ModalProps) {
   const panelRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
@@ -35,7 +49,7 @@ export function Modal({ title, eyebrow, onClose, children, width = "md", footer 
     <div
       className="modal-backdrop"
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onClose();
+        if (event.target === event.currentTarget && !dismissLocked) onClose();
       }}
     >
       <div
@@ -48,7 +62,7 @@ export function Modal({ title, eyebrow, onClose, children, width = "md", footer 
         onKeyDown={(event) => {
           if (event.key === "Escape") {
             event.stopPropagation();
-            onClose();
+            if (!dismissLocked) onClose();
             return;
           }
           if (event.key === "Tab") {
@@ -78,7 +92,12 @@ export function Modal({ title, eyebrow, onClose, children, width = "md", footer 
             {eyebrow && <div className="eyebrow">{eyebrow}</div>}
             <h2 id="modal-title">{title}</h2>
           </div>
-          <button className="icon-button" aria-label="Close dialog" onClick={onClose}>
+          <button
+            className="icon-button"
+            aria-label="Close dialog"
+            onClick={onClose}
+            disabled={dismissLocked}
+          >
             <X size={18} />
           </button>
         </header>

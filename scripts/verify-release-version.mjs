@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Verify that a release tag matches every ClueDocs-owned version declaration.
- * Usage: node scripts/verify-release-version.mjs v0.3.0
+ * Usage: node scripts/verify-release-version.mjs v0.4.0
  */
 import fs from "node:fs";
 

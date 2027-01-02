@@ -1,0 +1,341 @@
+/*
+ * Search-tree layout, disclosure and narrow-width readability.
+ * Imported directly by SearchTree.tsx so it travels with the component.
+ * Rules are scoped under .search-tree to override the legacy tree block
+ * regardless of stylesheet bundling order.
+ */
+
+nav.search-tree {
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+/* Secondary view controls: pure view actions, never search/edit actions. */
+.search-tree .tree-view-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  padding: 2px 10px 6px 8px;
+}
+
+.search-tree .tree-view-button {
+  display: inline-flex;
+  align-items: center;
+  min-height: 26px;
+  padding: 3px 8px;
+  border: 1px solid rgba(203, 192, 175, 0.8);
+  border-radius: 6px;
+  background: rgba(255, 253, 248, 0.55);
+  color: var(--ink-soft);
+  font-family: inherit;
+  font-size: 10.8px;
+  font-weight: 640;
+  line-height: 1.2;
+  cursor: pointer;
+  transition:
+    background var(--motion-select) ease,
+    border-color var(--motion-select) ease,
+    color var(--motion-select) ease;
+}
+
+.search-tree .tree-view-button:hover {
+  background: var(--surface-strong);
+  border-color: #c9b8a4;
+  color: var(--ink);
+}
+
+/* Native disclosure buttons live beside selection buttons, never inside them. */
+.search-tree .tree-disclosure {
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  align-self: flex-start;
+  width: 22px;
+  min-width: 22px;
+  height: 27px;
+  margin: 1px 0 0;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition:
+    background var(--motion-select) ease,
+    color var(--motion-select) ease;
+}
+
+.search-tree .tree-disclosure:hover {
+  background: rgba(255, 253, 248, 0.7);
+  color: var(--ink);
+}
+
+.search-tree .tree-disclosure-icon {
+  display: grid;
+  place-items: center;
+  line-height: 0;
+}
+
+.search-tree .tree-disclosure-spacer {
+  display: block;
+  flex: 0 0 22px;
+  width: 22px;
+  min-width: 22px;
+  height: 1px;
+}
+
+.search-tree .tree-root-button,
+.search-tree .tree-step-button,
+.search-tree .tree-branch-button {
+  flex: 1 1 auto;
+  width: auto;
+  min-width: 0;
+}
+
+.search-tree .tree-root > .tree-row {
+  align-items: center;
+  margin-left: 0;
+}
+
+/* Indentation is capped around four real levels without flattening the lists. */
+.search-tree .tree-steps,
+.search-tree .tree-roots,
+.search-tree .tree-children {
+  margin: 0;
+  padding: 0;
+  border-left: 0;
+}
+
+.search-tree .tree-step > .tree-row {
+  margin-left: var(--tree-indent, 0px);
+}
+
+.search-tree .tree-step > .tree-row::before {
+  content: "";
+  position: absolute;
+  top: 15px;
+  left: -10px;
+  width: 10px;
+  height: 2px;
+  background: #d7cabb;
+}
+
+.search-tree .tree-step.is-on-path > .tree-row::before {
+  background: var(--accent);
+}
+
+/* Deeper levels stop adding padding and get a subtle continuation rail. */
+.search-tree .tree-step.is-deep > .tree-row::before {
+  left: -6px;
+  width: 6px;
+}
+
+.search-tree .tree-step.is-deep > .tree-row::after {
+  content: "";
+  position: absolute;
+  top: -3px;
+  bottom: -3px;
+  left: -8px;
+  width: 2px;
+  border-radius: 2px;
+  background: linear-gradient(180deg, rgba(165, 67, 43, 0.1), rgba(165, 67, 43, 0.26));
+}
+
+.search-tree .tree-step-button {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 6px;
+  padding: 5px 5px 5px 4px;
+}
+
+.search-tree .tree-step-button .tree-node-dot {
+  margin-top: 5px;
+}
+
+.search-tree .tree-step-copy {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+/* Two readable query lines at narrow widths; never a one-letter ellipsis. */
+.search-tree .tree-query {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  white-space: normal;
+  text-overflow: clip;
+  font-size: 12.2px;
+  font-weight: 640;
+  line-height: 1.32;
+}
+
+.search-tree .tree-step-meta {
+  overflow: visible;
+  color: var(--faint);
+  font-size: 10px;
+  line-height: 1.3;
+  text-overflow: clip;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.search-tree .tree-step-count {
+  align-self: start;
+  justify-self: end;
+  margin-top: 2px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+/* Document disclosure: own control, own left edge, independent of branches. */
+.search-tree .tree-step-docs {
+  position: relative;
+  margin: 2px 0 4px calc(var(--tree-indent, 0px) + 8px);
+  padding-left: 8px;
+  border-left: 2px solid rgba(165, 67, 43, 0.28);
+}
+
+.search-tree .tree-step-docs > .tree-note {
+  margin: 4px 0 6px 2px;
+}
+
+.search-tree .tree-step-docs .tree-row {
+  margin-left: 0;
+}
+
+.search-tree .tree-docs,
+.search-tree .tree-docs-batch {
+  margin: 0;
+  padding: 0;
+}
+
+.search-tree .tree-doc-disclosure {
+  align-items: center;
+  gap: 5px;
+  padding: 3px 5px 3px 2px;
+  color: var(--ink-soft);
+  font-size: 11.2px;
+  font-weight: 640;
+}
+
+.search-tree .tree-branch-chevron {
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  color: var(--accent-strong);
+}
+
+.search-tree .tree-branch-label {
+  min-width: 0;
+  overflow: visible;
+  white-space: normal;
+  text-overflow: clip;
+  overflow-wrap: anywhere;
+  line-height: 1.3;
+}
+
+.search-tree .tree-doc-button {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 6px;
+  padding: 4px 5px 4px 3px;
+  border-radius: 6px;
+}
+
+.search-tree .tree-doc-button .tree-doc-format {
+  align-self: start;
+  margin-top: 1px;
+}
+
+.search-tree .tree-doc-button .tree-doc-count {
+  align-self: start;
+  justify-self: end;
+  margin-top: 1px;
+}
+
+.search-tree .tree-doc-text {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+/* The full meaningful filename and extension always stay in the row. */
+.search-tree .tree-doc-name {
+  display: block;
+  overflow: visible;
+  color: var(--ink-soft);
+  font-size: 11.6px;
+  font-weight: 620;
+  line-height: 1.3;
+  text-overflow: clip;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.search-tree .tree-doc-path {
+  overflow: hidden;
+  color: var(--faint);
+  font-size: 9.8px;
+  line-height: 1.3;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.search-tree .tree-step-docs .tree-doc > .tree-row::before,
+.search-tree .tree-step-docs .tree-doc-branch > .tree-row::before {
+  content: "";
+  position: absolute;
+  top: 15px;
+  left: -8px;
+  width: 8px;
+  height: 2px;
+  background: rgba(165, 67, 43, 0.28);
+}
+
+.search-tree .tree-batch-note-row {
+  padding: 3px 4px 3px 0;
+}
+
+.search-tree .tree-batch-controls {
+  padding: 4px 4px 6px 0;
+}
+
+.search-tree .tree-show-more {
+  min-height: 24px;
+  padding: 3px 7px;
+  border-radius: 5px;
+}
+
+.search-tree .tree-button:focus-visible,
+.search-tree .tree-disclosure:focus-visible,
+.search-tree .tree-show-more:focus-visible,
+.search-tree .tree-view-button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .search-tree,
+  .search-tree *,
+  .search-tree *::before,
+  .search-tree *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+}

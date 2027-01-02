@@ -20,9 +20,9 @@ import type { SearchMode } from "../types";
 import { MODE_LABEL, plural } from "../utils";
 
 export type SearchComposerScope =
-  | { kind: "global"; searchable: number }
-  | { kind: "documents"; count: number; query: string; searchable: number }
-  | { kind: "editing"; count: number };
+  | { kind: "global"; searchable: number; ownerLabel?: string }
+  | { kind: "documents"; count: number; query: string; searchable: number; ownerLabel?: string }
+  | { kind: "editing"; count: number; ownerLabel?: string };
 
 interface SearchComposerProps {
   query: string;
@@ -33,6 +33,8 @@ interface SearchComposerProps {
   onMatchCaseChange: (value: boolean) => void;
   onSubmit: () => void;
   onGlobalSubmit?: () => void;
+  /** Overrides the popover's global action label (for example "Search All libraries"). */
+  globalActionLabel?: string;
   primaryLabel: string;
   scope: SearchComposerScope;
   onCancelEdit?: () => void;
@@ -58,6 +60,7 @@ export function SearchComposer({
   onMatchCaseChange,
   onSubmit,
   onGlobalSubmit,
+  globalActionLabel,
   primaryLabel,
   scope,
   onCancelEdit,
@@ -101,10 +104,10 @@ export function SearchComposer({
 
   const scopeKey =
     scope.kind === "documents"
-      ? `documents:${scope.count}:${scope.query}`
+      ? `documents:${scope.count}:${scope.query}:${scope.ownerLabel ?? ""}`
       : scope.kind === "editing"
-        ? `editing:${scope.count}`
-        : `global:${scope.searchable}`;
+        ? `editing:${scope.count}:${scope.ownerLabel ?? ""}`
+        : `global:${scope.searchable}:${scope.ownerLabel ?? ""}`;
 
   useEffect(() => {
     if (disabled) setOpenMenu(null);
@@ -246,9 +249,13 @@ export function SearchComposer({
 
   const staticScopeLabel =
     scope.kind === "editing"
-      ? `Same scope · ${plural(scope.count, "document")}`
+      ? `Same scope · ${plural(scope.count, "document")}${
+          scope.ownerLabel ? ` · ${scope.ownerLabel}` : ""
+        }`
       : scope.kind === "global"
-        ? `All ${plural(scope.searchable, "document")}`
+        ? `All ${plural(scope.searchable, "document")}${
+            scope.ownerLabel ? ` · ${scope.ownerLabel}` : ""
+          }`
         : "";
   const insideLabel =
     scope.kind === "documents"
@@ -480,10 +487,11 @@ export function SearchComposer({
                 </span>
                 <span className="composer-option-copy">
                   <strong className="composer-option-title">
-                    Search entire library
+                    {globalActionLabel ?? "Search entire library"}
                   </strong>
                   <small className="composer-option-desc">
                     All {plural(scope.searchable, "searchable document")}
+                    {scope.ownerLabel ? ` in ${scope.ownerLabel}` : ""}
                   </small>
                 </span>
               </button>

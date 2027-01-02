@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex};
 use cluedocs_core::engine::IndexRunSummary;
 use cluedocs_core::{
     AddSourcesResponse, BlockPreview, Bootstrap, CopyReport, DeleteInvestigationResponse,
-    DeleteStageResponse, DocumentSummary, Engine, ExportKind, ExportReport, IndexProgress,
-    IndexStatus, InvestigationDetail, LibraryDetail, LibrarySummary, PreviewSourcesResponse,
-    SearchRequest, SearchRunResponse, UndoResponse,
+    CombinedOverview, DeleteStageResponse, DocumentSummary, Engine, ExportKind, ExportReport,
+    IndexProgress, IndexStatus, InvestigationDetail, LibraryDetail, LibrarySummary,
+    PreviewSourcesResponse, SearchRequest, SearchRunResponse, UndoResponse,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
@@ -43,6 +43,17 @@ struct OpenOutcome {
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+fn clear_job_slot(job_slot: &Arc<Mutex<Option<IndexJob>>>, running: &Arc<AtomicBool>) {
+    let mut guard = lock_unpoisoned(job_slot);
+    if guard
+        .as_ref()
+        .map(|job| Arc::ptr_eq(&job.running, running))
+        .unwrap_or(false)
+    {
+        *guard = None;
+    }
 }
 
 fn current_index_status(state: &AppState) -> IndexStatus {
@@ -160,9 +171,17 @@ async fn preview_sources(
     state: State<'_, AppState>,
     paths: Vec<String>,
     include_subfolders: bool,
+    destination_library_id: Option<String>,
 ) -> Result<PreviewSourcesResponse, String> {
     let engine = state.engine.clone();
-    run_blocking(move || Ok(engine.preview_sources(&paths, include_subfolders))).await
+    run_blocking(move || {
+        engine.preview_sources_for_destination(
+            &paths,
+            include_subfolders,
+            destination_library_id.as_deref(),
+        )
+    })
+    .await
 }
 
 #[tauri::command]
@@ -210,6 +229,22 @@ async fn activate_library(
     run_blocking(move || engine.activate_library(&library_id)).await
 }
 
+/// Select the All-libraries home scope (requires at least two real libraries)
+/// and return a fresh combined overview.
+#[tauri::command]
+async fn activate_all_libraries(state: State<'_, AppState>) -> Result<CombinedOverview, String> {
+    let engine = state.engine.clone();
+    run_blocking(move || engine.activate_all_libraries()).await
+}
+
+/// Read the combined overview for the current real member libraries. It is a
+/// pure read: it never changes the active scope or saved searches.
+#[tauri::command]
+async fn get_combined_overview(state: State<'_, AppState>) -> Result<CombinedOverview, String> {
+    let engine = state.engine.clone();
+    run_blocking(move || engine.get_combined_overview()).await
+}
+
 #[tauri::command]
 async fn remove_source(
     state: State<'_, AppState>,
@@ -239,6 +274,13 @@ async fn list_non_searchable(
     run_blocking(move || engine.list_non_searchable(&library_id)).await
 }
 
+/// Starts the single native indexing job slot. While a job's `running` flag is
+/// set, every further `start_index` call is rejected regardless of library, so
+/// at most one member can be indexing at a time. An All-libraries refresh is
+/// scheduled by the frontend as a sequential queue of per-member `start_index`
+/// calls after each `index-finished`; the backend deliberately keeps no
+/// combined job state in SQLite. Search stays gated on the frontend as before
+/// (there is no server-side search lock to extend).
 #[tauri::command]
 fn start_index(
     app: AppHandle,
@@ -279,14 +321,7 @@ fn start_index(
                     *lock_unpoisoned(&last_slot) = Some(progress.clone());
                     if terminal {
                         running.store(false, Ordering::SeqCst);
-                        let mut guard = lock_unpoisoned(&job_slot);
-                        if guard
-                            .as_ref()
-                            .map(|job| job.library_id == progress.library_id)
-                            .unwrap_or(false)
-                        {
-                            *guard = None;
-                        }
+                        clear_job_slot(&job_slot, &running);
                     }
                     let _ = app.emit("index-progress", &progress);
                 };
@@ -300,14 +335,7 @@ fn start_index(
                     let progress = error_progress(&thread_library, error.to_string());
                     *lock_unpoisoned(&last_slot) = Some(progress.clone());
                     running.store(false, Ordering::SeqCst);
-                    let mut guard = lock_unpoisoned(&job_slot);
-                    if guard
-                        .as_ref()
-                        .map(|job| job.library_id == thread_library)
-                        .unwrap_or(false)
-                    {
-                        *guard = None;
-                    }
+                    clear_job_slot(&job_slot, &running);
                     let _ = app.emit("index-progress", &progress);
                 }
                 let _ = app.emit("index-finished", &thread_library);
@@ -600,6 +628,8 @@ pub fn run() {
             rename_library,
             delete_library,
             activate_library,
+            activate_all_libraries,
+            get_combined_overview,
             remove_source,
             relink_source,
             list_non_searchable,
@@ -626,4 +656,44 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running ClueDocs");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job(library_id: &str, running: Arc<AtomicBool>) -> IndexJob {
+        IndexJob {
+            library_id: library_id.to_string(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            pause: Arc::new(AtomicBool::new(false)),
+            running,
+        }
+    }
+
+    #[test]
+    fn old_worker_does_not_clear_new_same_library_slot() {
+        let old_running = Arc::new(AtomicBool::new(false));
+        let new_running = Arc::new(AtomicBool::new(true));
+        let slot = Arc::new(Mutex::new(Some(job("lib-1", new_running.clone()))));
+
+        clear_job_slot(&slot, &old_running);
+
+        let guard = lock_unpoisoned(&slot);
+        assert!(guard.is_some(), "the old worker cleared the new job slot");
+        assert!(Arc::ptr_eq(
+            &guard.as_ref().unwrap().running,
+            &new_running
+        ));
+    }
+
+    #[test]
+    fn matching_worker_clears_its_own_slot() {
+        let running = Arc::new(AtomicBool::new(false));
+        let slot = Arc::new(Mutex::new(Some(job("lib-1", running.clone()))));
+
+        clear_job_slot(&slot, &running);
+
+        assert!(lock_unpoisoned(&slot).is_none());
+    }
 }

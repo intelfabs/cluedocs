@@ -1,9 +1,23 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use chrono::Local;
+use rusqlite::Connection;
 
 use crate::error::{ClueDocsError, Result};
 use crate::model::*;
+
+/// Owner metadata for a combined (All libraries) export. `ExportInput.combined`
+/// is `None` for a single-library export, which keeps every single-library
+/// output (HTML, CSV headers, row order and fields) byte-for-byte unchanged.
+#[derive(Debug, Clone, Default)]
+pub struct CombinedExportScope {
+    /// Searchable documents counted once per identity at the accepted snapshot.
+    pub searchable: u32,
+    /// Current library ID -> display label, resolved inside the same snapshot
+    /// transaction as the stage results. Duplicate names are disambiguated.
+    pub owner_labels: BTreeMap<String, String>,
+}
 
 pub struct ExportInput<'a> {
     pub kind: ExportKind,
@@ -12,11 +26,112 @@ pub struct ExportInput<'a> {
     pub investigation: &'a InvestigationDetail,
     pub stages: &'a [StageRowExport],
     pub results: &'a [StageResult],
+    /// `Some` only for an All-libraries export. Single-library callers pass
+    /// `None` and keep the legacy output shape.
+    pub combined: Option<&'a CombinedExportScope>,
 }
 
 // Re-export the storage-side stage row under a descriptive alias so the
 // export layer does not depend on SQLite details.
 pub use crate::store::StageRow as StageRowExport;
+
+/// Resolve current owner labels for the member libraries. Two members with the
+/// same name receive a stable short-ID suffix, e.g. `Research (a1b2c3d4)`.
+pub fn load_owner_labels(
+    conn: &Connection,
+    member_ids: &[String],
+) -> Result<BTreeMap<String, String>> {
+    let mut statement = conn.prepare("SELECT id, name FROM libraries ORDER BY id")?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut members: Vec<(String, String)> = Vec::new();
+    for row in rows {
+        let (id, name) = row?;
+        if member_ids.iter().any(|member| member == &id) {
+            members.push((id, name));
+        }
+    }
+    Ok(disambiguated_owner_labels(&members))
+}
+
+/// Build ID -> label for the given `(library_id, name)` members. Names that
+/// occur more than once get ` (shortid)` appended, where shortid is the
+/// shortest stable prefix (at least 8 characters) that separates the members
+/// sharing that name.
+pub fn disambiguated_owner_labels(members: &[(String, String)]) -> BTreeMap<String, String> {
+    let mut labels = BTreeMap::new();
+    let mut name_counts: HashMap<&str, usize> = HashMap::new();
+    for (_, name) in members {
+        *name_counts.entry(name.as_str()).or_insert(0) += 1;
+    }
+    for (index, (id, name)) in members.iter().enumerate() {
+        if name_counts.get(name.as_str()).copied().unwrap_or(0) < 2 {
+            labels.insert(id.clone(), name.clone());
+            continue;
+        }
+        let mut peers: Vec<&str> = Vec::new();
+        for (other_index, (other_id, other_name)) in members.iter().enumerate() {
+            if other_index == index {
+                continue;
+            }
+            if other_name == name && other_id != id {
+                peers.push(other_id.as_str());
+            }
+        }
+        labels.insert(
+            id.clone(),
+            format!("{name} ({})", short_owner_id(id, &peers)),
+        );
+    }
+    labels
+}
+
+/// Shortest stable ID prefix (at least 8 characters) that no peer shares.
+fn short_owner_id(id: &str, peers: &[&str]) -> String {
+    let chars: Vec<char> = id.chars().collect();
+    let minimum = chars.len().min(8);
+    for length in minimum..=chars.len() {
+        let candidate: String = chars[..length].iter().collect();
+        let unique = peers.iter().all(|peer| {
+            let peer_chars: Vec<char> = peer.chars().collect();
+            let peer_length = peer_chars.len().min(length);
+            let peer_prefix: String = peer_chars[..peer_length].iter().collect();
+            peer_prefix != candidate
+        });
+        if unique {
+            return candidate;
+        }
+    }
+    id.to_string()
+}
+
+/// Labels for the given owner IDs in their stored (sorted) order, skipping
+/// duplicates. Unknown IDs fall back to the raw ID so no owner is dropped.
+pub fn owner_labels_for(
+    owner_ids: &[String],
+    labels: &BTreeMap<String, String>,
+) -> Vec<String> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut out = Vec::with_capacity(owner_ids.len());
+    for id in owner_ids {
+        if !seen.insert(id.as_str()) {
+            continue;
+        }
+        out.push(labels.get(id).cloned().unwrap_or_else(|| id.clone()));
+    }
+    out
+}
+
+/// Owner IDs for a hit group: combined groups carry every owner; single
+/// groups (or an unexpected absent list) fall back to the representative's
+/// owning library without inventing additional owners.
+fn owner_ids_for_group(group: &DocumentHitGroup) -> Vec<String> {
+    match &group.owner_library_ids {
+        Some(ids) if !ids.is_empty() => ids.clone(),
+        _ => vec![group.document.library_id.clone()],
+    }
+}
 
 fn locator_index(locator: &Locator) -> String {
     match locator {
@@ -78,8 +193,9 @@ fn csv_bytes(
 fn export_occurrences_csv(
     investigation: &InvestigationDetail,
     result: &StageResult,
+    combined: Option<&CombinedExportScope>,
 ) -> Result<(Vec<u8>, u64)> {
-    let header = [
+    let mut header: Vec<&str> = vec![
         "investigation_id",
         "investigation_name",
         "stage_id",
@@ -108,6 +224,12 @@ fn export_occurrences_csv(
         "matched_start_in_block",
         "matched_end_in_block",
     ];
+    // Combined reports only: owner metadata is appended after every existing
+    // column so the single-library header and row order stay unchanged.
+    if combined.is_some() {
+        header.push("owner_library_ids");
+        header.push("owner_libraries");
+    }
     let stage_position = investigation
         .stages
         .iter()
@@ -120,6 +242,7 @@ fn export_occurrences_csv(
             writer.write_record(header)?;
             for group in &result.groups {
                 let doc = &group.document;
+                let owner_ids = owner_ids_for_group(group);
                 for location in &group.locations {
                     let locator_json = serde_json::to_string(&location.locator).unwrap_or_default();
                     for occurrence in &location.occurrences {
@@ -130,39 +253,50 @@ fn export_occurrences_csv(
                             occurrence.matched_text,
                             occurrence.context_after
                         );
-                        writer.write_record([
-                            investigation.id.as_str(),
-                            investigation.name.as_str(),
-                            result.stage_id.as_str(),
-                            stage_position.as_str(),
-                            result.query.as_str(),
-                            mode_name(result.mode),
-                            if result.match_case { "true" } else { "false" },
+                        let mut record: Vec<String> = vec![
+                            investigation.id.clone(),
+                            investigation.name.clone(),
+                            result.stage_id.clone(),
+                            stage_position.clone(),
+                            result.query.clone(),
+                            mode_name(result.mode).to_string(),
+                            if result.match_case { "true" } else { "false" }.to_string(),
                             if result.scope_kind == ScopeKind::Library {
                                 "library"
                             } else {
                                 "documents"
-                            },
-                            &result.scope_document_count.to_string(),
-                            doc.id.as_str(),
-                            doc.relative_path.as_str(),
-                            doc.format.map(Format::as_str).unwrap_or(""),
-                            doc.display_name.as_str(),
-                            &doc.size_bytes.to_string(),
-                            doc.modified_iso.as_deref().unwrap_or(""),
-                            &locator_type(&location.locator),
-                            location.locator_label.as_str(),
-                            &locator_index(&location.locator),
-                            locator_json.as_str(),
-                            &occurrence.index_at_location.to_string(),
-                            &occurrence.index_in_document.to_string(),
-                            occurrence.matched_text.as_str(),
-                            occurrence.context_before.as_str(),
-                            occurrence.context_after.as_str(),
-                            context.as_str(),
-                            &occurrence.raw_start.to_string(),
-                            &occurrence.raw_end.to_string(),
-                        ])?;
+                            }
+                            .to_string(),
+                            result.scope_document_count.to_string(),
+                            doc.id.clone(),
+                            doc.relative_path.clone(),
+                            doc.format.map(Format::as_str).unwrap_or("").to_string(),
+                            doc.display_name.clone(),
+                            doc.size_bytes.to_string(),
+                            doc.modified_iso.clone().unwrap_or_default(),
+                            locator_type(&location.locator),
+                            location.locator_label.clone(),
+                            locator_index(&location.locator),
+                            locator_json.clone(),
+                            occurrence.index_at_location.to_string(),
+                            occurrence.index_in_document.to_string(),
+                            occurrence.matched_text.clone(),
+                            occurrence.context_before.clone(),
+                            occurrence.context_after.clone(),
+                            context,
+                            occurrence.raw_start.to_string(),
+                            occurrence.raw_end.to_string(),
+                        ];
+                        if let Some(scope) = combined {
+                            // The representative's actual document ID, path,
+                            // locator and occurrences above stay authoritative;
+                            // the appended columns only describe its owners.
+                            record.push(owner_ids.join(";"));
+                            record.push(
+                                owner_labels_for(&owner_ids, &scope.owner_labels).join(";"),
+                            );
+                        }
+                        writer.write_record(&record)?;
                     }
                 }
             }
@@ -175,6 +309,7 @@ fn export_occurrences_csv(
 fn export_shortlist_csv(
     stages: &[crate::store::StageRow],
     results: &[StageResult],
+    combined: Option<&CombinedExportScope>,
 ) -> Result<(Vec<u8>, u64)> {
     let final_stage = stages.last().ok_or(ClueDocsError::NotFound)?;
     let final_result = results.last().ok_or(ClueDocsError::NotFound)?;
@@ -204,6 +339,11 @@ fn export_shortlist_csv(
         header.push(format!("stage_{column}_locator_type"));
         header.push(format!("stage_{column}_locators"));
     }
+    // Combined reports only: owner metadata after every existing column.
+    if combined.is_some() {
+        header.push("owner_library_ids".into());
+        header.push("owner_libraries".into());
+    }
     let mut rows = 0u64;
     let bytes = csv_bytes(
         |writer| {
@@ -211,6 +351,7 @@ fn export_shortlist_csv(
             for group in &final_result.groups {
                 rows += 1;
                 let doc = &group.document;
+                let owner_ids = owner_ids_for_group(group);
                 let (final_locators, final_kind) = locator_bundle(group);
                 let mut record: Vec<String> = vec![
                     doc.id.clone(),
@@ -251,6 +392,10 @@ fn export_shortlist_csv(
                         .unwrap_or_else(|| (String::new(), String::new()));
                     record.push(kind);
                     record.push(locators);
+                }
+                if let Some(scope) = combined {
+                    record.push(owner_ids.join(";"));
+                    record.push(owner_labels_for(&owner_ids, &scope.owner_labels).join(";"));
                 }
                 writer.write_record(&record)?;
             }
@@ -318,6 +463,7 @@ fn html_report(
     investigation: &InvestigationDetail,
     stages: &[crate::store::StageRow],
     results: &[StageResult],
+    combined: Option<&CombinedExportScope>,
 ) -> Result<(Vec<u8>, Option<u64>)> {
     let final_result = results.last().ok_or(ClueDocsError::NotFound)?;
     let exported = Local::now().format("%Y-%m-%d %H:%M %Z").to_string();
@@ -336,14 +482,27 @@ fn html_report(
     html.push_str("</div></header>");
     html.push_str("<div class=\"eyebrow\">Saved search report</div><h1>");
     html.push_str(&escape_html(&investigation.name));
-    html.push_str("</h1><p class=\"meta\">Library: <strong>");
-    html.push_str(&escape_html(&library.name));
-    html.push_str("</strong> <span class=\"rule\">·</span> Report generated ");
+    html.push_str("</h1><p class=\"meta\">");
+    if combined.is_some() {
+        // A combined report describes the scope, never one member library.
+        html.push_str("Scope: <strong>");
+        html.push_str(&escape_html(ALL_LIBRARIES_LABEL));
+        html.push_str("</strong>");
+    } else {
+        html.push_str("Library: <strong>");
+        html.push_str(&escape_html(&library.name));
+        html.push_str("</strong>");
+    }
+    html.push_str(" <span class=\"rule\">·</span> Report generated ");
     html.push_str(&escape_html(&exported));
     html.push_str("</p>");
 
     html.push_str("<div class=\"trail\" aria-label=\"Search path\"><span class=\"start\">All ");
-    html.push_str(&escape_html(&library.coverage.searchable.to_string()));
+    let searchable = match combined {
+        Some(scope) => scope.searchable,
+        None => library.coverage.searchable,
+    };
+    html.push_str(&escape_html(&searchable.to_string()));
     html.push_str(" searchable</span>");
     for stage in stages {
         html.push_str("<span class=\"arrow\" aria-hidden=\"true\">→</span><span class=\"step\"><span class=\"query\">");
@@ -403,7 +562,11 @@ fn html_report(
         }
         html.push_str("</span></td><td>");
         if stage.scope_kind == ScopeKind::Library {
-            html.push_str("Entire library");
+            if combined.is_some() {
+                html.push_str(&escape_html(ALL_LIBRARIES_LABEL));
+            } else {
+                html.push_str("Entire library");
+            }
         } else {
             html.push_str("Parent search matches");
         }
@@ -435,7 +598,17 @@ fn html_report(
         html.push_str(&escape_html(&document.display_name));
         html.push_str("</span></div><div class=\"rel\">");
         html.push_str(&escape_html(&document.relative_path));
-        html.push_str("</div><div class=\"rel\">");
+        html.push_str("</div>");
+        if let Some(scope) = combined {
+            // Every owning library of the representative identity, resolved by
+            // ID at the same accepted snapshot. Single reports omit this line.
+            let owner_ids = owner_ids_for_group(group);
+            let labels = owner_labels_for(&owner_ids, &scope.owner_labels);
+            html.push_str("<div class=\"rel\">Owners: ");
+            html.push_str(&escape_html(&labels.join(" · ")));
+            html.push_str("</div>");
+        }
+        html.push_str("<div class=\"rel\">");
         html.push_str(&escape_html(&format_size(document.size_bytes)));
         if let Some(modified) = &document.modified_iso {
             html.push_str(" · Modified ");
@@ -486,14 +659,15 @@ fn html_report(
 }
 
 pub fn export_stage(input: ExportInput<'_>) -> Result<ExportReport> {
+    let combined = input.combined;
     let (bytes, rows) = match input.kind {
         ExportKind::OccurrencesCsv => {
             let result = input.results.last().ok_or(ClueDocsError::NotFound)?;
-            let (bytes, rows) = export_occurrences_csv(input.investigation, result)?;
+            let (bytes, rows) = export_occurrences_csv(input.investigation, result, combined)?;
             (bytes, Some(rows))
         }
         ExportKind::ShortlistCsv => {
-            let (bytes, rows) = export_shortlist_csv(input.stages, input.results)?;
+            let (bytes, rows) = export_shortlist_csv(input.stages, input.results, combined)?;
             (bytes, Some(rows))
         }
         ExportKind::Html => {
@@ -502,6 +676,7 @@ pub fn export_stage(input: ExportInput<'_>) -> Result<ExportReport> {
                 input.investigation,
                 input.stages,
                 input.results,
+                combined,
             )?;
             (bytes, rows)
         }
@@ -518,4 +693,71 @@ pub fn export_stage(input: ExportInput<'_>) -> Result<ExportReport> {
         bytes: bytes_written,
         rows,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owner_labels_disambiguate_only_duplicate_names_with_stable_short_ids() {
+        let members = vec![
+            (
+                "11111111-0000-0000-0000-000000000001".to_string(),
+                "Research".to_string(),
+            ),
+            (
+                "11111111-0000-0000-0000-000000000002".to_string(),
+                "Research".to_string(),
+            ),
+            (
+                "22222222-0000-0000-0000-000000000003".to_string(),
+                "Archive".to_string(),
+            ),
+        ];
+        let labels = disambiguated_owner_labels(&members);
+        assert_eq!(
+            labels["22222222-0000-0000-0000-000000000003"],
+            "Archive",
+            "a unique name is not decorated"
+        );
+        // The two Research IDs share their first 8 characters, so the stable
+        // suffix extends until the two prefixes differ.
+        assert_eq!(
+            labels["11111111-0000-0000-0000-000000000001"],
+            "Research (11111111-0000-0000-0000-000000000001)"
+        );
+        assert_eq!(
+            labels["11111111-0000-0000-0000-000000000002"],
+            "Research (11111111-0000-0000-0000-000000000002)"
+        );
+        // Distinct IDs with a distinct 8-char prefix get exactly 8 characters.
+        let distinct = vec![
+            ("aaaaaaaa-1".to_string(), "Same".to_string()),
+            ("bbbbbbbb-2".to_string(), "Same".to_string()),
+        ];
+        let distinct_labels = disambiguated_owner_labels(&distinct);
+        assert_eq!(distinct_labels["aaaaaaaa-1"], "Same (aaaaaaaa)");
+        assert_eq!(distinct_labels["bbbbbbbb-2"], "Same (bbbbbbbb)");
+    }
+
+    #[test]
+    fn owner_labels_for_keeps_order_dedupes_and_falls_back_to_the_raw_id() {
+        let labels = BTreeMap::from([
+            ("lib-a".to_string(), "Library A".to_string()),
+            ("lib-b".to_string(), "Library B".to_string()),
+        ]);
+        assert_eq!(
+            owner_labels_for(
+                &["lib-a".to_string(), "lib-b".to_string(), "lib-a".to_string()],
+                &labels
+            ),
+            vec!["Library A".to_string(), "Library B".to_string()]
+        );
+        assert_eq!(
+            owner_labels_for(&["ghost".to_string()], &labels),
+            vec!["ghost".to_string()],
+            "an unknown owner ID is never silently dropped"
+        );
+    }
 }

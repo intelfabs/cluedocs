@@ -158,6 +158,7 @@ fn copy_one(
                 bytes: copied_bytes,
                 sha256: expected_hash,
                 verified: true,
+                owner_library_ids: None,
             })
         }
         Ok(_) => {
@@ -200,11 +201,13 @@ pub fn copy_documents(documents: &[DocumentSummary], dest_dir: &Path) -> Result<
                 document_id: Some(document.id.clone()),
                 name: document.relative_path.clone(),
                 reason,
+                owner_library_ids: None,
             }),
             Err((false, reason)) => report.errors.push(CopyIssue {
                 document_id: Some(document.id.clone()),
                 name: document.relative_path.clone(),
                 reason,
+                owner_library_ids: None,
             }),
         }
     }

@@ -28,6 +28,9 @@ import {
   pickSaveDestination,
 } from "./api";
 import { AddSourcesCard } from "./components/AddSourcesCard";
+import { CombinedHome } from "./components/CombinedHome";
+import { CombinedRefreshPanel } from "./components/CombinedRefreshPanel";
+import { CombinedWorkspaceHeader } from "./components/CombinedWorkspaceHeader";
 import { ContextMenu } from "./components/ContextMenu";
 import { ConfirmDialog, Modal } from "./components/Modal";
 import { CoverageModal } from "./components/CoverageModal";
@@ -42,6 +45,7 @@ import { SearchTree } from "./components/SearchTree";
 import { Sidebar } from "./components/Sidebar";
 import { ToastStack, type ToastMessage } from "./components/Toast";
 import { WorkspaceHeader } from "./components/WorkspaceHeader";
+import bootMarkUrl from "../src-tauri/icons/128x128.png";
 import {
   anchorContextMenuToTrigger,
   isEditableTextTarget,
@@ -49,10 +53,29 @@ import {
   type ContextMenuModel,
 } from "./contextMenu";
 import { descendantStageIds } from "./treeModel";
+import { IndexRunTracker } from "./indexLifecycle";
+import type { AddScopeKind } from "./sourceFlow";
+import { clearSessionTreeViewStores } from "./treeViewState";
+import "./styles/source-flow.css";
+import "./styles/combined.css";
+import {
+  buildLibraryBadgeNames,
+  combinedNavSummary,
+  effectiveActiveScope,
+  normalizeActiveScope,
+  resolveCombinedOverview,
+} from "./combinedScope";
+import {
+  CombinedRefreshQueue,
+  type CombinedRefreshState,
+} from "./combinedRefresh";
+import { libraryOwnerLabels } from "./resultCards";
 import type {
+  ActiveScope,
   AddSourcesResponse,
   BlockPreview,
   Bootstrap,
+  CombinedOverview,
   DocumentHitGroup,
   DocumentSummary,
   ExportKind,
@@ -101,6 +124,26 @@ type RenameTarget =
   | { kind: "library"; id: string; name: string }
   | { kind: "investigation"; id: string; name: string }
   | null;
+
+type AddDialogKind = "add-source" | "new-library";
+type AddDialogState = {
+  /** Remount key: every open is a fresh draft. */
+  key: number;
+  kind: AddDialogKind;
+  scopeKind: AddScopeKind;
+  /** Physical library the dialog was opened from (default in `library` context). */
+  libraryId: string | null;
+};
+type WaitingIndex = {
+  libraryId: string;
+  libraryName: string;
+  /**
+   * Attempt sequence at the moment the notice was raised. Attempts already in
+   * flight then (including a pre-existing run for this destination) are not
+   * "new runs"; only a start accepted after this sequence clears the notice.
+   */
+  baselineAttemptSeq: number;
+};
 
 const EMPTY_INDEX_STATUS: IndexStatus = { running: false, libraryId: null, lastProgress: null };
 
@@ -198,12 +241,16 @@ function prefersReducedMotion(): boolean {
 export default function App() {
   const [booting, setBooting] = useState(true);
   const [bootError, setBootError] = useState<string | null>(null);
-  const [appVersion, setAppVersion] = useState("0.3.0");
+  const [appVersion, setAppVersion] = useState("0.4.0");
   const [pdfiumAvailable, setPdfiumAvailable] = useState(true);
   const [pdfiumMessage, setPdfiumMessage] = useState("");
   const [libraries, setLibraries] = useState<LibrarySummary[]>([]);
   const [investigations, setInvestigations] = useState<Bootstrap["investigations"]>([]);
   const [activeLibrary, setActiveLibrary] = useState<LibraryDetail | null>(null);
+  /** Explicit workspace scope reported by bootstrap; never inferred from a null library. */
+  const [activeScope, setActiveScope] = useState<ActiveScope>({ kind: "empty" });
+  const [combinedOverview, setCombinedOverview] = useState<CombinedOverview | null>(null);
+  const [combinedRefresh, setCombinedRefresh] = useState<CombinedRefreshState | null>(null);
   const [activeInv, setActiveInv] = useState<InvestigationDetail | null>(null);
   const [stageResult, setStageResult] = useState<StageResult | null>(null);
   const [activeStageId, setActiveStageId] = useState<string | null>(null);
@@ -222,7 +269,17 @@ export default function App() {
   const [startingIndex, setStartingIndex] = useState<string | null>(null);
   const indexBusyRef = useRef(false);
 
-  const [addingOpen, setAddingOpen] = useState(false);
+  const [addDialog, setAddDialog] = useState<AddDialogState | null>(null);
+  // True only while an add_sources request is in flight. The dialog cannot be
+  // dismissed in that window, so the committed result always reaches the app
+  // (refresh, indexing/waiting and reporting).
+  const [addCommitting, setAddCommitting] = useState(false);
+  const [waitingIndex, setWaitingIndex] = useState<WaitingIndex | null>(null);
+  const [acceptedIndexStart, setAcceptedIndexStart] = useState<{
+    attemptSeq: number;
+    libraryId: string;
+  } | null>(null);
+  const addingOpen = addDialog !== null;
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [issues, setIssues] = useState<DocumentSummary[]>([]);
   const [issuesLoading, setIssuesLoading] = useState(false);
@@ -253,13 +310,81 @@ export default function App() {
   const previewRequestRef = useRef(0);
   const evidenceCloseTimerRef = useRef<number | null>(null);
   const evidenceOpenerRef = useRef<HTMLElement | null>(null);
+  const evidenceFocusTokenRef = useRef(0);
+  const evidenceFocusCancelRef = useRef<(() => void) | null>(null);
   const newStepNonceRef = useRef(0);
   const toastIdRef = useRef(0);
   const toastTimersRef = useRef(new Map<number, number>());
-  const lastFinishRef = useRef<{ libraryId: string; at: number }>({ libraryId: "", at: 0 });
+  const indexRunsRef = useRef(new IndexRunTracker());
+  const startAttemptSeqRef = useRef(0);
+  const refreshRequestRef = useRef(0);
+  const mountedRef = useRef(true);
+  /** Selection/scope epoch: any newer scope or investigation invalidates older async replies. */
+  const selectionEpochRef = useRef(0);
+  /** Monotonic token for stage-view loads; a newer load or scope switch invalidates older ones. */
+  const stageLoadSeqRef = useRef(0);
+  /** Serializes scope/investigation activations so backend order matches click order. */
+  const selectionChainRef = useRef<Promise<void>>(Promise.resolve());
+  const librariesRef = useRef<LibrarySummary[]>([]);
+  const activeScopeRef = useRef<ActiveScope>({ kind: "empty" });
+  const startIndexNowRef = useRef<
+    (libraryId: string, fromQueue?: boolean) => Promise<boolean>
+  >(async () => false);
+  const combinedSettledRef = useRef<(state: CombinedRefreshState) => void>(() => undefined);
+  /** Library whose cancelled native job may still emit a trailing terminal event. */
+  const cancelledJobRef = useRef<string | null>(null);
+  const combinedQueueRef = useRef<CombinedRefreshQueue | null>(null);
+  if (combinedQueueRef.current === null) {
+    // Built once. Every callback reads the latest app functions through refs, so
+    // the queue can live for the whole component lifetime without re-subscribing.
+    combinedQueueRef.current = new CombinedRefreshQueue({
+      startMember: (libraryId) => startIndexNowRef.current(libraryId, true),
+      pauseMember: async (paused) => {
+        await api.pauseIndex(paused);
+      },
+      cancelMember: async () => {
+        await api.cancelIndex();
+      },
+      memberName: (libraryId) => {
+        const found = librariesRef.current.find((library) => library.id === libraryId);
+        return found ? found.name : null;
+      },
+      publish: (state) => {
+        if (mountedRef.current) setCombinedRefresh(state);
+      },
+      onSettled: (state) => combinedSettledRef.current(state),
+    });
+  }
+  const addDialogNonceRef = useRef(0);
   const contextMenuRef = useRef<ContextMenuModel | null>(null);
   const contextMenuNonceRef = useRef(0);
   const isNarrow = useMediaQuery("(max-width: 980px)");
+
+  // Derived explicit scope. A combined workspace exists only with at least two
+  // real member libraries; empty stays empty; a missing library id never means
+  // combined.
+  const effectiveScope = useMemo(
+    () => effectiveActiveScope(activeScope, libraries),
+    [activeScope, libraries],
+  );
+  const isCombined = effectiveScope.kind === "all_libraries";
+  const activeLibraryId = effectiveScope.kind === "library" ? effectiveScope.library_id : null;
+  const scopedLibrary =
+    activeLibrary && activeLibraryId && activeLibrary.library.id === activeLibraryId
+      ? activeLibrary
+      : null;
+  const overviewResolved = useMemo(
+    () => (isCombined ? resolveCombinedOverview(combinedOverview, libraries) : null),
+    [combinedOverview, isCombined, libraries],
+  );
+  const libraryBadgeNames = useMemo(() => buildLibraryBadgeNames(libraries), [libraries]);
+
+  const cancelEvidenceFocusRestore = useCallback(() => {
+    evidenceFocusTokenRef.current += 1;
+    const cancel = evidenceFocusCancelRef.current;
+    evidenceFocusCancelRef.current = null;
+    if (cancel) cancel();
+  }, []);
 
   const clearEvidence = useCallback(() => {
     previewRequestRef.current += 1;
@@ -267,12 +392,41 @@ export default function App() {
       window.clearTimeout(evidenceCloseTimerRef.current);
       evidenceCloseTimerRef.current = null;
     }
+    cancelEvidenceFocusRestore();
     setEvidenceClosing(false);
     evidenceOpenerRef.current = null;
     setSelectedHit(null);
     setPreview(null);
     setPreviewLoading(false);
     setPreviewError(null);
+  }, [cancelEvidenceFocusRestore]);
+
+  // Keep refs current for async/queue callbacks that outlive a render.
+  useEffect(() => {
+    librariesRef.current = libraries;
+  }, [libraries]);
+
+  useEffect(() => {
+    activeScopeRef.current = activeScope;
+  }, [activeScope]);
+
+  /**
+   * A newer scope or investigation selection invalidates every older async
+   * reply: bootstrap/refreshAll (request id + epoch), stage views (sequence +
+   * epoch), searches, undo and delete responses all capture the epoch.
+   */
+  const invalidateSelections = useCallback(() => {
+    selectionEpochRef.current += 1;
+    stageLoadSeqRef.current += 1;
+    refreshRequestRef.current += 1;
+    setLoadingStage(false);
+    return selectionEpochRef.current;
+  }, []);
+
+  const enqueueSelection = useCallback((task: () => Promise<void>) => {
+    const run = selectionChainRef.current.then(task, task);
+    selectionChainRef.current = run.catch(() => undefined);
+    return run;
   }, []);
 
   const closeContextMenu = useCallback((restoreFocus = true) => {
@@ -325,18 +479,25 @@ export default function App() {
     if (!isNarrow) setTreeDrawerOpen(false);
   }, [isNarrow]);
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      refreshRequestRef.current += 1;
       if (evidenceCloseTimerRef.current !== null) {
         window.clearTimeout(evidenceCloseTimerRef.current);
       }
+      cancelEvidenceFocusRestore();
       for (const handle of toastTimersRef.current.values()) {
         window.clearTimeout(handle);
       }
       toastTimersRef.current.clear();
-    },
-    [],
-  );
+      // Search-tree disclosure preferences are session-only (in-memory) view
+      // state for this mounted workspace. When the app itself unmounts the
+      // session is over, so nothing may leak into a later mount.
+      clearSessionTreeViewStores();
+    };
+  }, [cancelEvidenceFocusRestore]);
 
   useEffect(() => {
     if (!newStepArrival) return;
@@ -389,12 +550,33 @@ export default function App() {
   );
 
   const refreshAll = useCallback(async (preserveDraft: boolean) => {
-    const data = await api.bootstrap();
+    const requestId = ++refreshRequestRef.current;
+    const epochAtStart = selectionEpochRef.current;
+    if (!mountedRef.current) return;
+    const isCurrentRequest = () =>
+      mountedRef.current &&
+      refreshRequestRef.current === requestId &&
+      selectionEpochRef.current === epochAtStart;
+
+    let data: Bootstrap;
+    try {
+      data = await api.bootstrap();
+    } catch (error) {
+      if (isCurrentRequest()) throw error;
+      return;
+    }
+    if (!isCurrentRequest()) return;
+
     setAppVersion(data.appVersion);
     setPdfiumAvailable(data.pdfiumAvailable);
     setPdfiumMessage(data.pdfiumMessage);
     setLibraries(data.libraries);
+    librariesRef.current = data.libraries;
     setInvestigations(data.investigations);
+    const scope = normalizeActiveScope(data);
+    setActiveScope(scope);
+    activeScopeRef.current = scope;
+    setCombinedOverview(data.combinedOverview ?? null);
     setActiveLibrary(data.activeLibrary);
     setIndexStatus(data.indexStatus);
     if (data.indexStatus.lastProgress) setProgress(data.indexStatus.lastProgress);
@@ -419,13 +601,17 @@ export default function App() {
         setLoadingStage(true);
         try {
           const view = await api.getStageView(storedActive);
+          if (!isCurrentRequest()) return;
           setActiveInv(view.investigation);
           setStageResult(view.stageResult);
           setActiveStageId(view.investigation.activeStageId ?? storedActive);
           const note = view.notice ?? view.investigation.refreshNote;
           setBanner(note ? { text: note, tone: "info" } : null);
-        } finally {
           setLoadingStage(false);
+        } catch (error) {
+          if (!isCurrentRequest()) return;
+          setLoadingStage(false);
+          throw error;
         }
       } else {
         setStageResult(null);
@@ -447,11 +633,24 @@ export default function App() {
   }, [clearEvidence]);
 
   const syncSidebar = useCallback(async () => {
+    const epoch = selectionEpochRef.current;
     try {
       const data = await api.bootstrap();
+      if (!mountedRef.current || epoch !== selectionEpochRef.current) return;
       setLibraries(data.libraries);
+      librariesRef.current = data.libraries;
       setInvestigations(data.investigations);
-      if (data.activeLibrary) setActiveLibrary(data.activeLibrary);
+      // Only refresh the physical detail while the app is still in that same
+      // library scope; a combined or newer scope must never be overwritten.
+      const currentScope = activeScopeRef.current;
+      if (
+        data.activeLibrary &&
+        currentScope.kind === "library" &&
+        data.activeScope?.kind === "library" &&
+        data.activeScope.library_id === currentScope.library_id
+      ) {
+        setActiveLibrary(data.activeLibrary);
+      }
     } catch {
       // Sidebar sync errors should never interrupt the active investigation.
     }
@@ -477,22 +676,29 @@ export default function App() {
     indexBusyRef.current = Boolean(startingIndex) || indexStatus.running;
   }, [startingIndex, indexStatus.running]);
 
-  const scheduleIndexFinished = useCallback(
-    (libraryId: string) => {
-      const now = Date.now();
-      if (
-        lastFinishRef.current.libraryId === libraryId &&
-        now - lastFinishRef.current.at < 1400
-      ) {
-        return;
+  const reconcileAfterIndexRun = useCallback(() => {
+    void refreshAll(true).catch((error) => {
+      if (mountedRef.current) addToast(errorMessage(error), "error");
+    });
+  }, [refreshAll, addToast]);
+
+  // The combined refresh queue settles exactly once per run (completed, failed
+  // or cancelled). Only then does the workspace reconcile against committed
+  // state; member terminal events in between never publish a partly refreshed
+  // combined tree as final.
+  useEffect(() => {
+    combinedSettledRef.current = (state) => {
+      if (!mountedRef.current) return;
+      if (state.phase === "completed") {
+        addToast(state.message ?? "All libraries refreshed.", "success");
+      } else if (state.phase === "failed") {
+        addToast(state.message ?? "Refreshing All libraries stopped.", "error");
+      } else {
+        addToast(state.message ?? "Refreshing All libraries cancelled.", "info");
       }
-      lastFinishRef.current = { libraryId, at: now };
-      void refreshAll(true).catch((error) => {
-        addToast(errorMessage(error), "error");
-      });
-    },
-    [refreshAll, addToast],
-  );
+      reconcileAfterIndexRun();
+    };
+  }, [addToast, reconcileAfterIndexRun]);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -502,24 +708,82 @@ export default function App() {
     Promise.all([
       listen<IndexProgress>("index-progress", (event) => {
         const update = event.payload;
+        const queueActive = combinedQueueRef.current?.isActive() ?? false;
+        const queueState = combinedQueueRef.current?.getState() ?? null;
+        // A cancelled queue stays active until the native worker reports that
+        // member's terminal state, so that terminal is fed to the queue and its
+        // settle reconcile runs once against committed state. Only a duplicate
+        // or trailing terminal arriving after the queue has settled reaches
+        // this suppression, and it must not trigger a second reconcile.
+        const lateCancelledMember =
+          !queueActive &&
+          update.libraryId === cancelledJobRef.current &&
+          queueState?.phase === "cancelled" &&
+          queueState.members.some(
+            (member) =>
+              member.libraryId === update.libraryId && member.status === "cancelled",
+          );
+        const observation = indexRunsRef.current.observeProgress(
+          update.libraryId,
+          terminalPhase(update.phase),
+        );
+        if (!observation.accepted) return;
+        refreshRequestRef.current += 1;
         setProgress(update);
         setProgressVisible(true);
-        if (terminalPhase(update.phase)) {
+        if (observation.terminal) {
+          if (lateCancelledMember) cancelledJobRef.current = null;
+          indexBusyRef.current = false;
           setIndexStatus({ running: false, libraryId: update.libraryId, lastProgress: update });
-          setStartingIndex(null);
-          scheduleIndexFinished(update.libraryId);
+          setStartingIndex((current) => (current === update.libraryId ? null : current));
+          if (queueActive) {
+            // A combined queue member's terminal event must never trigger a
+            // mid-queue workspace reconciliation: the queue reconciles once,
+            // against committed state, after it completes/cancels/fails.
+            combinedQueueRef.current?.observeProgress(update);
+          } else if (observation.shouldReconcile && !lateCancelledMember) {
+            reconcileAfterIndexRun();
+          }
         } else {
-          setStartingIndex(null);
+          setStartingIndex((current) => (current === update.libraryId ? null : current));
           setIndexStatus({
             running: true,
             libraryId: update.libraryId,
             lastProgress: update,
           });
+          if (queueActive) combinedQueueRef.current?.observeProgress(update);
         }
       }),
       listen<string>("index-finished", (event) => {
-        setStartingIndex(null);
-        scheduleIndexFinished(event.payload);
+        const queueWasActive = combinedQueueRef.current?.isActive() ?? false;
+        const queueState = combinedQueueRef.current?.getState() ?? null;
+        const lateCancelledMember =
+          event.payload === cancelledJobRef.current &&
+          queueState?.phase === "cancelled" &&
+          queueState.members.some(
+            (member) => member.libraryId === event.payload && member.status === "cancelled",
+          );
+        const observation = indexRunsRef.current.observeFinished(event.payload);
+        if (observation.settledWithoutTerminal) {
+          refreshRequestRef.current += 1;
+          indexBusyRef.current = false;
+          setIndexStatus((current) =>
+            current.libraryId === event.payload && current.running
+              ? { ...current, running: false }
+              : current,
+          );
+          setStartingIndex((current) => (current === event.payload ? null : current));
+        }
+        // Feed only a finish that actually settled an unterminated run to the
+        // queue. A trailing finish for a run whose terminal progress was
+        // already handled must not be mistaken for a newer run of the same
+        // library (rapid retry or consecutive queue) finishing.
+        if (queueWasActive && observation.settledWithoutTerminal) {
+          combinedQueueRef.current?.observeFinished(event.payload);
+        } else if (observation.shouldReconcile && !lateCancelledMember) {
+          reconcileAfterIndexRun();
+        }
+        if (lateCancelledMember) cancelledJobRef.current = null;
       }),
     ])
       .then(([stopProgress, stopFinished]) => {
@@ -537,16 +801,16 @@ export default function App() {
       unlistenProgress?.();
       unlistenFinished?.();
     };
-  }, [scheduleIndexFinished]);
+  }, [reconcileAfterIndexRun]);
 
   // Load non-searchable file rows whenever the coverage dialog is open and
   // the library's index revision changes.
   useEffect(() => {
-    if (!detailsOpen || !activeLibrary) return;
+    if (!detailsOpen || !scopedLibrary) return;
     let cancelled = false;
     setIssuesLoading(true);
     api
-      .listNonSearchable(activeLibrary.library.id)
+      .listNonSearchable(scopedLibrary.library.id)
       .then((items) => {
         if (!cancelled) setIssues(items);
       })
@@ -559,24 +823,47 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [detailsOpen, activeLibrary?.library.id, activeLibrary?.library.indexRevision, addToast]);
+  }, [detailsOpen, scopedLibrary?.library.id, scopedLibrary?.library.indexRevision, addToast]);
 
   const startIndexNow = useCallback(
-    async (libraryId: string): Promise<boolean> => {
+    async (libraryId: string, fromQueue = false): Promise<boolean> => {
+      if (!fromQueue && combinedQueueRef.current?.isActive()) {
+        addToast(
+          "Refreshing All libraries is in progress. Wait for it to finish or cancel it first.",
+          "info",
+        );
+        return false;
+      }
       if (indexBusyRef.current) {
         addToast("Indexing is already running. Wait for it to finish or cancel it first.", "info");
         return false;
       }
+      // A fresh job for this library supersedes any late cancellation event
+      // suppression left over from an earlier cancelled run.
+      if (cancelledJobRef.current === libraryId) cancelledJobRef.current = null;
       closeContextMenu(false);
+      // Every start attempt gets a sequence number at dispatch. The waiting
+      // notice only clears on an ACCEPTED start whose sequence is newer than
+      // the notice, so a failed retry or a pre-existing run cannot clear it.
+      const attemptSeq = ++startAttemptSeqRef.current;
+      const run = indexRunsRef.current.begin(libraryId);
+      refreshRequestRef.current += 1;
       indexBusyRef.current = true;
       setStartingIndex(libraryId);
       setProgress(progressInitial(libraryId));
       setProgressVisible(true);
       try {
         await api.startIndex(libraryId);
+        if (mountedRef.current) {
+          setAcceptedIndexStart({ attemptSeq, libraryId });
+        }
+        if (!indexRunsRef.current.isCurrentPending(run.id)) return true;
+        if (!mountedRef.current) return false;
         setIndexStatus({ running: true, libraryId, lastProgress: null });
         return true;
       } catch (error) {
+        const wasCurrent = indexRunsRef.current.fail(run.id);
+        if (!wasCurrent || !mountedRef.current) return false;
         setStartingIndex(null);
         indexBusyRef.current = false;
         setProgressVisible(false);
@@ -587,104 +874,215 @@ export default function App() {
     [addToast, closeContextMenu],
   );
 
+  useEffect(() => {
+    startIndexNowRef.current = startIndexNow;
+  }, [startIndexNow]);
+
   const handleSourcesAdded = useCallback(
     async (result: AddSourcesResponse) => {
-      setAddingOpen(false);
+      setAddDialog(null);
+      const destinationName = result.library.name;
+      // A library id that was not in the pre-add list means the backend created
+      // it and already selected it; an existing destination never retargets
+      // the workspace.
+      const created = !libraries.some((library) => library.id === result.library.id);
+      // From here the sources are committed. Preserve the actual result and
+      // make the destination retriable with Retry indexing BEFORE any fallible
+      // refresh: a failed bootstrap must never lose the committed counts, the
+      // destination or the waiting/Retry state, and must never re-submit.
+      if (result.needsIndexing) {
+        setWaitingIndex({
+          libraryId: result.library.id,
+          libraryName: destinationName,
+          baselineAttemptSeq: startAttemptSeqRef.current,
+        });
+      }
+      let refreshError: unknown = null;
       try {
         await refreshAll(true);
-        let started = false;
-        if (result.needsIndexing) started = await startIndexNow(result.library.id);
-        const pieces = [
-          `Added ${plural(result.addedSources.length, "source")}`,
-          `${plural(result.totalAddedDocuments, "document")} discovered`,
-        ];
-        if (started) pieces.push("indexing started");
-        else if (result.totalAddedDocuments === 0) pieces.push("no supported documents found yet");
-        else if (!result.needsIndexing) pieces.push("no new text to index");
-        addToast(pieces.join(" · "), "success");
-        if (result.skipped.length > 0) {
-          addToast(
-            `${plural(result.skipped.length, "selected path")} skipped: ${result.skipped[0].reason}`,
-            "info",
+      } catch (error) {
+        // The commit succeeded; a refresh failure is reported separately and
+        // never aborts indexing, waiting or the committed-result toast.
+        refreshError = error;
+      }
+      let started = false;
+      if (result.needsIndexing) {
+        started = await startIndexNow(result.library.id);
+        if (!started) {
+          // The sources are committed. If the single index slot is busy or
+          // start failed, keep the destination waiting with an explicit retry
+          // that only starts indexing (never re-submits sources). The baseline
+          // includes this failed/busy attempt and any still-in-flight
+          // pre-existing run, so only a later accepted start clears it.
+          setWaitingIndex({
+            libraryId: result.library.id,
+            libraryName: destinationName,
+            baselineAttemptSeq: startAttemptSeqRef.current,
+          });
+        } else {
+          setWaitingIndex((current) =>
+            current && current.libraryId === result.library.id ? null : current,
           );
         }
-      } catch (error) {
-        addToast(errorMessage(error), "error");
+      }
+      const pieces = [
+        created
+          ? `Created library “${destinationName}” with ${plural(result.addedSources.length, "source")}`
+          : `Added ${plural(result.addedSources.length, "source")} to “${destinationName}”`,
+        `${plural(result.totalAddedDocuments, "document")} discovered`,
+      ];
+      if (result.skipped.length > 0) {
+        pieces.push(`${plural(result.skipped.length, "selected path")} skipped`);
+      }
+      if (started) pieces.push("indexing started");
+      else if (result.needsIndexing) pieces.push("indexing waiting to start");
+      else if (result.totalAddedDocuments === 0) pieces.push("no new documents added");
+      else pieces.push("no new text to index");
+      addToast(pieces.join(" · "), "success");
+      if (result.skipped.length > 0) {
+        addToast(
+          `${plural(result.skipped.length, "selected path")} skipped: ${result.skipped[0].reason}`,
+          "info",
+        );
+      }
+      if (refreshError) {
+        addToast(
+          `Committed to “${destinationName}”, but the workspace could not be refreshed: ${errorMessage(refreshError)}`,
+          "error",
+        );
       }
     },
-    [refreshAll, startIndexNow, addToast],
+    [refreshAll, startIndexNow, addToast, libraries],
   );
+
+  /**
+   * Clear transient view state that belongs to the previous scope/selection.
+   * Durable saved searches, drafts in other scopes and library state stay put.
+   */
+  const resetViewForSelection = useCallback(() => {
+    setActiveInv(null);
+    setStageResult(null);
+    setActiveStageId(null);
+    setSelectedTreeDocumentId(null);
+    setNewStepArrival(null);
+    clearEvidence();
+    setEditing(false);
+    setQuery("");
+    setBanner(null);
+    setExportOpen(false);
+  }, [clearEvidence]);
 
   const handleSelectLibrary = useCallback(
-    async (libraryId: string) => {
+    (libraryId: string) => {
       closeContextMenu(false);
-      try {
-        await api.activateLibrary(libraryId);
-      } catch (error) {
-        addToast(errorMessage(error), "error");
-        return;
-      }
-      setActiveInv(null);
-      setStageResult(null);
-      setActiveStageId(null);
-      setSelectedTreeDocumentId(null);
-      setNewStepArrival(null);
-      clearEvidence();
-      setEditing(false);
-      setQuery("");
-      setBanner(null);
-      setExportOpen(false);
-      try {
-        await refreshAll(true);
-      } catch (error) {
-        addToast(errorMessage(error), "error");
-      }
+      const epoch = invalidateSelections();
+      void enqueueSelection(async () => {
+        if (epoch !== selectionEpochRef.current) return;
+        try {
+          await api.activateLibrary(libraryId);
+        } catch (error) {
+          if (epoch === selectionEpochRef.current) addToast(errorMessage(error), "error");
+          return;
+        }
+        if (!mountedRef.current || epoch !== selectionEpochRef.current) return;
+        resetViewForSelection();
+        // Refresh outside the serialized activation chain: a slow bootstrap or
+        // stage load for this scope must never block a newer scope selection.
+        void refreshAll(true).catch((error) => {
+          if (epoch === selectionEpochRef.current) addToast(errorMessage(error), "error");
+        });
+      });
     },
-    [refreshAll, addToast, clearEvidence, closeContextMenu],
+    [addToast, closeContextMenu, enqueueSelection, invalidateSelections, refreshAll, resetViewForSelection],
   );
 
-  const handleSelectInvestigation = useCallback(
-    async (investigationId: string) => {
-      closeContextMenu(false);
+  const handleSelectAllLibraries = useCallback(() => {
+    closeContextMenu(false);
+    if (libraries.length < 2) return;
+    const epoch = invalidateSelections();
+    void enqueueSelection(async () => {
+      if (epoch !== selectionEpochRef.current) return;
       try {
-        await api.openInvestigation(investigationId);
+        const overview = await api.activateAllLibraries();
+        if (epoch !== selectionEpochRef.current) return;
+        if (mountedRef.current) setCombinedOverview(overview ?? null);
+      } catch (error) {
+        if (epoch === selectionEpochRef.current) addToast(errorMessage(error), "error");
+        return;
+      }
+      if (!mountedRef.current || epoch !== selectionEpochRef.current) return;
+      resetViewForSelection();
+      void refreshAll(true).catch((error) => {
+        if (epoch === selectionEpochRef.current) addToast(errorMessage(error), "error");
+      });
+    });
+  }, [
+    addToast,
+    closeContextMenu,
+    enqueueSelection,
+    invalidateSelections,
+    libraries.length,
+    refreshAll,
+    resetViewForSelection,
+  ]);
+
+  const handleSelectInvestigation = useCallback(
+    (investigationId: string) => {
+      closeContextMenu(false);
+      const epoch = invalidateSelections();
+      void enqueueSelection(async () => {
+        if (epoch !== selectionEpochRef.current) return;
+        try {
+          await api.openInvestigation(investigationId);
+        } catch (error) {
+          if (epoch === selectionEpochRef.current) addToast(errorMessage(error), "error");
+          return;
+        }
+        if (!mountedRef.current || epoch !== selectionEpochRef.current) return;
         setEditing(false);
         setQuery("");
         setBanner(null);
         setSelectedTreeDocumentId(null);
         setNewStepArrival(null);
         clearEvidence();
-        await refreshAll(true);
-      } catch (error) {
-        addToast(errorMessage(error), "error");
-      }
+        void refreshAll(true).catch((error) => {
+          if (epoch === selectionEpochRef.current) addToast(errorMessage(error), "error");
+        });
+      });
     },
-    [refreshAll, addToast, clearEvidence, closeContextMenu],
+    [addToast, clearEvidence, closeContextMenu, enqueueSelection, invalidateSelections, refreshAll],
   );
 
-  const handleNewInvestigation = useCallback(async () => {
+  const handleNewInvestigation = useCallback(() => {
     closeContextMenu(false);
-    try {
-      await api.newInvestigationDraft();
-      setActiveInv(null);
-      setStageResult(null);
-      setActiveStageId(null);
-      setSelectedTreeDocumentId(null);
-      setNewStepArrival(null);
-      clearEvidence();
-      setEditing(false);
-      setQuery("");
-      setBanner(null);
-      setExportOpen(false);
+    const epoch = invalidateSelections();
+    void enqueueSelection(async () => {
+      if (epoch !== selectionEpochRef.current) return;
+      try {
+        await api.newInvestigationDraft();
+      } catch (error) {
+        if (epoch === selectionEpochRef.current) addToast(errorMessage(error), "error");
+        return;
+      }
+      if (!mountedRef.current || epoch !== selectionEpochRef.current) return;
+      resetViewForSelection();
       setDetailsOpen(false);
-    } catch (error) {
-      addToast(errorMessage(error), "error");
-    }
-  }, [addToast, clearEvidence, closeContextMenu]);
+    });
+  }, [
+    addToast,
+    closeContextMenu,
+    enqueueSelection,
+    invalidateSelections,
+    resetViewForSelection,
+  ]);
 
   const loadStage = useCallback(
     async (stageId: string) => {
       closeContextMenu(false);
+      const seq = ++stageLoadSeqRef.current;
+      const epoch = selectionEpochRef.current;
+      const isCurrentLoad = () =>
+        mountedRef.current && seq === stageLoadSeqRef.current && epoch === selectionEpochRef.current;
       setLoadingStage(true);
       setSelectedTreeDocumentId(null);
       setNewStepArrival(null);
@@ -692,15 +1090,16 @@ export default function App() {
       setExportOpen(false);
       try {
         const view = await api.getStageView(stageId);
+        if (!isCurrentLoad()) return;
         setActiveInv(view.investigation);
         setStageResult(view.stageResult);
         setActiveStageId(view.investigation.activeStageId ?? stageId);
         const note = view.notice ?? view.investigation.refreshNote;
         setBanner(note ? { text: note, tone: "info" } : null);
       } catch (error) {
-        addToast(errorMessage(error), "error");
+        if (isCurrentLoad()) addToast(errorMessage(error), "error");
       } finally {
-        setLoadingStage(false);
+        if (isCurrentLoad()) setLoadingStage(false);
       }
     },
     [addToast, clearEvidence, closeContextMenu],
@@ -735,6 +1134,7 @@ export default function App() {
     setActiveStageId(null);
     setStageResult(null);
     const investigationId = activeInv.id;
+    const epoch = selectionEpochRef.current;
     setActiveInv((previous) =>
       previous && previous.id === investigationId
         ? { ...previous, activeStageId: null }
@@ -743,11 +1143,16 @@ export default function App() {
     void api
       .setActiveStage(investigationId, null)
       .then((updated) => {
+        if (!mountedRef.current || epoch !== selectionEpochRef.current) return;
         setActiveInv((previous) =>
           previous && previous.id === updated.id ? updated : previous,
         );
       })
-      .catch((error) => addToast(errorMessage(error), "error"));
+      .catch((error) => {
+        if (mountedRef.current && epoch === selectionEpochRef.current) {
+          addToast(errorMessage(error), "error");
+        }
+      });
     if (isNarrow) closeTreeDrawer(true);
   }, [
     activeInv,
@@ -795,7 +1200,8 @@ export default function App() {
       override?: { query?: string; mode?: SearchMode; matchCase?: boolean },
       fromNoResults = false,
     ) => {
-      if (!activeLibrary || searchBusy) return;
+      if (effectiveScope.kind === "empty" || searchBusy) return;
+      if (!isCombined && !scopedLibrary) return;
       const chosenQuery = (override?.query ?? query).trim();
       const chosenMode = override?.mode ?? mode;
       const chosenCase = override?.matchCase ?? matchCase;
@@ -807,9 +1213,13 @@ export default function App() {
       setSearchBusy(true);
       setNewStepArrival(null);
       if (fromNoResults) setGlobalBusy(true);
+      const epochAtStart = selectionEpochRef.current;
+      // The request owner always comes from the explicit current scope. An
+      // existing investigation's stored owner is validated by the backend.
       const request: SearchRequest = {
         investigationId: activeInv?.id ?? null,
-        libraryId: activeLibrary.library.id,
+        ownerKind: isCombined ? "all_libraries" : "library",
+        libraryId: isCombined ? null : activeLibraryId,
         query: chosenQuery,
         mode: chosenMode,
         matchCase: chosenCase,
@@ -817,6 +1227,12 @@ export default function App() {
       };
       try {
         const response = await api.runSearch(request);
+        if (!mountedRef.current || epochAtStart !== selectionEpochRef.current) return;
+        // Apply against the selection this search started from; invalidate any
+        // older stage/refresh replies that may still be in flight.
+        selectionEpochRef.current += 1;
+        stageLoadSeqRef.current += 1;
+        refreshRequestRef.current += 1;
         setActiveInv(response.investigation);
         setStageResult(response.stageResult);
         setActiveStageId(response.activeStageId);
@@ -831,21 +1247,26 @@ export default function App() {
         );
         await syncSidebar();
       } catch (error) {
-        addToast(errorMessage(error), "error");
+        if (epochAtStart === selectionEpochRef.current) {
+          addToast(errorMessage(error), "error");
+        }
       } finally {
         setSearchBusy(false);
         setGlobalBusy(false);
       }
     },
     [
-      activeLibrary,
+      activeLibraryId,
       activeInv?.id,
       addToast,
       clearEvidence,
       closeContextMenu,
+      effectiveScope.kind,
+      isCombined,
       matchCase,
       mode,
       query,
+      scopedLibrary,
       searchBusy,
       syncSidebar,
     ],
@@ -856,8 +1277,13 @@ export default function App() {
     closeContextMenu(false);
     setSearchBusy(true);
     setExportOpen(false);
+    const epoch = selectionEpochRef.current;
+    const investigationId = activeInv.id;
     try {
-      const response = await api.undoLastAction(activeInv.id);
+      const response = await api.undoLastAction(investigationId);
+      if (!mountedRef.current || epoch !== selectionEpochRef.current) return;
+      selectionEpochRef.current += 1;
+      stageLoadSeqRef.current += 1;
       setActiveInv(response.investigation);
       setStageResult(response.stageResult);
       setActiveStageId(response.activeStageId);
@@ -869,7 +1295,7 @@ export default function App() {
       setBanner(response.notice ? { text: response.notice, tone: "notice" } : null);
       await syncSidebar();
     } catch (error) {
-      addToast(errorMessage(error), "error");
+      if (epoch === selectionEpochRef.current) addToast(errorMessage(error), "error");
     } finally {
       setSearchBusy(false);
     }
@@ -962,16 +1388,117 @@ export default function App() {
     }
   }, [addToast]);
 
-  const activeLibraryId = activeLibrary?.library.id ?? null;
+  const openAddDialog = useCallback(
+    (kind: AddDialogKind) => {
+      closeContextMenu(false);
+      setExportOpen(false);
+      setAddCommitting(false);
+      addDialogNonceRef.current += 1;
+      const scopeKind: AddScopeKind =
+        kind === "new-library"
+          ? "new-library"
+          : isCombined || (!activeLibraryId && libraries.length > 0)
+            ? "all-libraries"
+            : "library";
+      setAddDialog({
+        key: addDialogNonceRef.current,
+        kind,
+        scopeKind,
+        libraryId: kind === "new-library" ? null : activeLibraryId,
+      });
+    },
+    [activeLibraryId, closeContextMenu, isCombined, libraries.length],
+  );
+
+  // Drop the waiting notice once a start for the committed destination is
+  // ACCEPTED after the notice was raised. Attempts already in flight when the
+  // notice appeared (including a pre-existing active run) carry an older
+  // sequence and never clear it; after that run ends, a later start through
+  // Retry or the normal Refresh index action clears it.
+  useEffect(() => {
+    if (!waitingIndex || !acceptedIndexStart) return;
+    if (
+      acceptedIndexStart.libraryId === waitingIndex.libraryId &&
+      acceptedIndexStart.attemptSeq > waitingIndex.baselineAttemptSeq
+    ) {
+      setWaitingIndex(null);
+    }
+  }, [waitingIndex, acceptedIndexStart]);
+
+  const retryWaitingIndex = useCallback(async () => {
+    if (!waitingIndex) return;
+    if (indexBusyRef.current) {
+      addToast("Indexing is already running. Wait for it to finish or cancel it first.", "info");
+      return;
+    }
+    const started = await startIndexNow(waitingIndex.libraryId);
+    if (started) {
+      setWaitingIndex((current) =>
+        current && current.libraryId === waitingIndex.libraryId ? null : current,
+      );
+    }
+  }, [waitingIndex, startIndexNow, addToast]);
+
+  /**
+   * Snapshot the current members (sorted by library id) and refresh them one
+   * at a time through the single native indexing slot. The queue never starts
+   * two jobs concurrently and never starts while any other job is running.
+   */
+  const handleRefreshAllLibraries = useCallback(() => {
+    closeContextMenu(false);
+    if (libraries.length < 2) return;
+    if (combinedQueueRef.current?.isActive()) return;
+    if (indexBusyRef.current || indexStatus.running || startingIndex !== null) {
+      addToast("Indexing is already running. Wait for it to finish or cancel it first.", "info");
+      return;
+    }
+    const snapshot = [...libraries]
+      .sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0))
+      .map((library) => ({ libraryId: library.id, name: library.name }));
+    cancelledJobRef.current = null;
+    setProgressVisible(true);
+    combinedQueueRef.current?.start(snapshot);
+  }, [addToast, closeContextMenu, indexStatus.running, libraries, startingIndex]);
+
+  const handleCombinedPause = useCallback(() => {
+    void combinedQueueRef.current?.pause();
+  }, []);
+
+  const handleCombinedResume = useCallback(() => {
+    void combinedQueueRef.current?.resume();
+  }, []);
+
+  const handleCombinedCancel = useCallback(() => {
+    cancelledJobRef.current = combinedQueueRef.current?.activeMemberLibraryId() ?? null;
+    void combinedQueueRef.current?.cancel();
+  }, []);
+
+  const handleCombinedRetry = useCallback(() => {
+    combinedQueueRef.current?.retry();
+  }, []);
+
+  const handleCombinedDismiss = useCallback(() => {
+    combinedQueueRef.current?.dismiss();
+  }, []);
+
   const indexingThisLibrary =
-    (indexStatus.running && indexStatus.libraryId === activeLibraryId) ||
-    startingIndex === activeLibraryId;
-  const anyIndexing = startingIndex !== null || indexStatus.running;
-  const searchLocked = indexingThisLibrary || loadingStage;
+    activeLibraryId !== null &&
+    ((indexStatus.running && indexStatus.libraryId === activeLibraryId) ||
+      startingIndex === activeLibraryId);
+  const combinedRefreshActive =
+    combinedRefresh?.phase === "running" || combinedRefresh?.phase === "paused";
+  const anyIndexing = startingIndex !== null || indexStatus.running || combinedRefreshActive;
+  // Combined scope includes every member, so any running/starting job (or an
+  // active refresh queue) locks it. A physical library keeps its existing rule:
+  // only its own job locks it, so another member's progress never blocks it.
+  const indexingRelevant = isCombined ? anyIndexing : indexingThisLibrary;
+  const searchLocked = indexingRelevant || loadingStage;
   const searchDisabledReason = loadingStage
     ? "Loading this search’s results…"
-    : indexingThisLibrary
-      ? "Indexing is in progress. Search becomes available as soon as this refresh finishes."
+    : indexingRelevant
+      ? isCombined
+        ? "A library is indexing. Search over All libraries becomes available as soon as this refresh finishes."
+        : "Indexing is in progress. Search becomes available as soon as this refresh finishes."
       : undefined;
   const contextMenusBlocked =
     searchBusy ||
@@ -1107,6 +1634,7 @@ export default function App() {
         window.clearTimeout(evidenceCloseTimerRef.current);
         evidenceCloseTimerRef.current = null;
       }
+      cancelEvidenceFocusRestore();
       const opener = document.activeElement;
       evidenceOpenerRef.current =
         opener instanceof HTMLElement && opener !== document.body ? opener : null;
@@ -1129,7 +1657,7 @@ export default function App() {
         if (requestId === previewRequestRef.current) setPreviewLoading(false);
       }
     },
-    [closeContextMenu],
+    [cancelEvidenceFocusRestore, closeContextMenu],
   );
 
   const handleClosePreview = useCallback(() => {
@@ -1139,14 +1667,75 @@ export default function App() {
       window.clearTimeout(evidenceCloseTimerRef.current);
       evidenceCloseTimerRef.current = null;
     }
+    cancelEvidenceFocusRestore();
     setPreviewLoading(false);
     setPreviewError(null);
     const restoreOpenerFocus = () => {
       const opener = evidenceOpenerRef.current;
       evidenceOpenerRef.current = null;
-      if (opener && opener.isConnected) {
-        window.requestAnimationFrame(() => opener.focus({ preventScroll: true }));
-      }
+      if (!opener) return;
+      const token = ++evidenceFocusTokenRef.current;
+      let attempts = 0;
+      const maxAttempts = 30;
+      const isFocusable = () => {
+        if (!opener.isConnected) return false;
+        if ((opener as HTMLButtonElement).disabled === true) return false;
+        const view = opener.ownerDocument?.defaultView ?? window;
+        if (typeof view.getComputedStyle !== "function") return true;
+        const ownStyle = view.getComputedStyle(opener);
+        if (
+          ownStyle.display === "none" ||
+          ownStyle.visibility === "hidden" ||
+          ownStyle.visibility === "collapse"
+        ) {
+          return false;
+        }
+        // Ancestor layers (e.g. .results-layer) may still be visibility:hidden
+        // while the reduced-motion transition settles; visibility is inherited
+        // but display:none is not, so check both along the chain.
+        for (
+          let ancestor = opener.parentElement;
+          ancestor && ancestor !== opener.ownerDocument?.documentElement;
+          ancestor = ancestor.parentElement
+        ) {
+          const style = view.getComputedStyle(ancestor);
+          if (
+            style.display === "none" ||
+            style.visibility === "hidden" ||
+            style.visibility === "collapse"
+          ) {
+            return false;
+          }
+        }
+        return true;
+      };
+      const attempt = () => {
+        if (evidenceFocusTokenRef.current !== token) return;
+        evidenceFocusCancelRef.current = null;
+        if (!opener.isConnected) return;
+        if (isFocusable()) {
+          opener.focus({ preventScroll: true });
+          if (opener.ownerDocument?.activeElement === opener) return;
+        }
+        attempts += 1;
+        if (attempts >= maxAttempts) return;
+        scheduleNext();
+      };
+      const scheduleNext = () => {
+        if (typeof window.requestAnimationFrame === "function") {
+          const frame = window.requestAnimationFrame(attempt);
+          evidenceFocusCancelRef.current = () => {
+            if (typeof window.cancelAnimationFrame === "function") {
+              window.cancelAnimationFrame(frame);
+            }
+          };
+        } else {
+          const handle = window.setTimeout(attempt, 0);
+          evidenceFocusCancelRef.current = () => window.clearTimeout(handle);
+        }
+      };
+      if (!opener.isConnected) return;
+      scheduleNext();
     };
     if (prefersReducedMotion()) {
       setEvidenceClosing(false);
@@ -1165,7 +1754,7 @@ export default function App() {
       setPreviewError(null);
       restoreOpenerFocus();
     }, 170);
-  }, [selectedHit]);
+  }, [cancelEvidenceFocusRestore, selectedHit]);
 
   const handleOpenOriginal = useCallback(
     async (documentId: string) => {
@@ -1191,14 +1780,24 @@ export default function App() {
 
   const handleCopyCitation = useCallback(async () => {
     if (!selectedHit) return;
-    const citation = `${selectedHit.document.relativePath} — ${preview?.locatorLabel ?? selectedHit.locatorLabel}`;
+    const ownerLabels = libraryOwnerLabels(
+      selectedHit.ownerLibraryIds,
+      libraryBadgeNames,
+    ).map((owner) => owner.label);
+    const locator = preview?.locatorLabel ?? selectedHit.locatorLabel;
+    // Combined single-hit citations name every owning library, matching the
+    // backend's combined stage citations. Physical citations keep their shape.
+    const citation =
+      ownerLabels.length > 0
+        ? `${ownerLabels.join("; ")} — ${selectedHit.document.relativePath} — ${locator}`
+        : `${selectedHit.document.relativePath} — ${locator}`;
     try {
       await copyToClipboard(citation);
       addToast("Citation copied to clipboard.", "success");
     } catch (error) {
       addToast(`Couldn't copy the citation: ${errorMessage(error)}`, "error");
     }
-  }, [addToast, preview?.locatorLabel, selectedHit]);
+  }, [addToast, libraryBadgeNames, preview?.locatorLabel, selectedHit]);
 
   const handleCopyAllCitations = useCallback(async () => {
     const stageId = stageResult?.stageId;
@@ -1319,12 +1918,12 @@ export default function App() {
         addToast(errorMessage(error), "error");
         return;
       }
-      if (!chosen || !activeLibrary) return;
+      if (!chosen || !scopedLibrary) return;
       try {
         await api.relinkSource(source.id, chosen, null);
         setDetailsOpen(false);
         await refreshAll(true);
-        const started = await startIndexNow(activeLibrary.library.id);
+        const started = await startIndexNow(scopedLibrary.library.id);
         addToast(
           started
             ? "Source relinked. Rebuilding its index now."
@@ -1335,7 +1934,7 @@ export default function App() {
         addToast(errorMessage(error), "error");
       }
     },
-    [activeLibrary, addToast, refreshAll, startIndexNow],
+    [scopedLibrary, addToast, refreshAll, startIndexNow],
   );
 
   const handleContextMenuAction = useCallback(() => {
@@ -1375,34 +1974,46 @@ export default function App() {
     const target = confirm;
     closeContextMenu(false);
     setConfirmBusy(true);
+    // A delete response may only replace the view it was raised from. If the
+    // user moved to another scope/investigation meanwhile, its reply must not
+    // overwrite the newer selection; only committed state is refreshed.
+    const epoch = invalidateSelections();
+    const stillCurrent = () => mountedRef.current && epoch === selectionEpochRef.current;
     try {
-      if (target.kind === "delete-library" && activeLibrary) {
-        const name = activeLibrary.library.name;
-        await api.deleteLibrary(activeLibrary.library.id);
+      if (target.kind === "delete-library" && scopedLibrary) {
+        const name = scopedLibrary.library.name;
+        await api.deleteLibrary(scopedLibrary.library.id);
+        const stale = !stillCurrent();
         setConfirm(null);
-        setDetailsOpen(false);
-        clearEvidence();
-        setBanner(null);
-        await refreshAll(false);
+        if (!stale) {
+          setDetailsOpen(false);
+          clearEvidence();
+          setBanner(null);
+        }
+        await refreshAll(stale);
         addToast(`Deleted library “${name}”. Original files were not touched.`, "success");
       } else if (target.kind === "delete-branch") {
         const response = await api.deleteStage(target.stageId);
         setConfirm(null);
-        if (!response.investigation) {
-          applyReplacementView(null, null, null);
-          await refreshAll(false);
-          await syncSidebar();
-        } else if (response.activeChanged) {
-          applyReplacementView(
-            response.investigation,
-            response.activeStageId ?? response.investigation.activeStageId ?? null,
-            response.stageResult,
-          );
-          await syncSidebar();
+        if (stillCurrent()) {
+          if (!response.investigation) {
+            applyReplacementView(null, null, null);
+            await refreshAll(false);
+            await syncSidebar();
+          } else if (response.activeChanged) {
+            applyReplacementView(
+              response.investigation,
+              response.activeStageId ?? response.investigation.activeStageId ?? null,
+              response.stageResult,
+            );
+            await syncSidebar();
+          } else {
+            setActiveInv(response.investigation);
+            setBanner(null);
+            await syncSidebar();
+          }
         } else {
-          setActiveInv(response.investigation);
-          setBanner(null);
-          await syncSidebar();
+          await refreshAll(true);
         }
         addToast(
           branchDeletedToast({
@@ -1416,19 +2027,23 @@ export default function App() {
       } else if (target.kind === "delete-investigation") {
         const response = await api.deleteInvestigation(target.investigationId);
         setConfirm(null);
-        if (!response.activeChanged) {
-          await syncSidebar();
-        } else if (response.activeInvestigation) {
-          applyReplacementView(
-            response.activeInvestigation,
-            response.activeStageId ?? response.activeInvestigation.activeStageId ?? null,
-            response.stageResult,
-          );
-          await syncSidebar();
+        if (stillCurrent()) {
+          if (!response.activeChanged) {
+            await syncSidebar();
+          } else if (response.activeInvestigation) {
+            applyReplacementView(
+              response.activeInvestigation,
+              response.activeStageId ?? response.activeInvestigation.activeStageId ?? null,
+              response.stageResult,
+            );
+            await syncSidebar();
+          } else {
+            applyReplacementView(null, null, null);
+            await refreshAll(false);
+            await syncSidebar();
+          }
         } else {
-          applyReplacementView(null, null, null);
-          await refreshAll(false);
-          await syncSidebar();
+          await refreshAll(true);
         }
         addToast(
           `Deleted saved search “${target.name}”. Indexed documents are still searchable.`,
@@ -1438,8 +2053,12 @@ export default function App() {
         const sourceName = target.source.displayName;
         const updated = await api.removeSource(target.source.id);
         setConfirm(null);
-        setActiveLibrary(updated);
-        await refreshAll(true);
+        if (stillCurrent()) {
+          setActiveLibrary(updated);
+          await refreshAll(true);
+        } else {
+          await refreshAll(true);
+        }
         addToast(`Removed source “${sourceName}” from the library. The original was not changed.`, "success");
       }
     } catch (error) {
@@ -1447,7 +2066,7 @@ export default function App() {
       addToast(errorMessage(error), "error");
       if (target.kind === "delete-branch" || target.kind === "delete-investigation") {
         try {
-          await refreshAll(false);
+          await refreshAll(!stillCurrent());
         } catch (refreshError) {
           addToast(errorMessage(refreshError), "error");
         }
@@ -1456,14 +2075,15 @@ export default function App() {
       setConfirmBusy(false);
     }
   }, [
-    activeLibrary,
     addToast,
     applyReplacementView,
     clearEvidence,
     closeContextMenu,
     confirm,
     confirmBusy,
+    invalidateSelections,
     refreshAll,
+    scopedLibrary,
     syncSidebar,
   ]);
 
@@ -1501,7 +2121,10 @@ export default function App() {
   const activeStage = activeInv ? selectedStage : null;
   const activeResult =
     activeStage && stageResult && stageResult.stageId === activeStage.id ? stageResult : null;
-  const composerVisible = Boolean(activeLibrary);
+  const searchableCount = isCombined
+    ? (overviewResolved?.coverage.searchable ?? 0)
+    : (scopedLibrary?.coverage.searchable ?? 0);
+  const hasWorkspace = isCombined || scopedLibrary !== null;
 
   const selectedTreeDocumentGroup = useMemo(() => {
     if (!selectedTreeDocumentId || !stageResult) return null;
@@ -1519,12 +2142,13 @@ export default function App() {
   }, [stageResult?.stageId]);
 
   const scope = useMemo<SearchComposerScope>(() => {
-    if (!activeLibrary) {
+    if (!hasWorkspace) {
       return { kind: "global", searchable: 0 };
     }
-    const searchable = activeLibrary.coverage.searchable;
+    const searchable = searchableCount;
+    const ownerLabel = isCombined ? "All libraries" : undefined;
     if (editingStage) {
-      return { kind: "editing", count: editingStage.scopeDocumentCount };
+      return { kind: "editing", count: editingStage.scopeDocumentCount, ownerLabel };
     }
     if (activeInv && selectedStage) {
       const count = selectedStage.matchedDocumentCount;
@@ -1533,10 +2157,11 @@ export default function App() {
         count,
         query: selectedStage.query,
         searchable,
+        ownerLabel,
       };
     }
-    return { kind: "global", searchable };
-  }, [activeInv, activeLibrary, editingStage, selectedStage]);
+    return { kind: "global", searchable, ownerLabel };
+  }, [activeInv, editingStage, hasWorkspace, isCombined, searchableCount, selectedStage]);
 
   const primaryLabel =
     scope.kind === "editing"
@@ -1548,7 +2173,7 @@ export default function App() {
         : "Find in all indexed documents";
 
   const submitPrimary = useCallback(() => {
-    if (!activeLibrary) return;
+    if (!hasWorkspace) return;
     if (editingStage) {
       void runSearch({ type: "edit", stage_id: editingStage.id });
     } else if (activeInv && selectedStage) {
@@ -1557,7 +2182,7 @@ export default function App() {
     } else {
       void runSearch({ type: "global" });
     }
-  }, [activeLibrary, activeInv, editingStage, runSearch, selectedStage]);
+  }, [hasWorkspace, activeInv, editingStage, runSearch, selectedStage]);
 
   const submitGlobal = useCallback(() => {
     void runSearch({ type: "global" });
@@ -1578,21 +2203,33 @@ export default function App() {
     setDetailsOpen(true);
   }, [closeContextMenu]);
 
-  const canSearch = Boolean(activeLibrary && activeLibrary.coverage.searchable > 0);
+  const canSearch = hasWorkspace && searchableCount > 0;
   const composerDisabled = !canSearch || searchLocked || searchBusy;
-  const disabledMessage = !activeLibrary
+  const waitingFiles = isCombined
+    ? (overviewResolved
+        ? overviewResolved.coverage.pending + overviewResolved.coverage.changed
+        : 0)
+    : scopedLibrary
+      ? scopedLibrary.coverage.pending + scopedLibrary.coverage.changed
+      : 0;
+  const disabledMessage = !hasWorkspace
     ? undefined
     : !canSearch
-      ? activeLibrary.coverage.pending + activeLibrary.coverage.changed > 0
-        ? "This library has files waiting to be indexed. Build the index to start searching."
-        : "There are no searchable documents in this library yet."
+      ? waitingFiles > 0
+        ? isCombined
+          ? "Files in All libraries are waiting to be indexed. Refresh All libraries to start searching."
+          : "This library has files waiting to be indexed. Build the index to start searching."
+        : isCombined
+          ? "There are no searchable documents in All libraries yet."
+          : "There are no searchable documents in this library yet."
       : searchDisabledReason;
 
   const showProgressCard = Boolean(
     progress &&
-      activeLibrary &&
-      progress.libraryId === activeLibrary.library.id &&
-      progressVisible,
+      progressVisible &&
+      (isCombined
+        ? !combinedRefresh && libraries.some((library) => library.id === progress.libraryId)
+        : scopedLibrary && progress.libraryId === scopedLibrary.library.id),
   );
   const displayedProgressRunning = Boolean(
     progress &&
@@ -1625,104 +2262,8 @@ export default function App() {
     [investigations],
   );
 
-  if (booting) {
-    return (
-      <div className="boot-screen" role="status" aria-live="polite">
-        <div className="boot-card">
-          <div className="boot-mark" aria-hidden="true" />
-          <strong>ClueDocs</strong>
-          <span>Opening your private workspace…</span>
-        </div>
-      </div>
-    );
-  }
-
-  if (bootError) {
-    return (
-      <div className="boot-screen" role="alert">
-        <div className="boot-card boot-error">
-          <AlertCircle size={28} />
-          <strong>ClueDocs couldn’t open its local workspace</strong>
-          <span>{bootError}</span>
-          <button className="button button-secondary" onClick={() => window.location.reload()}>
-            Try again
-          </button>
-        </div>
-      </div>
-    );
-  }
-
-  return (
-    <div className="app-shell">
-      <Sidebar
-        libraries={libraries}
-        investigations={investigations}
-        activeLibraryId={activeLibraryId}
-        activeInvestigationId={activeInv?.id ?? null}
-        version={appVersion}
-        onNewInvestigation={() => void handleNewInvestigation()}
-        onAddSources={() => {
-          setExportOpen(false);
-          setAddingOpen(true);
-        }}
-        onSelectLibrary={(id) => void handleSelectLibrary(id)}
-        onSelectInvestigation={(id) => void handleSelectInvestigation(id)}
-      />
-
-      <div className="content-shell">
-        <div className="center-column">
-          {!activeLibrary ? (
-            <div className="empty-scroll">
-              <EmptyState
-                onAdded={(result) => void handleSourcesAdded(result)}
-                onError={(message) => addToast(message, "error")}
-                hideAddCard={addingOpen}
-              />
-            </div>
-          ) : (
-            <>
-              <WorkspaceHeader
-                library={activeLibrary}
-                busy={indexingThisLibrary}
-                indexingThisLibrary={indexingThisLibrary}
-                onAddSources={() => {
-                  setExportOpen(false);
-                  setAddingOpen(true);
-                }}
-                onRefresh={handleIndexRefresh}
-                onOpenDetails={openDetails}
-                onRename={() =>
-                  setRenameTarget({
-                    kind: "library",
-                    id: activeLibrary.library.id,
-                    name: activeLibrary.library.name,
-                  })
-                }
-                onDelete={() => setConfirm({ kind: "delete-library" })}
-              />
-
-              {!pdfiumAvailable && (
-                <div className="pdfium-warning" role="alert">
-                  <AlertCircle size={16} />
-                  <span>
-                    <strong>PDF search is unavailable on this installation.</strong> {pdfiumMessage}
-                  </span>
-                </div>
-              )}
-
-              {showProgressCard && progress && (
-                <IndexProgressCard
-                  progress={progress}
-                  running={displayedProgressRunning}
-                  onPause={(paused) => void handleToggleIndexPause(paused)}
-                  onCancel={() => void handleCancelIndex()}
-                  onDismiss={() => {
-                    if (!indexStatus.running) setProgressVisible(false);
-                  }}
-                />
-              )}
-
-              {activeInv && stages.length > 0 ? (
+  const investigationView =
+    activeInv && stages.length > 0 ? (
                 <div className="investigation-view">
                   <div className="investigation-title-row">
                     <div className="investigation-title">
@@ -1893,6 +2434,7 @@ export default function App() {
                       matchCase={matchCase}
                       onMatchCaseChange={setMatchCase}
                       onSubmit={submitPrimary}
+                      globalActionLabel={isCombined ? "Search All libraries" : undefined}
                       onGlobalSubmit={
                         scope.kind === "documents" ? submitGlobal : undefined
                       }
@@ -1933,8 +2475,15 @@ export default function App() {
                         </button>
                       </div>
                       <SearchTree
+                        viewKey={
+                          isCombined
+                            ? `all_libraries:${activeInv.id}`
+                            : `library:${activeLibraryId ?? ""}:${activeInv.id}`
+                        }
+                        scopeLabel={isCombined ? "All libraries" : "this library"}
+                        libraryNames={libraryBadgeNames}
                         stages={stages}
-                        allCount={activeLibrary.coverage.searchable}
+                        allCount={searchableCount}
                         activeStageId={activeStageId}
                         activeResult={activeResult}
                         loading={loadingStage}
@@ -1999,6 +2548,8 @@ export default function App() {
                             controlsDisabled={searchBusy || indexingThisLibrary}
                             documentFilter={selectedTreeDocumentGroup}
                             onClearDocumentFilter={() => setSelectedTreeDocumentId(null)}
+                            libraryNames={libraryBadgeNames}
+                            scopeLabel={isCombined ? "All libraries" : undefined}
                           />
                         ) : activeStage ? (
                           <div className="result-loading" role="status">
@@ -2010,12 +2561,13 @@ export default function App() {
                               <FileText size={22} />
                             </span>
                             <h2>
-                              All{" "}
-                              {plural(activeLibrary.coverage.searchable, "searchable document")}
+                              All {plural(searchableCount, "searchable document")}
+                              {isCombined ? " in All libraries" : ""}
                             </h2>
                             <p>
-                              You’re viewing the whole library. Enter a search above to add a new
-                              branch from All documents. Existing branches stay in the tree.
+                              {isCombined
+                                ? "You’re viewing All libraries. Enter a search above to add a new branch from All documents. Existing branches stay in the tree."
+                                : "You’re viewing the whole library. Enter a search above to add a new branch from All documents. Existing branches stay in the tree."}
                             </p>
                             {activeInv.undoAvailable && (
                               <button
@@ -2046,16 +2598,216 @@ export default function App() {
                             onOpenOriginal={(id) => void handleOpenOriginal(id)}
                             onOpenPdfPage={(id, page) => void handleOpenPdfPage(id, page)}
                             onCopyCitation={() => void handleCopyCitation()}
+                            libraryNames={libraryBadgeNames}
                           />
                         </div>
                       )}
                     </div>
                   </div>
                 </div>
-              ) : (
+    ) : null;
+
+  if (booting) {
+    // Must stay markup-identical to the static shell in index.html (same
+    // classes, image URL, text and attributes) so hydrateRoot adopts the
+    // already-painted shell instead of redrawing it.
+    return (
+      <div className="boot-screen" role="status" aria-live="polite">
+        <div className="boot-card">
+          <img
+            className="boot-mark"
+            src={bootMarkUrl}
+            alt=""
+            width={46}
+            height={46}
+            decoding="sync"
+          />
+          <strong>ClueDocs</strong>
+          <span>Opening your private workspace…</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (bootError) {
+    return (
+      <div className="boot-screen" role="alert">
+        <div className="boot-card boot-error">
+          <AlertCircle size={28} />
+          <strong>ClueDocs couldn’t open its local workspace</strong>
+          <span>{bootError}</span>
+          <button className="button button-secondary" onClick={() => window.location.reload()}>
+            Try again
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="app-shell">
+      <Sidebar
+        libraries={libraries}
+        investigations={investigations}
+        activeLibraryId={activeLibraryId}
+        activeInvestigationId={activeInv?.id ?? null}
+        version={appVersion}
+        activeScope={effectiveScope}
+        combinedSearchable={overviewResolved?.coverage.searchable}
+        onNewInvestigation={() => handleNewInvestigation()}
+        onAddSources={() => openAddDialog("add-source")}
+        onNewLibrary={() => openAddDialog("new-library")}
+        onSelectLibrary={(id) => handleSelectLibrary(id)}
+        onSelectAllLibraries={() => handleSelectAllLibraries()}
+        onSelectInvestigation={(id) => void handleSelectInvestigation(id)}
+      />
+
+      <div className="content-shell">
+        <div className="center-column">
+          {combinedRefresh && (
+            <CombinedRefreshPanel
+              state={combinedRefresh}
+              onPause={handleCombinedPause}
+              onResume={handleCombinedResume}
+              onCancel={handleCombinedCancel}
+              onRetry={handleCombinedRetry}
+              onDismiss={handleCombinedDismiss}
+            />
+          )}
+          {waitingIndex && (
+            <div className="source-flow-waiting" role="status">
+              <LoaderCircle size={16} className="spin" aria-hidden="true" />
+              <span>
+                <strong>{waitingIndex.libraryName}</strong> has committed sources waiting to be
+                indexed.
+              </span>
+              <button
+                type="button"
+                className="button button-secondary button-small"
+                onClick={() => void retryWaitingIndex()}
+              >
+                Retry indexing
+              </button>
+            </div>
+          )}
+          {effectiveScope.kind === "empty" ? (
+            <div className="empty-scroll">
+              <EmptyState
+                libraries={libraries}
+                onAdded={(result) => void handleSourcesAdded(result)}
+                onError={(message) => addToast(message, "error")}
+                hideAddCard={addingOpen}
+              />
+            </div>
+          ) : isCombined && overviewResolved ? (
+            <>
+              <CombinedWorkspaceHeader
+                overview={overviewResolved}
+                busy={anyIndexing}
+                refreshing={combinedRefreshActive}
+                onAddSources={() => openAddDialog("add-source")}
+                onRefreshAll={handleRefreshAllLibraries}
+              />
+
+              {!pdfiumAvailable && (
+                <div className="pdfium-warning" role="alert">
+                  <AlertCircle size={16} />
+                  <span>
+                    <strong>PDF search is unavailable on this installation.</strong> {pdfiumMessage}
+                  </span>
+                </div>
+              )}
+
+              {showProgressCard && progress && (
+                <IndexProgressCard
+                  progress={progress}
+                  running={displayedProgressRunning}
+                  onPause={(paused) => void handleToggleIndexPause(paused)}
+                  onCancel={() => void handleCancelIndex()}
+                  onDismiss={() => {
+                    if (!indexStatus.running) setProgressVisible(false);
+                  }}
+                />
+              )}
+
+              {investigationView ?? (
+                <div className="page-scroll">
+                  <CombinedHome
+                    overview={overviewResolved}
+                    libraries={libraries}
+                    libraryNames={libraryBadgeNames}
+                    investigations={recentInvestigations}
+                    composer={
+                      <SearchComposer
+                        query={query}
+                        onQueryChange={setQuery}
+                        mode={mode}
+                        onModeChange={setMode}
+                        matchCase={matchCase}
+                        onMatchCaseChange={setMatchCase}
+                        onSubmit={submitPrimary}
+                        globalActionLabel="Search All libraries"
+                        primaryLabel={primaryLabel}
+                        scope={scope}
+                        disabled={composerDisabled}
+                        disabledMessage={disabledMessage}
+                        busy={searchBusy}
+                        inputRef={searchInputRef}
+                      />
+                    }
+                    busy={anyIndexing || searchBusy}
+                    refreshing={combinedRefreshActive}
+                    onRefreshAll={handleRefreshAllLibraries}
+                    onAddSources={() => openAddDialog("add-source")}
+                    onOpenInvestigation={(id) => void handleSelectInvestigation(id)}
+                  />
+                </div>
+              )}
+            </>
+          ) : scopedLibrary ? (
+            <>
+              <WorkspaceHeader
+                library={scopedLibrary}
+                busy={indexingThisLibrary}
+                indexingThisLibrary={indexingThisLibrary}
+                onAddSources={() => openAddDialog("add-source")}
+                onRefresh={handleIndexRefresh}
+                onOpenDetails={openDetails}
+                onRename={() =>
+                  setRenameTarget({
+                    kind: "library",
+                    id: scopedLibrary.library.id,
+                    name: scopedLibrary.library.name,
+                  })
+                }
+                onDelete={() => setConfirm({ kind: "delete-library" })}
+              />
+
+              {!pdfiumAvailable && (
+                <div className="pdfium-warning" role="alert">
+                  <AlertCircle size={16} />
+                  <span>
+                    <strong>PDF search is unavailable on this installation.</strong> {pdfiumMessage}
+                  </span>
+                </div>
+              )}
+
+              {showProgressCard && progress && (
+                <IndexProgressCard
+                  progress={progress}
+                  running={displayedProgressRunning}
+                  onPause={(paused) => void handleToggleIndexPause(paused)}
+                  onCancel={() => void handleCancelIndex()}
+                  onDismiss={() => {
+                    if (!indexStatus.running) setProgressVisible(false);
+                  }}
+                />
+              )}
+
+              {investigationView ?? (
                 <div className="page-scroll">
                   <LibraryHome
-                    library={activeLibrary}
+                    library={scopedLibrary}
                     investigations={recentInvestigations}
                     busy={indexingThisLibrary || searchBusy}
                     indexingThisLibrary={indexingThisLibrary}
@@ -2083,30 +2835,50 @@ export default function App() {
                 </div>
               )}
             </>
+          ) : (
+            <div className="empty-scroll">
+              <div className="library-loading" role="status">
+                Opening this library…
+              </div>
+            </div>
           )}
         </div>
       </div>
 
-      {addingOpen && (
+      {addDialog && (
         <Modal
-          title="Add sources"
-          eyebrow={activeLibrary?.library.name ?? "New library"}
-          onClose={() => setAddingOpen(false)}
+          title={addDialog.kind === "new-library" ? "New library" : "Add sources"}
+          eyebrow={
+            addDialog.kind === "new-library"
+              ? "Create a library"
+              : isCombined
+                ? "All libraries"
+                : (scopedLibrary?.library.name ?? "New library")
+          }
+          onClose={() => {
+            // Once add_sources is dispatched the dialog stays until the
+            // commit resolves and its result is reported.
+            if (!addCommitting) setAddDialog(null);
+          }}
+          dismissLocked={addCommitting}
           width="lg"
         >
           <AddSourcesCard
-            libraryId={activeLibrary?.library.id ?? null}
-            libraryName={activeLibrary?.library.name}
+            key={addDialog.key}
+            libraries={libraries}
+            scopeKind={addDialog.scopeKind}
+            currentLibraryId={addDialog.libraryId}
             autoFocus
             onAdded={(result) => void handleSourcesAdded(result)}
             onError={(message) => addToast(message, "error")}
+            onAddingChange={setAddCommitting}
           />
         </Modal>
       )}
 
-      {detailsOpen && activeLibrary && (
+      {detailsOpen && scopedLibrary && (
         <CoverageModal
-          library={activeLibrary}
+          library={scopedLibrary}
           items={issues}
           loadingItems={issuesLoading}
           busy={indexingThisLibrary}
@@ -2117,8 +2889,8 @@ export default function App() {
             setDetailsOpen(false);
             setRenameTarget({
               kind: "library",
-              id: activeLibrary.library.id,
-              name: activeLibrary.library.name,
+              id: scopedLibrary.library.id,
+              name: scopedLibrary.library.name,
             });
           }}
           onDeleteLibrary={() => setConfirm({ kind: "delete-library" })}
@@ -2169,11 +2941,17 @@ export default function App() {
           onCancel={() => setConfirm(null)}
           onConfirm={() => void performConfirm()}
           message={
-            confirm.kind === "delete-library" && activeLibrary ? (
+            confirm.kind === "delete-library" && scopedLibrary ? (
               <>
                 <p>
-                  This removes <strong>{activeLibrary.library.name}</strong>, its local search
+                  This removes <strong>{scopedLibrary.library.name}</strong>, its local search
                   index, source list, and saved searches from ClueDocs.
+                </p>
+                <p data-testid="delete-library-combined-note">
+                  Saved searches under <strong>All libraries</strong> are kept, not deleted. They
+                  stay dormant while fewer than two libraries remain and reappear here when two
+                  libraries are available again. Overlapping files still owned by another indexed
+                  library stay searchable through that owner.
                 </p>
                 <p className="confirm-safe">
                   <Check size={15} /> Your original folders and documents are not touched.

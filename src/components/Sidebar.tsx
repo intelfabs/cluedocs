@@ -1,18 +1,29 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { ChevronRight, FolderSearch, LockKeyhole, Plus } from "lucide-react";
+import { ChevronRight, FolderSearch, Layers3, LockKeyhole, Plus } from "lucide-react";
 import logoUrl from "../../src-tauri/icons/128x128.png";
-import type { InvestigationSummary, LibrarySummary } from "../types";
+import type { ActiveScope, InvestigationSummary, LibrarySummary } from "../types";
 import { formatDateTime, plural } from "../utils";
+import "../styles/combined.css";
 
 interface SidebarProps {
   libraries: LibrarySummary[];
   investigations: InvestigationSummary[];
+  /** Physical library that owns the current workspace, or null in combined/empty scope. */
   activeLibraryId: string | null;
   activeInvestigationId: string | null;
   version: string;
+  /**
+   * Explicit workspace scope. When omitted, the Sidebar falls back to the
+   * legacy physical-library-only behaviour (`activeLibraryId`).
+   */
+  activeScope?: ActiveScope;
+  /** Searchable-document count for the pinned All-libraries row (combined overview). */
+  combinedSearchable?: number;
   onNewInvestigation: () => void;
   onAddSources: () => void;
+  onNewLibrary: () => void;
   onSelectLibrary: (id: string) => void;
+  onSelectAllLibraries?: () => void;
   onSelectInvestigation: (id: string) => void;
 }
 
@@ -30,11 +41,20 @@ export function Sidebar({
   activeLibraryId,
   activeInvestigationId,
   version,
+  activeScope,
+  combinedSearchable,
   onNewInvestigation,
   onAddSources,
+  onNewLibrary,
   onSelectLibrary,
+  onSelectAllLibraries,
   onSelectInvestigation,
 }: SidebarProps) {
+  const combinedActive = activeScope?.kind === "all_libraries";
+  const showCombined = libraries.length >= 2;
+  const [combinedExpanded, setCombinedExpanded] = useState(
+    () => activeScope?.kind === "all_libraries",
+  );
   const [expandedLibraryIds, setExpandedLibraryIds] = useState<Set<string>>(
     () => new Set(activeLibraryId ? [activeLibraryId] : []),
   );
@@ -51,6 +71,12 @@ export function Sidebar({
     });
   }, [activeLibraryId]);
 
+  // All libraries is a context like a library: follow it when the combined
+  // scope becomes active, without overriding a manual collapse while it stays.
+  useEffect(() => {
+    if (combinedActive) setCombinedExpanded(true);
+  }, [combinedActive]);
+
   const toggleLibraryExpanded = useCallback((libraryId: string) => {
     setExpandedLibraryIds((previous) => {
       const next = new Set(previous);
@@ -60,17 +86,28 @@ export function Sidebar({
     });
   }, []);
 
-  // Group by durable library id, preserving backend order both between
-  // libraries and within each library's saved-search list.
-  const investigationsByLibrary = useMemo(() => {
-    const grouped = new Map<string, InvestigationSummary[]>();
+  // Group by durable owner: combined investigations have no physical library
+  // id and sit under the pinned All-libraries row; everything else stays under
+  // its library id, preserving backend order in both places.
+  const investigationsByOwner = useMemo(() => {
+    const grouped = new Map<string | null, InvestigationSummary[]>();
     for (const investigation of investigations) {
-      const existing = grouped.get(investigation.libraryId);
+      const key =
+        investigation.ownerKind === "all_libraries" || investigation.libraryId === null
+          ? null
+          : investigation.libraryId;
+      const existing = grouped.get(key);
       if (existing) existing.push(investigation);
-      else grouped.set(investigation.libraryId, [investigation]);
+      else grouped.set(key, [investigation]);
     }
     return grouped;
   }, [investigations]);
+
+  const combinedInvestigations = investigationsByOwner.get(null) ?? [];
+  const combinedDocCount =
+    combinedSearchable ??
+    libraries.reduce((total, library) => total + library.coverage.searchable, 0);
+  const combinedCurrentPage = combinedActive && activeInvestigationId === null;
 
   return (
     <aside className="sidebar" aria-label="ClueDocs navigation">
@@ -94,17 +131,122 @@ export function Sidebar({
         <section className="sidebar-section" aria-labelledby="libraries-heading">
           <div className="sidebar-heading-row">
             <h2 id="libraries-heading">Libraries</h2>
-            {libraries.length > 0 && <span className="sidebar-count">{libraries.length}</span>}
+            <div className="sidebar-heading-actions">
+              {libraries.length > 0 && (
+                <span className="sidebar-count" title="Physical libraries">
+                  {libraries.length}
+                </span>
+              )}
+              <button
+                type="button"
+                className="sidebar-new-library"
+                onClick={onNewLibrary}
+                aria-label="New library"
+                title="New library"
+              >
+                <Plus size={12} aria-hidden="true" />
+                <span>New library</span>
+              </button>
+            </div>
           </div>
-          {libraries.length === 0 ? (
+          {libraries.length === 0 && !showCombined ? (
             <p className="sidebar-empty">Your libraries will appear here after you add your first source.</p>
           ) : (
             <ul className="sidebar-list library-list">
+              {showCombined && (
+                <li
+                  className={`combined-nav-group${combinedActive ? " is-context" : ""}${
+                    combinedExpanded && combinedInvestigations.length > 0 ? " is-expanded" : ""
+                  }`}
+                  data-testid="sidebar-all-libraries"
+                >
+                  <div className="library-row">
+                    {combinedInvestigations.length > 0 ? (
+                      <button
+                        type="button"
+                        className="library-disclosure"
+                        aria-label={`${
+                          combinedExpanded ? "Collapse" : "Expand"
+                        } saved searches for All libraries`}
+                        aria-expanded={combinedExpanded}
+                        aria-controls="sidebar-all-libraries-searches"
+                        title={`${combinedExpanded ? "Collapse" : "Expand"} saved searches for All libraries`}
+                        onClick={() => setCombinedExpanded((expanded) => !expanded)}
+                      >
+                        <ChevronRight size={14} aria-hidden="true" />
+                      </button>
+                    ) : (
+                      <span className="library-disclosure-spacer" aria-hidden="true" />
+                    )}
+                    <button
+                      type="button"
+                      className={`sidebar-item library-item combined-item${
+                        combinedCurrentPage ? " is-selected" : ""
+                      }${combinedActive ? " is-context" : ""}`}
+                      aria-current={combinedCurrentPage ? "page" : undefined}
+                      onClick={() => onSelectAllLibraries?.()}
+                      title={`All libraries — Combined · ${plural(
+                        libraries.length,
+                        "library",
+                        "libraries",
+                      )} · ${combinedDocCount} searchable ${combinedDocCount === 1 ? "document" : "documents"}`}
+                    >
+                      <span className="sidebar-icon" aria-hidden="true">
+                        <Layers3 size={16} />
+                      </span>
+                      <span className="sidebar-item-text">
+                        <span className="sidebar-item-title">All libraries</span>
+                        <span className="sidebar-item-meta">
+                          Combined · {plural(libraries.length, "library", "libraries")} ·{" "}
+                          {combinedDocCount} searchable{" "}
+                          {combinedDocCount === 1 ? "document" : "documents"}
+                        </span>
+                      </span>
+                    </button>
+                  </div>
+                  {combinedInvestigations.length > 0 && (
+                    <ul
+                      id="sidebar-all-libraries-searches"
+                      className="library-searches"
+                      aria-label="Saved searches in All libraries"
+                      hidden={!combinedExpanded}
+                    >
+                      {combinedInvestigations.map((investigation) => {
+                        const active = investigation.id === activeInvestigationId;
+                        return (
+                          <li key={investigation.id}>
+                            <button
+                              type="button"
+                              className={`sidebar-item investigation-item${
+                                active ? " is-selected" : ""
+                              }`}
+                              aria-current={active ? "page" : undefined}
+                              onClick={() => onSelectInvestigation(investigation.id)}
+                              title={investigation.name}
+                              data-context-menu="saved-search"
+                              data-investigation-id={investigation.id}
+                              data-owner-kind="all_libraries"
+                            >
+                              <span className="sidebar-item-text">
+                                <span className="sidebar-item-title">{investigation.name}</span>
+                                <span className="sidebar-item-meta">
+                                  {plural(investigation.searchCount, "search", "searches")} ·{" "}
+                                  {formatDateTime(investigation.updatedAt)}
+                                </span>
+                              </span>
+                            </button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </li>
+              )}
               {libraries.map((library, index) => {
-                const libraryInvestigations = investigationsByLibrary.get(library.id) ?? [];
+                const libraryInvestigations = investigationsByOwner.get(library.id) ?? [];
                 const hasSearches = libraryInvestigations.length > 0;
                 const expanded = expandedLibraryIds.has(library.id);
-                const isContext = library.id === activeLibraryId;
+                const isContext = !combinedActive && library.id === activeLibraryId;
                 const isCurrentPage = isContext && activeInvestigationId === null;
                 const groupId = `sidebar-library-searches-${index}`;
                 const disclosureLabel = `${expanded ? "Collapse" : "Expand"} saved searches for ${library.name}`;
@@ -172,6 +314,7 @@ export function Sidebar({
                                 title={investigation.name}
                                 data-context-menu="saved-search"
                                 data-investigation-id={investigation.id}
+                                data-owner-kind="library"
                               >
                                 <span className="sidebar-item-text">
                                   <span className="sidebar-item-title">{investigation.name}</span>
