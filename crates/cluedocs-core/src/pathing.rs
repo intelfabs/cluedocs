@@ -182,7 +182,7 @@ mod win_identity {
     /// it is a local fixed/removable volume. Used for the final path of an
     /// already-opened handle, so remote targets and other-volume targets are
     /// judged by where the open actually landed rather than by the input text.
-    fn local_volume_guid_for_path(path: &str) -> Option<String> {
+    pub(super) fn local_volume_guid_for_path(path: &str) -> Option<String> {
         if super::is_network_path(path) {
             return None;
         }
@@ -1152,6 +1152,8 @@ mod tests {
     #[test]
     fn physical_file_key_rejects_junction_to_another_volume_or_remote_target() {
         let links = tempfile::tempdir().expect("link parent");
+        let links_guid =
+            win_identity::local_volume_guid_for_path(&links.path().to_string_lossy());
         let mut tested_cross_volume = false;
 
         // Cross-local-volume junction: only possible on a machine that has a
@@ -1160,6 +1162,14 @@ mod tests {
         for letter in b'D'..=b'Z' {
             let root = format!("{}:\\", letter as char);
             if !Path::new(&root).is_dir() {
+                continue;
+            }
+            // A drive letter is not proof of a distinct volume: hosted runners
+            // and mapped drives can present the same volume GUID under another
+            // letter. Only assert the cross-volume rejection when the target
+            // volume is actually different.
+            let target_guid = win_identity::local_volume_guid_for_path(&root);
+            if links_guid.is_none() || target_guid.is_none() || links_guid == target_guid {
                 continue;
             }
             let other_dir = match tempfile::Builder::new()
